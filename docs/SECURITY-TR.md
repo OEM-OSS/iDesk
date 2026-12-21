@@ -1,9 +1,5 @@
-# Güvenlik Politikası
+# iDesk güvenlik açığını bildirme
 
-## Bir Güvenlik Açığı Bildirme
+Özel bildirimler etkinse bu deponun [Security](https://github.com/OEM-OSS/iDesk/security) sekmesinde **Report a vulnerability** seçeneğini kullanın. Etkin değilse ayrıntıları paylaşmadan önce iDesk proje sorumlularından özel bir iletişim kanalı isteyin.
 
-Projemiz için güvenliği çok önemsiyoruz. Kullanıcıların keşfettikleri herhangi bir güvenlik açığını bize bildirmelerini teşvik ediyoruz.
-Eğer RustDesk projesinde bir güvenlik açığı bulursanız, lütfen info@rustdesk.com adresine sorumlu bir şekilde bildirin.
-
-Şu an için bir hata ödül programımız bulunmamaktadır. Büyük bir sorunu çözmeye çalışan küçük bir ekibiz. Herhangi bir güvenlik açığını sorumlu bir şekilde bildirmenizi rica ederiz,
-böylece tüm topluluk için güvenli bir uygulama oluşturmaya devam edebiliriz.
+Hassas bilgileri herkese açık sorun kayıtlarında, çekme isteklerinde veya yorumlarda paylaşmayın. Özel bildirimde etkilenen sürümü, platformu ve sorunun etkisini belirtin. Eklerden parolaları, anahtarları, erişim belirteçlerini ve kişisel verileri kaldırın.

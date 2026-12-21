@@ -2,14 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/common/widgets/login.dart';
-import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/generated_bridge.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:idesk/common.dart';
+import 'package:idesk/common/widgets/login.dart';
+import 'package:idesk/consts.dart';
+import 'package:idesk/generated_bridge.dart';
+import 'package:idesk/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class _Binding extends Fake implements RustdeskImpl {
+class _Binding extends Fake implements IDeskImpl {
   String hidePasswordLogin = '';
   String? authenticatedProvider;
   Future<String?>? loginOptionsResponse;

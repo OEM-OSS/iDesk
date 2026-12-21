@@ -5,8 +5,8 @@ use hbb_common::{
 use std::{io::Read, path::Path};
 
 const UPDATE_SIDECAR_MAX_BYTES: u64 = 1024 * 1024;
-const PUBLIC_MACOS_BUNDLE_ID: &str = "com.carriez.rustdesk";
-const MACOS_UPDATE_USAGE: &str = "Usage: --update [update.dmg --metadata rustdesk-update.json --signature rustdesk-update.json.sig]";
+const PUBLIC_MACOS_BUNDLE_ID: &str = "com.idesk.tunnel";
+const MACOS_UPDATE_USAGE: &str = "Usage: --update [update.dmg --metadata idesk-update.json --signature idesk-update.json.sig]";
 const LEGACY_UPDATE_WARNING: &str =
     "legacy offline update: signed metadata not found; release hash was not verified";
 
@@ -43,24 +43,18 @@ fn parse_macos_update_args(args: &[String]) -> ResultType<MacosUpdateArguments<'
     }
 }
 
-fn expected_update_package_id(
-    is_custom_client: bool,
-    bundle_id: Option<String>,
-) -> ResultType<String> {
+fn expected_update_package_id(bundle_id: Option<String>) -> ResultType<String> {
     let bundle_id = bundle_id
         .filter(|value| !value.is_empty())
         .ok_or_else(|| anyhow!("client bundle identifier is missing"))?;
-    if !is_custom_client && bundle_id == PUBLIC_MACOS_BUNDLE_ID {
+    if bundle_id == PUBLIC_MACOS_BUNDLE_ID {
         return Ok(crate::update_metadata::PUBLIC_UPDATE_PACKAGE_ID.to_owned());
     }
     Ok(bundle_id)
 }
 
 fn installed_update_package_id() -> ResultType<String> {
-    expected_update_package_id(
-        crate::common::is_custom_client(),
-        crate::platform::macos::get_bundle_id(),
-    )
+    expected_update_package_id(crate::platform::macos::get_bundle_id())
 }
 
 fn read_update_sidecar(path: &str) -> ResultType<Vec<u8>> {
@@ -168,16 +162,16 @@ mod tests {
         assert_eq!(
             MacosUpdateArguments::VerifiedDmg {
                 dmg_path: "update.dmg",
-                metadata_path: "rustdesk-update.json",
-                signature_path: "rustdesk-update.json.sig",
+                metadata_path: "idesk-update.json",
+                signature_path: "idesk-update.json.sig",
             },
             parse_macos_update_args(&args(&[
                 "--update",
                 "update.dmg",
                 "--metadata",
-                "rustdesk-update.json",
+                "idesk-update.json",
                 "--signature",
-                "rustdesk-update.json.sig",
+                "idesk-update.json.sig",
             ]))
             .unwrap()
         );
@@ -186,25 +180,20 @@ mod tests {
     #[test]
     fn resolves_public_and_custom_update_package_identity() {
         assert_eq!(
-            "rustdesk",
-            expected_update_package_id(false, Some("com.carriez.rustdesk".to_owned())).unwrap()
+            "idesk",
+            expected_update_package_id(Some("com.idesk.tunnel".to_owned())).unwrap()
         );
         assert_eq!(
-            "com.example.rustdesk-custom",
-            expected_update_package_id(true, Some("com.example.rustdesk-custom".to_owned()))
+            "com.example.idesk-custom",
+            expected_update_package_id(Some("com.example.idesk-custom".to_owned()))
                 .unwrap()
         );
         assert_eq!(
             "com.example.same-name-custom",
-            expected_update_package_id(false, Some("com.example.same-name-custom".to_owned()))
+            expected_update_package_id(Some("com.example.same-name-custom".to_owned()))
                 .unwrap()
         );
-        assert_eq!(
-            "com.carriez.rustdesk",
-            expected_update_package_id(true, Some("com.carriez.rustdesk".to_owned())).unwrap()
-        );
-        assert!(expected_update_package_id(false, None).is_err());
-        assert!(expected_update_package_id(true, None).is_err());
-        assert!(expected_update_package_id(true, Some(String::new())).is_err());
+        assert!(expected_update_package_id(None).is_err());
+        assert!(expected_update_package_id(Some(String::new())).is_err());
     }
 }

@@ -1,4 +1,3 @@
-
 # Atferdskodeks for bidragsyterpaktern
 
 ## Hva Vi Står For
@@ -52,10 +51,7 @@ utpekt representant på digitale og fysiske arrangsjemanger.
 
 ## Håndheving
 
-Hendelser av misbruk, trakasserende eller på noen måte uakseptert oppførsel kann
-bli raportert til felleskapets ledere med ansvar for håndheving på
-[info@rustdesk.com](mailto:info@rustdesk.com).
-All tilbakemelding vill bli sett gjennom og investigert rettferdig så fort som mulig.
+Hvis du vil melde fra om misbruk, trakassering eller annen uakseptabel oppførsel, kan du be en av dem som vedlikeholder iDesk om en privat kanal. Ikke publiser navn, personopplysninger eller bevis. Alle klager blir undersøkt raskt og rettferdig.
 
 Alle felleskapets ledere er obligert til å respektere privatlivet og sikkerhetet ovenfor
 den som raporterer en hendelse.

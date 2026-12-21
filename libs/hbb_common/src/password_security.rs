@@ -213,7 +213,7 @@ pub fn symmetric_crypt(data: &[u8], encrypt: bool) -> Result<Vec<u8>, ()> {
     use sodiumoxide::crypto::secretbox;
     use std::convert::TryInto;
 
-    let uuid = crate::get_uuid();
+    let uuid = crate::local_device_id();
     let mut keybuf = uuid.clone();
     keybuf.resize(secretbox::KEYBYTES, 0);
     let key = secretbox::Key(keybuf.try_into().map_err(|_| ())?);
@@ -486,7 +486,7 @@ mod test {
         use std::convert::TryInto;
 
         let data = b"test password 123";
-        let uuid = crate::get_uuid();
+        let uuid = crate::local_device_id();
         let mut keybuf = uuid.clone();
         keybuf.resize(secretbox::KEYBYTES, 0);
         let key = secretbox::Key(keybuf.try_into().unwrap());
@@ -501,7 +501,7 @@ mod test {
         use super::*;
         use std::convert::TryInto;
 
-        let mut keybuf = crate::get_uuid();
+        let mut keybuf = crate::local_device_id();
         keybuf.resize(secretbox::KEYBYTES, 0);
         let key = secretbox::Key(keybuf.try_into().unwrap());
         let nonce = secretbox::Nonce([0; secretbox::NONCEBYTES]);
@@ -534,7 +534,7 @@ mod test {
         use std::convert::TryInto;
 
         let data = "test password 123";
-        let uuid = crate::get_uuid();
+        let uuid = crate::local_device_id();
         let mut keybuf = uuid.clone();
         keybuf.resize(secretbox::KEYBYTES, 0);
         let key = secretbox::Key(keybuf.try_into().unwrap());
@@ -556,7 +556,7 @@ mod test {
         use std::convert::TryInto;
 
         let data = b"test password 123";
-        let uuid = crate::get_uuid();
+        let uuid = crate::local_device_id();
         let mut keybuf = uuid.clone();
         keybuf.resize(secretbox::KEYBYTES, 0);
         let key = secretbox::Key(keybuf.try_into().unwrap());
@@ -578,7 +578,7 @@ mod test {
         use sodiumoxide::crypto::secretbox;
         use std::convert::TryInto;
 
-        let uuid = crate::get_uuid();
+        let uuid = crate::local_device_id();
         let pk = crate::config::Config::get_key_pair().1;
 
         // Ensure uuid != pk, otherwise fallback branch won't be tested
@@ -613,7 +613,7 @@ mod test {
         use sodiumoxide::crypto::secretbox;
         use std::convert::TryInto;
 
-        let uuid = crate::get_uuid();
+        let uuid = crate::local_device_id();
         let pk = crate::config::Config::get_key_pair().1;
 
         if uuid == pk {

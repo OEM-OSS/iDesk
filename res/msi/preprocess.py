@@ -27,15 +27,15 @@ g_arpsystemcomponent = {
     },
     "Contact": {
         "msi": "ARPCONTACT",
-        "v": "https://github.com/rustdesk/rustdesk",
+        "v": "https://github.com/OEM-OSS/iDesk",
     },
     "HelpLink": {
         "msi": "ARPHELPLINK",
-        "v": "https://github.com/rustdesk/rustdesk/issues/",
+        "v": "https://github.com/OEM-OSS/iDesk/issues/",
     },
     "ReadMe": {
         "msi": "ARPREADME",
-        "v": "https://github.com/rustdesk/rustdesk",
+        "v": "https://github.com/OEM-OSS/iDesk",
     },
 }
 
@@ -48,7 +48,7 @@ def make_parser():
         "-d",
         "--dist-dir",
         type=str,
-        default="../../rustdesk",
+        default="../../idesk",
         help="The dist directory to install.",
     )
     parser.add_argument(
@@ -81,7 +81,7 @@ def make_parser():
         help='Connection type, e.g. "incoming", "outgoing". Default is empty, means incoming-outgoing',
     )
     parser.add_argument(
-        "--app-name", type=str, default="RustDesk", help="The app name."
+        "--app-name", type=str, default="iDesk", help="The app name."
     )
     parser.add_argument(
         "-v", "--version", type=str, default="", help="The app version."
@@ -93,7 +93,7 @@ def make_parser():
         "-m",
         "--manufacturer",
         type=str,
-        default="Purslane Tech Pte. Ltd.",
+        default="iDesk",
         help="The app manufacturer.",
     )
     return parser
@@ -101,7 +101,7 @@ def make_parser():
 
 # Files a custom client replaces. Kept in their own cabinet by --template so that
 # rebranding rebuilds a few hundred KB instead of recompressing the whole payload.
-# The app executable is handled separately: it has its own component in RustDesk.wxs.
+# The app executable is handled separately: it has its own component in IDesk.wxs.
 #
 # A template has to ship a placeholder for each of these so there is a File row to
 # patch, but the branding assets are optional for a customer and a stock build has
@@ -156,13 +156,23 @@ def read_lines_and_start_index(file_path, tag_start, tag_end):
     return lines, index_start
 
 
+def product_namespace(app_name):
+    # Keep this stable between releases. MSI upgrades match Package.UpgradeCode.
+    return uuid.uuid5(uuid.NAMESPACE_OID, app_name + ".exe")
+
+
+def executable_name(app_name):
+    # Keep the case-sensitive executable placeholder used by the template build.
+    return "idesk.exe" if app_name == "iDesk" else app_name + ".exe"
+
+
 def insert_components_between_tags(lines, index_start, app_name, dist_dir, template=False):
     indent = g_indent_unit * 3
     path = Path(dist_dir)
     idx = 1
     for file_path in path.glob("**/*"):
         if file_path.is_file():
-            if file_path.name.lower() == f"{app_name}.exe".lower():
+            if file_path.name.lower() == executable_name(app_name).lower():
                 continue
 
             subdir = str(file_path.parent.relative_to(path))
@@ -171,6 +181,7 @@ def insert_components_between_tags(lines, index_start, app_name, dist_dir, templ
                 dir_attr = f'Subdirectory="{subdir}"'
 
             relative = file_path.relative_to(path).as_posix()
+            component_guid = uuid.uuid5(product_namespace(app_name), "file:" + relative.lower())
             disk_attr = ""
             condition_attr = ""
             if template and is_per_customer(relative):
@@ -185,7 +196,7 @@ def insert_components_between_tags(lines, index_start, app_name, dist_dir, templ
             # because it will cause error
             # "Error WIX0130	The primary key 'xxxx' is duplicated in table 'Directory'"
             to_insert_lines = f"""
-{indent}<Component Guid="{uuid.uuid4()}" {dir_attr}{condition_attr}>
+{indent}<Component Guid="{component_guid}" {dir_attr}{condition_attr}>
 {indent}{g_indent_unit}<File Source="{file_path.as_posix()}" KeyPath="yes" Checksum="yes"{disk_attr} />
 {indent}</Component>
 """
@@ -197,7 +208,7 @@ def insert_components_between_tags(lines, index_start, app_name, dist_dir, templ
 
 def gen_auto_component(app_name, dist_dir, template=False):
     return gen_content_between_tags(
-        "Package/Components/RustDesk.wxs",
+        "Package/Components/IDesk.wxs",
         "<!--$AutoComonentStart$-->",
         "<!--$AutoComponentEnd$-->",
         lambda lines, index_start: insert_components_between_tags(
@@ -225,12 +236,12 @@ def gen_media2():
 
 def put_app_exe_on_media2():
     """The app executable has its own component, so it is moved by name."""
-    target = Path(sys.argv[0]).parent.joinpath("Package/Components/RustDesk.wxs")
+    target = Path(sys.argv[0]).parent.joinpath("Package/Components/IDesk.wxs")
     with open(target, "r", encoding="utf-8") as f:
         content = f.read()
-    old = '<File Id="App.exe" Name="$(var.Product).exe" KeyPath="yes" Checksum="yes">'
+    old = '<File Id="App.exe" Name="$(var.Executable)" KeyPath="yes" Checksum="yes">'
     new = (
-        '<File Id="App.exe" Name="$(var.Product).exe" KeyPath="yes" Checksum="yes"'
+        '<File Id="App.exe" Name="$(var.Executable)" KeyPath="yes" Checksum="yes"'
         f' DiskId="{PER_CUSTOMER_DISK_ID}">'
     )
     if content.count(old) != 1:
@@ -243,13 +254,16 @@ def put_app_exe_on_media2():
 
 def gen_pre_vars(args, dist_dir):
     def func(lines, index_start):
-        upgrade_code = uuid.uuid5(uuid.NAMESPACE_OID, app_name + ".exe")
+        upgrade_code = product_namespace(args.app_name)
+        service_name = "iDeskSvc" if args.app_name == "iDesk" else args.app_name
 
         indent = g_indent_unit * 1
         to_insert_lines = [
             f'{indent}<?define Version="{g_version}" ?>\n',
             f'{indent}<?define Manufacturer="{args.manufacturer}" ?>\n',
             f'{indent}<?define Product="{args.app_name}" ?>\n',
+            f'{indent}<?define Executable="{executable_name(args.app_name)}" ?>\n',
+            f'{indent}<?define ServiceName="{service_name}" ?>\n',
             f'{indent}<?define Description="{args.app_name} Installer" ?>\n',
             f'{indent}<?define ProductLower="{args.app_name.lower()}" ?>\n',
             f'{indent}<?define RegKeyRoot=".$(var.ProductLower)" ?>\n',
@@ -276,17 +290,17 @@ def replace_app_name_in_langs(app_name):
         with open(file_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
         for i, line in enumerate(lines):
-            lines[i] = line.replace("RustDesk", app_name)
+            lines[i] = line.replace("iDesk", app_name)
         with open(file_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
 
-def gen_upgrade_info():
+def gen_upgrade_info(app_name):
     def func(lines, index_start):
         indent = g_indent_unit * 3
 
         vs = g_version.split(".")
         major = vs[0]
-        upgrade_id = uuid.uuid4()
+        upgrade_id = product_namespace(app_name)
         to_insert_lines = [
             f'{indent}<Upgrade Id="{upgrade_id}">\n',
             f'{indent}{g_indent_unit}<UpgradeVersion Property="OLD_VERSION_FOUND" Minimum="{major}.0.0" Maximum="{major}.99.99" IncludeMinimum="yes" IncludeMaximum="yes" OnlyDetect="no" IgnoreRemoveFailure="yes" MigrateFeatures="yes" />\n',
@@ -448,6 +462,13 @@ def gen_content_between_tags(filename, tag_start, tag_end, func):
 
 
 def prepare_resources():
+    # Show the repository license without attributing another operator's privacy policy to iDesk.
+    root = Path(__file__).resolve().parents[2]
+    license_text = (root / "LICENCE").read_text(encoding="ascii")
+    license_text = re.sub(r"([\\{}])", r"\\\1", license_text).replace("\n", "\\par\n")
+    license_file = root / "res/msi/Package/License.rtf"
+    notice = license_file.read_text(encoding="ascii")
+    license_file.write_bytes(notice.replace("@LICENCE@", license_text).encode("ascii"))
     icon_src = Path(sys.argv[0]).parent.joinpath("../icon.ico")
     icon_dst = Path(sys.argv[0]).parent.joinpath("Package/Resources/icon.ico")
     if icon_src.exists():
@@ -461,7 +482,7 @@ def prepare_resources():
 
 
 def init_global_vars(dist_dir, app_name, args):
-    dist_app = dist_dir.joinpath(app_name + ".exe")
+    dist_app = dist_dir.joinpath(executable_name(app_name))
 
     def read_process_output(args):
         process = subprocess.Popen(
@@ -497,30 +518,19 @@ def init_global_vars(dist_dir, app_name, args):
     return True
 
 
-def update_license_file(app_name):
-    if app_name == "RustDesk":
-        return
-    license_file = Path(sys.argv[0]).parent.joinpath("Package/License.rtf")
-    with open(license_file, "r", encoding="utf-8") as f:
-        license_content = f.read()
-    license_content = license_content.replace("website rustdesk.com and other ", "")
-    license_content = license_content.replace("RustDesk", app_name)
-    license_content = re.sub(r"Purslane(?: Tech Pte\.)? Ltd", app_name, license_content, flags=re.IGNORECASE)
-    with open(license_file, "w", encoding="utf-8") as f:
-        f.write(license_content)
-
-
-def replace_component_guids_in_wxs():
+def replace_component_guids_in_wxs(app_name):
+    namespace = product_namespace(app_name)
     langs_dir = Path(sys.argv[0]).parent.joinpath("Package")
     for file_path in langs_dir.glob("**/*.wxs"):
         with open(file_path, "r", encoding="utf-8") as f:
             lines = f.readlines()
 
-        # <Component Id="Product.Registry.DefaultIcon" Guid="6DBF2690-0955-4C6A-940F-634DDA503F49">
+        # Existing component IDs must remain stable across upgrades of the same product.
         for i, line in enumerate(lines):
-            match = re.search(r'Component.+Guid="([^"]+)"', line)
+            match = re.search(r'<Component Id="([^"]+)"', line)
             if match:
-                lines[i] = re.sub(r'Guid="[^"]+"', f'Guid="{uuid.uuid4()}"', line)
+                component_guid = uuid.uuid5(namespace, "component:" + match.group(1))
+                lines[i] = re.sub(r'Guid="[^"]+"', f'Guid="{component_guid}"', line)
 
         with open(file_path, "w", encoding="utf-8") as f:
             f.writelines(lines)
@@ -539,15 +549,12 @@ if __name__ == "__main__":
     if not init_global_vars(dist_dir, app_name, args):
         sys.exit(-1)
 
-    update_license_file(app_name)
-
     if not gen_pre_vars(args, dist_dir):
         sys.exit(-1)
 
-    if app_name != "RustDesk":
-        replace_component_guids_in_wxs()
+    replace_component_guids_in_wxs(app_name)
 
-    if not gen_upgrade_info():
+    if not gen_upgrade_info(app_name):
         sys.exit(-1)
 
     if not gen_custom_ARPSYSTEMCOMPONENT(args, dist_dir):

@@ -1,0 +1,57 @@
+{
+  "id": "com.idesk.tunnel",
+  "runtime": "org.freedesktop.Platform",
+  "runtime-version": "24.08",
+  "sdk": "org.freedesktop.Sdk",
+  "command": "idesk",
+  "cleanup": ["/include", "/lib/pkgconfig", "/share/gtk-doc"],
+  "rename-desktop-file": "idesk.desktop",
+  "rename-icon": "idesk",
+  "modules": [
+    "shared-modules/libappindicator/libappindicator-gtk3-12.10.json",
+    {
+      "name": "xdotool",
+      "no-autogen": true,
+      "make-install-args": ["PREFIX=${FLATPAK_DEST}"],
+      "sources": [
+        {
+          "type": "archive",
+          "url": "https://github.com/jordansissel/xdotool/releases/download/v3.20211022.1/xdotool-3.20211022.1.tar.gz",
+          "sha256": "96f0facfde6d78eacad35b91b0f46fecd0b35e474c03e00e30da3fdd345f9ada"
+        }
+      ]
+    },
+    {
+      "name": "idesk",
+      "buildsystem": "simple",
+      "build-commands": [
+        "bsdtar -Oxf idesk.deb data.tar.xz | bsdtar -xf -",
+        "cp -r usr/* /app/",
+        "install -Dm644 com.idesk.tunnel.metainfo.xml /app/share/metainfo/com.idesk.tunnel.metainfo.xml",
+        "sed -i '/^Type=Application/a MimeType=x-scheme-handler/idesk;' /app/share/applications/idesk.desktop",
+        "mkdir -p /app/bin && ln -s /app/share/idesk/idesk /app/bin/idesk"
+      ],
+      "sources": [
+        {
+          "type": "file",
+          "path": "idesk.deb"
+        },
+        {
+          "type": "file",
+          "path": "com.idesk.tunnel.metainfo.xml"
+        }
+      ]
+    }
+  ],
+  "finish-args": [
+    "--share=ipc",
+    "--socket=wayland",
+    "--socket=x11",
+    "--share=network",
+    "--filesystem=home",
+    "--device=dri",
+    "--socket=pulseaudio",
+    "--own-name=org.idesk.idesk",
+    "--talk-name=org.freedesktop.Flatpak"
+  ]
+}

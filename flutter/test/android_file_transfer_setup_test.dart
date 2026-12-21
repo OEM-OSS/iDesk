@@ -1,14 +1,14 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/generated_bridge.dart';
-import 'package:flutter_hbb/mobile/widgets/android_file_transfer_setup.dart';
-import 'package:flutter_hbb/models/model.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
-import 'package:flutter_hbb/models/server_model.dart';
+import 'package:idesk/common.dart';
+import 'package:idesk/generated_bridge.dart';
+import 'package:idesk/mobile/widgets/android_file_transfer_setup.dart';
+import 'package:idesk/models/model.dart';
+import 'package:idesk/models/platform_model.dart';
+import 'package:idesk/models/server_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class _Binding extends Fake implements RustdeskImpl {
+class _Binding extends Fake implements IDeskImpl {
   final options = <String, String>{};
 
   @override

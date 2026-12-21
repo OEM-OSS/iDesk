@@ -1,5 +1,5 @@
-#ifndef RUSTDESK_RUNNER_SERVICE_CONTROL_H_
-#define RUSTDESK_RUNNER_SERVICE_CONTROL_H_
+#ifndef IDESK_RUNNER_SERVICE_CONTROL_H_
+#define IDESK_RUNNER_SERVICE_CONTROL_H_
 
 #include <windows.h>
 #include <shellapi.h>
@@ -89,7 +89,7 @@ inline DWORD InstallService(const wchar_t* name, const wchar_t* executable,
   }
   const std::wstring binary_path =
       L"\"" + std::wstring(executable) + L"\" --service";
-  const std::wstring display_name = std::wstring(name) + L" Service";
+  const std::wstring display_name = L"iDesk Service";
   ServiceHandle manager(
       OpenSCManagerW(nullptr, nullptr,
                      SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE),
@@ -135,7 +135,7 @@ inline DWORD RunCommand(int count, wchar_t** args) {
   if (count < kRemoveArgumentCount) {
     return ERROR_BAD_ARGUMENTS;
   }
-  if (!*args[3]) {
+  if (std::wstring_view(args[3]) != L"iDeskSvc") {
     return ERROR_INVALID_PARAMETER;
   }
   const std::wstring_view operation(args[2]);
@@ -151,7 +151,7 @@ inline DWORD RunCommand(int count, wchar_t** args) {
 }
 
 // Keep these commands in the existing runner so installation/removal can control
-// services before loading librustdesk.dll or initializing the UI. A Rust-side
+// services before loading libidesk.dll or initializing the UI. A Rust-side
 // handler would first require that DLL to load. The header-only implementation
 // keeps main.cpp as a dispatch hook without adding a CMake source entry; it is
 // compiled into the existing EXE, not a separately packaged helper.
@@ -172,7 +172,7 @@ inline std::optional<DWORD> HandleCommand(const wchar_t* command_line) {
   LocalFree(args);
   if (result != ERROR_SUCCESS) {
     std::fwprintf(stderr,
-                  L"RustDesk service control failed with Windows error %lu\n",
+                  L"iDesk service control failed with Windows error %lu\n",
                   result);
   }
   return result;
@@ -180,4 +180,4 @@ inline std::optional<DWORD> HandleCommand(const wchar_t* command_line) {
 
 }  // namespace service_control
 
-#endif  // RUSTDESK_RUNNER_SERVICE_CONTROL_H_
+#endif  // IDESK_RUNNER_SERVICE_CONTROL_H_

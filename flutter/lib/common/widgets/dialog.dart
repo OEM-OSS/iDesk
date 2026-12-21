@@ -4,16 +4,16 @@ import 'dart:convert';
 import 'package:bot_toast/bot_toast.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common/shared_state.dart';
-import 'package:flutter_hbb/common/widgets/setting_widgets.dart';
-import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
-import 'package:flutter_hbb/models/peer_model.dart';
-import 'package:flutter_hbb/models/peer_tab_model.dart';
-import 'package:flutter_hbb/models/state_model.dart';
+import 'package:idesk/common/shared_state.dart';
+import 'package:idesk/common/widgets/setting_widgets.dart';
+import 'package:idesk/consts.dart';
+import 'package:idesk/desktop/widgets/tabbar_widget.dart';
+import 'package:idesk/models/peer_model.dart';
+import 'package:idesk/models/peer_tab_model.dart';
+import 'package:idesk/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:qr_flutter/qr_flutter.dart';
-import 'package:flutter_hbb/utils/http_service.dart' as http;
+import 'package:idesk/utils/http_service.dart' as http;
 
 import '../../common.dart';
 import '../../models/model.dart';
@@ -408,7 +408,7 @@ Future<String> changeDirectAccessPort(
                         maxLines: null,
                         keyboardType: TextInputType.number,
                         decoration: InputDecoration(
-                            hintText: '21118',
+                            hintText: '21218',
                             isCollapsed: true,
                             prefix: Text('$currentIP : '),
                             suffix: IconButton(
@@ -1098,7 +1098,7 @@ _connectDialog(
       }
       return Column(
         children: [
-          descWidget(translate('verify_rustdesk_password_tip')),
+          descWidget(translate('verify_idesk_password_tip')),
           PasswordWidget(
             controller: passwordController,
             autoFocus: osUsernameController == null,

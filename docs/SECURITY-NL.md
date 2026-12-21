@@ -1,11 +1,5 @@
-# Veiligheidsbeleid
+# Een kwetsbaarheid in iDesk melden
 
-## Een Kwetsbaarheid Melden
+Als privémeldingen zijn ingeschakeld, kies dan **Report a vulnerability** op het tabblad [Security](https://github.com/OEM-OSS/iDesk/security) van deze repository. Vraag anders een beheerder van iDesk hoe u vertrouwelijk contact kunt opnemen voordat u details deelt.
 
-Wij hechten veel waarde aan de veiligheid van het project. We moedigen alle gebruikers aan om kwetsbaarheden die ze ontdekken 
-aan ons te melden. Als u een beveiligingslek in het RustDesk project vindt, meld dit dan op verantwoorde wijze door 
-een e-mail te sturen naar info@rustdesk.com.
-
-Op dit moment hebben we geen bug premie programma. We zijn een klein team dat een groot probleem probeert op te lossen. 
-We verzoeken u dringend om alle kwetsbaarheden op verantwoorde wijze te melden, zodat we verder kunnen bouwen aan 
-een veilige applicatie voor de hele gemeenschap.
+Plaats geen gevoelige informatie in openbare issues, pull requests of reacties. Beschrijf de getroffen versie, het platform en de gevolgen in uw privémelding. Verwijder wachtwoorden, sleutels, tokens en persoonsgegevens uit bijlagen.

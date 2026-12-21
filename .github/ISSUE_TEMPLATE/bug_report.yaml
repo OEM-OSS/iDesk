@@ -1,7 +1,10 @@
-name: 🐞 Bug report
-description: Thanks for taking the time to fill out this bug report! Please fill the form in **English**
+name: iDesk bug report
+description: Report a problem with the iDesk client.
 labels: ["bug"]
 body:
+  - type: markdown
+    attributes:
+      value: Remove device IDs, passwords, access tokens, private keys and personal data from all text and attachments.
   - type: textarea
     id: desc
     attributes:
@@ -29,27 +32,27 @@ body:
       label: Operating system(s) on local (controlling) side and remote (controlled) side
       description: What operating system(s) do you see this bug on? local (controlling) side -> remote (controlled) side.
       placeholder: |
-        Windows 10 -> osx
+        Windows 11 -> macOS
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: RustDesk Version(s) on local (controlling) side and remote (controlled) side
-      description: What RustDesk version(s) do you see this bug on? local (controlling) side -> remote (controlled) side.
+      label: Client versions on the controlling and controlled devices
+      description: Include the exact app name, version and build on each device.
       placeholder: |
-        1.1.9 -> 1.1.8
+        iDesk 1.5.5 -> iDesk 1.5.5
     validations:
       required: true
   - type: textarea
     id: screenshots
     attributes:
       label: Screenshots
-      description: Please add screenshots to help explain your problem, if applicable, please upload video.
+      description: If useful, attach a redacted screenshot or recording.
     validations:
-      required: true
+      required: false
   - type: textarea
     id: context
     attributes:
       label: Additional Context
-      description: Add any additonal context about the problem here
+      description: Include the connection type (direct or relayed) and whether the issue also occurs with another client.

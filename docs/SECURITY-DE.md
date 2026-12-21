@@ -1,9 +1,5 @@
-# Sicherheitsrichtlinie
+# Eine Sicherheitslücke in iDesk melden
 
-## Melden einer Schwachstelle
+Wenn private Meldungen aktiviert sind, wählen Sie auf der Seite [Security](https://github.com/OEM-OSS/iDesk/security) dieses Repositories **Report a vulnerability**. Andernfalls fragen Sie das iDesk-Team nach einem vertraulichen Kontaktweg, bevor Sie Einzelheiten mitteilen.
 
-Wir legen großen Wert auf die Sicherheit des Projekts. Wir ermutigen alle Benutzer, uns alle Sicherheitslücken zu melden, die sie entdecken.
-Wenn Sie eine Sicherheitslücke im RustDesk-Projekt finden, melden Sie diese bitte verantwortungsbewusst per E-Mail an info@rustdesk.com.
-
-Zum jetzigen Zeitpunkt haben wir kein Bug-Bounty-Programm. Wir sind ein kleines Team, das versucht, ein großes Problem zu lösen. Wir bitten Sie dringend,
-alle Schwachstellen verantwortungsbewusst zu melden, damit wir weiterhin eine sichere Anwendung für die ganze Gemeinschaft entwickeln können.
+Veröffentlichen Sie keine sensiblen Details in Issues, Pull Requests oder Kommentaren. Nennen Sie in Ihrer privaten Meldung die betroffene Version, die Plattform und die Auswirkungen. Entfernen Sie Passwörter, Schlüssel, Tokens und personenbezogene Daten aus Anhängen.

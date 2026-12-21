@@ -1,37 +1,9 @@
-# Contribuzione a RustDesk
+# Contribuire a iDesk
 
-RustDesk accoglie con favore il contributo di tutti.
-Ecco le linee guida se stai pensando di aiutarci.
+Prima di segnalare un problema o proporre una modifica, consulta le [segnalazioni](https://github.com/OEM-OSS/iDesk/issues). Se ne esiste gi√† una pertinente, descrivi l√¨ il tuo piano per evitare di duplicare il lavoro.
 
-## Contribuzione
+Usa il [modello](../.github/pull_request_template.md) per aprire una pull request mirata. Descrivi il problema e la soluzione, collega le segnalazioni pertinenti e aggiungi test utili. Indica le piattaforme interessate, i risultati delle verifiche e cosa resta da provare. Chiedi una revisione nella pull request.
 
-I contributi a RustDesk o alle sue dipendenze dovrebbero essere forniti sotto forma di richieste pull GitHub. 
-Ogni richiesta pull verr‡ esaminata da un collaboratore principale (qualcuno con il permesso di applicare) ed Ë abilitato all'uso dell'albero principale o dare un feedback per le modifiche che sarebbero necessarie. 
-Tutti i contributi dovrebbero seguire questo formato, anche quelli dei contributori principali.
+Mantieni le attribuzioni originali. Usa `git commit -s` per attestare, secondo il [DCO](https://developercertificate.org/), che puoi proporre il contributo ai sensi della [licenza del progetto](../LICENCE).
 
-Se desideri lavorare su un problema, rivendicalo prima commentando
-il problema di GitHub su cui vuoi lavorare. 
-Questo per evitare duplicati sforzi dei contributori sullo stesso problema.
-
-## Elenco di controllo delle richieste pull
-
-- Branch del master branch e, se necessario, rebase al master attuale branch prima di inviare la richiesta pull. 
-  Se l'unione non Ë in mod pulito con il master ti potrebbe essere chiesto di effettuare il rebase delle modifiche.
-
-- Le modifiche dovrebbero essere le pi˘ piccole possibile, assicurando al tempo stesso che ogni modifica sia corretta in modo indipendente (ovvero, ogni modifica dovrebbe essere compilabile e superare i test).
-
-- Le modifiche devono essere accompagnati da un certificato di origine per sviluppatori firmato (https://developercertificate.org), che indica che tu (e il tuo datore di lavoro se applicabile) accetti di essere vincolato dai termini della [licenza progetto](../LICENCE). In git, questa Ë l'opzione `-s` di `git commit`
-
-- Se la tua patch non viene esaminata o hai bisogno che una persona specifica la esamini, puoi @-rispondere ad un revisore chiedendo una revisione nella richiesta pull o un commento, oppure puoi chiedere una revisione tramite [email](mailto:info@rustdesk.com).
-
-- Aggiungi test relativi al bug corretto o alla nuova funzionalit‡.
-
-Per istruzioni specifiche su git, vedi [Workflow GitHub - 101](https://github.com/servo/servo/wiki/GitHub-workflow).
-
-## Condotta
-
-https://github.com/rustdesk/rustdesk/blob/master/docs/CODE_OF_CONDUCT.md
-
-## Comunicazioni
-
-I contributori di RustDesk frequentano [Discord](https://discord.gg/nDceKgxnkV).
+Rimuovi le informazioni sensibili dai log e dalle schermate. Segnala le vulnerabilit√† in privato secondo la [politica di sicurezza](./SECURITY-IT.md). Rispetta il [codice di condotta](./CODE_OF_CONDUCT.md).

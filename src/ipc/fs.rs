@@ -715,7 +715,7 @@ mod tests {
     #[test]
     fn test_remove_ipc_entry_via_secure_parent_fd_clears_an_empty_directory_squatter() {
         let unique = format!(
-            "rustdesk-ipc-entry-remove-test-{}-{}",
+            "idesk-ipc-entry-remove-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -772,7 +772,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let unique = format!(
-            "rustdesk-ipc-pid-file-test-{}-{}",
+            "idesk-ipc-pid-file-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -801,7 +801,7 @@ mod tests {
         use std::os::unix::fs::symlink;
 
         let unique = format!(
-            "rustdesk-ipc-secure-dir-test-{}-{}",
+            "idesk-ipc-secure-dir-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -827,7 +827,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let unique = format!(
-            "rustdesk-ipc-secure-dir-create-test-{}-{}",
+            "idesk-ipc-secure-dir-create-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -860,7 +860,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let unique = format!(
-            "rustdesk-ipc-scrub-test-{}-{}",
+            "idesk-ipc-scrub-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -904,7 +904,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
 
         let unique = format!(
-            "rustdesk-ipc-scrub-fd-bind-test-{}-{}",
+            "idesk-ipc-scrub-fd-bind-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -955,7 +955,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
 
         let unique = format!(
-            "rustdesk-ipc-secure-dir-order-test-{}-{}",
+            "idesk-ipc-secure-dir-order-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

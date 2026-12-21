@@ -1,4 +1,3 @@
-
 # Verhaltenskodex (Code of Conduct) für Mitwirkende
 
 ## Unsere Verpflichtung
@@ -62,10 +61,7 @@ Vertreter bei einer Online- oder Präsenzveranstaltung.
 
 ## Geltendmachung
 
-Fälle von missbräuchlichem, belästigendem oder anderweitig inakzeptablem Verhalten können
-den für die Durchsetzung zuständigen Community-Leitern 
-unter [info@rustdesk.com](mailto:info@rustdesk.com) gemeldet werden.
-Jeder Fall wird umgehend und fair geprüft und untersucht.
+Wenn Sie Beleidigungen, Belästigungen oder anderes inakzeptables Verhalten melden möchten, bitten Sie das iDesk-Team um einen vertraulichen Meldeweg. Veröffentlichen Sie keine Namen, persönlichen Daten oder Belege. Jede Beschwerde wird umgehend und fair geprüft und untersucht.
 
 ## Richtlinien zur Geltendmachung 
 

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Name=iDesk
+NoDisplay=true
+MimeType=x-scheme-handler/idesk;
+TryExec=idesk
+Exec=idesk %u
+Icon=idesk
+Terminal=false
+Type=Application
+StartupNotify=false
+StartupWMClass=idesk

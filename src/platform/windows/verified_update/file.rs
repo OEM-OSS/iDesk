@@ -223,7 +223,7 @@ mod tests {
     #[test]
     fn mismatched_sha256_removes_verified_copy() {
         let source_path = std::env::temp_dir().join(format!(
-            "rustdesk-update-source-{}-{}.exe",
+            "idesk-update-source-{}-{}.exe",
             std::process::id(),
             hbb_common::rand::random::<u64>()
         ));
@@ -260,19 +260,19 @@ mod tests {
     #[test]
     fn verified_update_file_size_must_match_expected_size() {
         let source_path = std::env::temp_dir().join(format!(
-            "rustdesk-update-size-test-{}-{}.exe",
+            "idesk-update-size-test-{}-{}.exe",
             std::process::id(),
             hbb_common::rand::random::<u64>()
         ));
-        std::fs::write(&source_path, b"rustdesk").unwrap();
+        std::fs::write(&source_path, b"idesk").unwrap();
         let verified_file = copy_and_verify_update_file_sha256(
             source_path.to_str().unwrap(),
-            "304ca1638c5effa6832e0e15b958a8f74847efe4df9c3f3187216e921c168fed",
+            "3fe4d23c1863b59871aa1f52aacd9505e19a428e22accdf6d5c47ec20f2925c3",
         )
         .unwrap();
 
-        assert!(verified_file.verify_size(8).is_ok());
-        assert!(verified_file.verify_size(7).is_err());
+        assert!(verified_file.verify_size(5).is_ok());
+        assert!(verified_file.verify_size(4).is_err());
 
         verified_file.cleanup();
         std::fs::remove_file(source_path).unwrap();

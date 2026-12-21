@@ -1,11 +1,5 @@
-# Policy sicurezza
+# Segnalare una vulnerabilità di iDesk
 
-## Segnalazione di una vulnerabilità
+Se le segnalazioni private sono abilitate, scegli **Report a vulnerability** nella scheda [Security](https://github.com/OEM-OSS/iDesk/security) di questo repository. Altrimenti chiedi ai responsabili di iDesk come contattarli in privato prima di inviare dettagli.
 
-Attribuiamo grande importanza alla sicurezza del progetto. 
-Incoraggiamo tutti gli utenti a segnalare eventuali vulnerabilità di sicurezza che ci scoprono.
-Se trovi una vulnerabilità nel progetto RustDesk, segnalala responsabilmente inviando un'email a info@rustdesk.com.
-
-Al momento non abbiamo un programma di taglia sui bug.
-Siamo una piccola squadra che cerca di risolvere un grosso problema. 
-Ti esortiamo a segnalare responsabilmente tutte le vulnerabilità in modo da poter continuare a sviluppare un'applicazione sicura per l'intera comunità.
+Non pubblicare informazioni sensibili nelle issue, nelle pull request o nei commenti. Nella segnalazione privata indica la versione, la piattaforma e le conseguenze del problema. Rimuovi password, chiavi, token e dati personali dagli allegati.

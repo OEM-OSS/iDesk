@@ -206,7 +206,7 @@ UINT __stdcall RemoveRuntimeGeneratedFiles(
     }
 
     WcaLog(LOGMSG_STANDARD, "Removing runtime-generated files from install folder: %ls", installFolder);
-    DeleteRuntimeGeneratedFile(installFolder, L"RuntimeBroker_rustdesk.exe");
+    DeleteRuntimeGeneratedFile(installFolder, L"RuntimeBroker_idesk.exe");
 
 LExit:
     ReleaseStr(pwzData);
@@ -456,6 +456,10 @@ UINT __stdcall AddFirewallRules(
     //    RemoveFirewallRuleCmdline(exeNameNoExt);
     //}
 
+    if (_wcsicmp(exeNameNoExt, L"idesk") == 0) {
+        hr = StringCchCopyW(exeNameNoExt, 500, L"iDesk");
+        ExitOnFailure(hr, "Failed to set the firewall rule name");
+    }
     AddFirewallRule(exeFile[0] == L'1', exeNameNoExt, exeFile + 1);
 
 LExit:
@@ -530,7 +534,8 @@ UINT __stdcall CreateStartService(__in MSIHANDLE hInstall)
     svcBinary[0] = L'\0';
     svcBinary += 1;
 
-    hr = StringCchPrintfW(szSvcDisplayName, cchSvcDisplayName, L"%ls Service", svcName);
+    hr = StringCchPrintfW(szSvcDisplayName, cchSvcDisplayName, L"%ls Service",
+        wcscmp(svcName, L"iDeskSvc") == 0 ? L"iDesk" : svcName);
     ExitOnFailure(hr, "Failed to compose a resource identifier string");
     if (MyCreateServiceW(svcName, szSvcDisplayName, svcBinary)) {
         WcaLog(LOGMSG_STANDARD, "Service \"%ls\" is created.", svcName);
@@ -637,7 +642,8 @@ UINT __stdcall TryStopDeleteService(__in MSIHANDLE hInstall)
     // Sleep(300);
 
     // Or we can terminate the process
-    hr = StringCchPrintfW(szExeFile, cchExeFile, L"%ls.exe", svcName);
+    hr = StringCchPrintfW(szExeFile, cchExeFile, L"%ls.exe",
+        wcscmp(svcName, L"iDeskSvc") == 0 ? L"idesk" : svcName);
     ExitOnFailure(hr, "Failed to compose a resource identifier string");
     TerminateProcessesByNameW(szExeFile, L"--not-in-use");
 
@@ -763,79 +769,6 @@ UINT __stdcall AddRegSoftwareSASGeneration(__in MSIHANDLE hInstall)
     RegCloseKey(hKey);
 
 LExit:
-    er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
-    return WcaFinalize(er);
-}
-
-UINT __stdcall RemoveAmyuniIdd(
-    __in MSIHANDLE hInstall)
-{
-    HRESULT hr = S_OK;
-    DWORD er = ERROR_SUCCESS;
-
-    int nResult = 0;
-    LPWSTR installFolder = NULL;
-    LPWSTR pwz = NULL;
-    LPWSTR pwzData = NULL;
-
-    WCHAR workDir[1024] = L"";
-    DWORD fileAttributes = 0;
-    HINSTANCE hi = 0;
-
-    SYSTEM_INFO si;
-    LPCWSTR exe = L"deviceinstaller64.exe";
-    WCHAR exePath[1024] = L"";
-
-    BOOL rebootRequired = FALSE;
-
-    hr = WcaInitialize(hInstall, "RemoveAmyuniIdd");
-    ExitOnFailure(hr, "Failed to initialize");
-
-    UninstallDriver(L"usbmmidd", rebootRequired);
-
-    // Only for x86 app on x64
-    GetNativeSystemInfo(&si);
-    if (si.wProcessorArchitecture != PROCESSOR_ARCHITECTURE_AMD64) {
-        goto LExit;
-    }
-
-    hr = WcaGetProperty(L"CustomActionData", &pwzData);
-    ExitOnFailure(hr, "failed to get CustomActionData");
-
-    pwz = pwzData;
-    hr = WcaReadStringFromCaData(&pwz, &installFolder);
-    ExitOnFailure(hr, "failed to read database key from custom action data: %ls", pwz);
-
-    hr = StringCchPrintfW(workDir, 1024, L"%lsusbmmidd_v2", installFolder);
-    ExitOnFailure(hr, "Failed to compose a resource identifier string");
-    fileAttributes = GetFileAttributesW(workDir);
-    if (fileAttributes == INVALID_FILE_ATTRIBUTES) {
-        WcaLog(LOGMSG_STANDARD, "Amyuni idd dir \"%ls\" is not found, %d", workDir, fileAttributes);
-        goto LExit;
-    }
-
-    hr = StringCchPrintfW(exePath, 1024, L"%ls\\%ls", workDir, exe);
-    ExitOnFailure(hr, "Failed to compose a resource identifier string");
-    fileAttributes = GetFileAttributesW(exePath);
-    if (fileAttributes == INVALID_FILE_ATTRIBUTES) {
-        goto LExit;
-    }
-
-    WcaLog(LOGMSG_STANDARD, "Remove amyuni idd %ls in %ls", exe, workDir);
-    hi = ShellExecuteW(NULL, L"open", exe, L"remove usbmmidd", workDir, SW_HIDE);
-    // https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shellexecutew
-    if ((int)hi <= 32) {
-        WcaLog(LOGMSG_STANDARD, "Failed to remove amyuni idd : %d, last error: %d", (int)hi, GetLastError());
-    }
-    else {
-        WcaLog(LOGMSG_STANDARD, "Amyuni idd is removed");
-    }
-
-LExit:
-    if (pwzData) {
-        ReleaseStr(pwzData);
-    }
-
     er = SUCCEEDED(hr) ? ERROR_SUCCESS : ERROR_INSTALL_FAILURE;
     return WcaFinalize(er);
 }

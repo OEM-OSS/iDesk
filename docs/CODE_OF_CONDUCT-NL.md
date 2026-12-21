@@ -1,4 +1,3 @@
-
 # Gedragscode Overeenkomst Medewerkers
 
 ## Onze Belofte
@@ -59,10 +58,7 @@ optreden als aangewezen vertegenwoordiger bij een online of offline evenement.
 
 ## Handhaving
 
-Gevallen van beledigend, intimiderend of anderszins onaanvaardbaar gedrag kunnen 
-worden gemeld aan de gemeenschapsleiders die verantwoordelijk zijn voor de 
-handhaving op [info@rustdesk.com](mailto:info@rustdesk.com).
-Alle klachten zullen snel en eerlijk worden onderzocht.
+Wilt u misbruik, intimidatie of ander onaanvaardbaar gedrag melden? Vraag een beheerder van iDesk hoe u vertrouwelijk een melding kunt doen. Maak geen namen, persoonsgegevens of bewijsmateriaal openbaar. Alle klachten worden snel en eerlijk onderzocht.
 
 Alle leiders van de gemeenschap zijn verplicht de privacy en de veiligheid van 
 de melder van een incident te respecteren.

@@ -1,11 +1,7 @@
-Aplicativo de desktop remoto de código aberto, a alternativa open source ao TeamViewer.
-Código-fonte: https://github.com/rustdesk/rustdesk
-Documentação: https://rustdesk.com/docs/pt/client/android/
+Com o iDesk, você pode acessar um computador pelo Android, transferir arquivos entre dispositivos e compartilhar a tela do Android com alguém de confiança.
 
-Para que um dispositivo remoto controle seu Android via mouse ou toque, você precisa permitir que o RustDesk utilize o serviço de "Acessibilidade". O RustDesk usa a API AccessibilityService para implementar o controle remoto no Android.
+Para permitir que outra pessoa controle seu dispositivo Android com o mouse ou por gestos de toque, ative o serviço de acessibilidade do iDesk. O aplicativo usa a API AccessibilityService para executar essas ações. Autorize apenas pessoas de confiança. Você pode desativar o serviço nas configurações de acessibilidade do Android.
 
-Além do controle remoto, você também pode transferir arquivos entre dispositivos Android e PCs com facilidade usando o RustDesk.
-
-Você tem controle total dos seus dados, sem preocupações com a segurança. Você pode usar nosso servidor rendezvous/relay, optar pela auto-hospedagem ou criar seu próprio servidor de rendezvous/relay. O servidor auto-hospedado é gratuito e open source: https://github.com/rustdesk/rustdesk-server
-
-Baixe e instale a versão para desktop em: https://rustdesk.com — então você poderá acessar e controlar seu computador pelo celular ou controlar seu celular pelo computador.
+Código-fonte · https://github.com/OEM-OSS/iDesk
+Configuração do servidor · https://github.com/OEM-OSS/iDesk/blob/HEAD/flutter/README.md#server-settings
+Versões · https://github.com/OEM-OSS/iDesk/releases

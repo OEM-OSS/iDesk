@@ -1,4 +1,3 @@
-
 # Code de conduite des contributeurs
 
 ## Notre engagement
@@ -63,11 +62,7 @@ désigné lors d'un événement en ligne ou hors ligne.
 
 ## Application
 
-Les cas de comportements abusifs, harcelants ou autrement inacceptables peuvent
-être signalés aux responsables de la communauté chargés de l'application à
-[info@rustdesk.com](mailto:info@rustdesk.com).
-Toutes les plaintes seront examinées et feront l'objet d'une enquête rapide et
-équitable.
+Pour signaler des abus, du harcèlement ou tout autre comportement inacceptable, demandez aux responsables d’iDesk un moyen de les contacter en privé. Ne publiez ni noms, ni données personnelles, ni éléments de preuve. Toutes les plaintes seront examinées rapidement et équitablement.
 
 Tous les responsables de la communauté sont tenus de respecter la vie privée et
 la sécurité de la personne ayant signalé un incident.

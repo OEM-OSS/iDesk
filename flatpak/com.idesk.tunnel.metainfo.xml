@@ -1,0 +1,36 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>com.idesk.tunnel</id>
+  <developer id="com.idesk">
+    <name>OEM-OSS</name>
+  </developer>
+  <launchable type="desktop-id">com.idesk.tunnel.desktop</launchable>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-only</project_license>
+  <name>iDesk</name>
+  <summary>Secure remote desktop access</summary>
+  <description>
+    <p>Use iDesk to connect to a remote computer by its device ID. You can run the ID and relay servers on your own infrastructure.</p>
+    <p>iDesk supports direct and relayed connections, file transfers, and remote desktop sessions across platforms.</p>
+  </description>
+  <categories>
+    <category>Network</category>
+    <category>RemoteAccess</category>
+  </categories>
+  <branding>
+    <color type="primary" scheme_preference="light">#d9eaf8</color>
+    <color type="primary" scheme_preference="dark">#0160ee</color>
+  </branding>
+  <url type="homepage">https://github.com/OEM-OSS/iDesk</url>
+  <url type="bugtracker">https://github.com/OEM-OSS/iDesk/issues</url>
+  <url type="vcs-browser">https://github.com/OEM-OSS/iDesk</url>
+  <requires>
+    <display_length compare="ge">600</display_length>
+    <internet>always</internet>
+  </requires>
+  <supports>
+    <control>keyboard</control>
+    <control>pointing</control>
+  </supports>
+  <content_rating type="oars-1.1"/>
+</component>

@@ -2,14 +2,14 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/common/widgets/dialog.dart';
-import 'package:flutter_hbb/utils/download_paths.dart';
-import 'package:flutter_hbb/utils/event_loop.dart';
+import 'package:idesk/common.dart';
+import 'package:idesk/common/widgets/dialog.dart';
+import 'package:idesk/utils/download_paths.dart';
+import 'package:idesk/utils/event_loop.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart' as path;
-import 'package:flutter_hbb/web/dummy.dart'
-    if (dart.library.html) 'package:flutter_hbb/web/web_unique.dart';
+import 'package:idesk/web/dummy.dart'
+    if (dart.library.html) 'package:idesk/web/web_unique.dart';
 
 import '../consts.dart';
 import '../utils/android_documents.dart';
@@ -451,7 +451,7 @@ class FileController {
       for (final dir in dirs) {
         if (isAndroid && isLocal) await _restoreWorkspaceHome(dir);
         if (await _openDirectoryPath(dir, isBack: true)) {
-          final documentRoot = RegExp(r'^/@rustdesk/tree/[^/]+/[^/]+')
+          final documentRoot = RegExp(r'^/@idesk/tree/[^/]+/[^/]+')
               .stringMatch(directory.value.path);
           if (isLocal && documentRoot != null) {
             homePath = documentRoot;
