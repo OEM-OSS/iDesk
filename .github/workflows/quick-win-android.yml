@@ -1,4 +1,4 @@
-name: Quick Build (Windows x64 + Android arm64)
+name: Quick Build
 
 permissions:
   contents: read
@@ -7,27 +7,27 @@ on:
   workflow_dispatch:
     inputs:
       build_windows:
-        description: "编译 Windows x86_64 官方单文件自解压 EXE 安装包"
+        description: "编译 Windows x86-64 EXE"
         required: false
         default: true
         type: boolean
       build_android:
-        description: "编译 Android arm64-v8a (aarch64) APK 安装包"
+        description: "编译 Android arm64-v8a APK"
         required: false
         default: true
         type: boolean
       rendezvous_server:
-        description: "可选：覆盖内置 ID/信令服务器 (留空默认使用内置 snoss.cc)"
+        description: "覆盖 ID / 中继服 (留空使用内置 snoss.cc)"
         required: false
         default: ""
         type: string
       api_server:
-        description: "可选：覆盖内置 Web/API 地址 (留空默认使用内置 https://snoss.cc)"
+        description: "覆盖 Web / API (留空使用内置 https://snoss.cc)"
         required: false
         default: ""
         type: string
       rs_pub_key:
-        description: "可选：覆盖内置 Ed25519 公钥 (留空默认使用内置公钥)"
+        description: "覆盖公钥 (留空使用内置公钥)"
         required: false
         default: ""
         type: string
@@ -52,7 +52,7 @@ env:
 
 jobs:
   generate-bridge:
-    name: Generate Flutter-Rust Bridge (3.22.3)
+    name: Generate Bridge
     if: ${{ inputs.build_windows || inputs.build_android }}
     runs-on: ubuntu-22.04
     steps:
@@ -145,6 +145,7 @@ jobs:
             ./flutter/ios/Runner/bridge_generated.h
 
   build-topmost-window:
+    name: Build-Topmost-Window
     if: ${{ inputs.build_windows }}
     uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
     with:
@@ -155,7 +156,7 @@ jobs:
       target_version: Windows10
 
   windows-x64:
-    name: Windows x86_64 Official EXE
+    name: Windows x86-64 EXE
     if: ${{ inputs.build_windows }}
     needs: [generate-bridge, build-topmost-window]
     runs-on: windows-2022
@@ -420,24 +421,22 @@ jobs:
       - name: Write Windows direct download link to Build Summary
         shell: bash
         run: |
-          SERVER_HOST="${RENDEZVOUS_SERVER:-snoss.cc (内置默认)}"
-          SERVER_API="${API_SERVER:-https://snoss.cc (内置默认)}"
+          SERVER_HOST="${RENDEZVOUS_SERVER:-snoss.cc}"
+          SERVER_API="${API_SERVER:-https://snoss.cc}"
           {
-            echo "### 💻 Windows 官方单文件自解压安装包 (\`x86_64\` EXE)"
+            echo "### Windows 安装包"
             echo ""
             echo "| 项目 | 详情 |"
             echo "| :--- | :--- |"
-            echo "| **一键下载直链 (免解压 \`.exe\`)** | **[⬇️ 点击直接下载 \`${{ steps.prepare_win.outputs.file_name }}\`](${{ steps.upload_win.outputs.artifact-url }})** |"
-            echo "| **安装包形态** | 官方自解压程序（双击免安装即开即用，亦可在客户端界面内一键安装系统服务） |"
-            echo "| **文件大小** | \`${{ steps.prepare_win.outputs.file_size }}\` |"
-            echo "| **内置 ID / 中继服** | \`${SERVER_HOST}\` |"
-            echo "| **内置 Web / API** | \`${SERVER_API}\` |"
-            echo "| **SHA-256** | \`${{ steps.prepare_win.outputs.sha256 }}\` |"
-            echo ""
+            echo "| **一键下载直链** | **[点击直接下载 ${{ steps.prepare_win.outputs.file_name }}](${{ steps.upload_win.outputs.artifact-url }})** |"
+            echo "| **文件大小** | ${{ steps.prepare_win.outputs.file_size }} |"
+            echo "| **ID / Relay** | ${SERVER_HOST} |"
+            echo "| **Web / API** | ${SERVER_API} |"
+            echo "| **SHA-256** | ${{ steps.prepare_win.outputs.sha256 }} |"
           } >> "$GITHUB_STEP_SUMMARY"
 
   android-arm64:
-    name: Android arm64-v8a (aarch64) APK
+    name: Android arm64-v8a APK
     if: ${{ inputs.build_android }}
     needs: [generate-bridge]
     runs-on: ubuntu-24.04
@@ -652,10 +651,10 @@ jobs:
           FINAL_APK="./apk-out/idesk-${VERSION}-arm64-v8a.apk"
           if [[ -n "${SIGNED_FILE}" && -f "${SIGNED_FILE}" ]]; then
             cp "${SIGNED_FILE}" "${FINAL_APK}"
-            SIGN_MODE="正式证书签名 (Release Keystore)"
+            SIGN_MODE="正式签名"
           else
             cp "./signed-apk/idesk-${VERSION}-arm64-v8a.apk" "${FINAL_APK}"
-            SIGN_MODE="测试签名 (Debug Signed，可直接安装)"
+            SIGN_MODE="测试签名"
           fi
           FILE_SIZE=$(du -h "${FINAL_APK}" | cut -f1)
           FILE_SHA256=$(sha256sum "${FINAL_APK}" | awk '{print $1}')
@@ -678,19 +677,17 @@ jobs:
       - name: Write Android direct download link to Build Summary
         shell: bash
         run: |
-          SERVER_HOST="${RENDEZVOUS_SERVER:-snoss.cc (内置默认)}"
-          SERVER_API="${API_SERVER:-https://snoss.cc (内置默认)}"
+          SERVER_HOST="${RENDEZVOUS_SERVER:-snoss.cc}"
+          SERVER_API="${API_SERVER:-https://snoss.cc}"
           {
-            echo "### 📱 Android 安装包 (\`arm64-v8a\` / \`aarch64\` APK)"
+            echo "### Android 安装包"
             echo ""
             echo "| 项目 | 详情 |"
             echo "| :--- | :--- |"
-            echo "| **一键下载直链 (免解压 \`.apk\`)** | **[⬇️ 点击直接下载 \`${{ steps.prepare_apk.outputs.file_name }}\`](${{ steps.upload_apk.outputs.artifact-url }})** |"
-            echo "| **适用设备** | 主流 64 位 Android 手机 / 平板 / 电视盒子 (\`arm64-v8a\`) |"
-            echo "| **文件大小** | \`${{ steps.prepare_apk.outputs.file_size }}\` |"
-            echo "| **签名状态** | \`${{ steps.prepare_apk.outputs.sign_mode }}\` |"
-            echo "| **内置 ID / 中继服** | \`${SERVER_HOST}\` |"
-            echo "| **内置 Web / API** | \`${SERVER_API}\` |"
-            echo "| **SHA-256** | \`${{ steps.prepare_apk.outputs.sha256 }}\` |"
-            echo ""
+            echo "| **一键下载直链** | **[点击直接下载 ${{ steps.prepare_apk.outputs.file_name }}](${{ steps.upload_apk.outputs.artifact-url }})** |"
+            echo "| **文件大小** | ${{ steps.prepare_apk.outputs.file_size }} |"
+            echo "| **签名状态** | ${{ steps.prepare_apk.outputs.sign_mode }} |"
+            echo "| **ID / Relay** | ${SERVER_HOST} |"
+            echo "| **Web / API** | ${SERVER_API} |"
+            echo "| **SHA-256** | ${{ steps.prepare_apk.outputs.sha256 }} |"
           } >> "$GITHUB_STEP_SUMMARY"
