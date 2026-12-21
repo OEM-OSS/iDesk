@@ -253,18 +253,68 @@ jobs:
 
       - name: Install flutter
         id: flutter
-        # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44); x64 stays on FLUTTER_VERSION.
-        # subosito only ships an x64 Windows SDK (Flutter's release manifest lists x64 only),
-        # so it installs x64 on both arches. The arm64 runner re-bootstraps Dart to arm64 in
-        # the next step.
-        uses: subosito/flutter-action@2783a3f08e1baf891508463f8c6653c258246225  # v2.12.0; https://github.com/subosito/flutter-action/issues/277
-        with:
-          channel: "stable"
-          flutter-version: ${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}
-          architecture: x64
+        # Direct PowerShell 7 bootstrap (BOM-free UTF-8): subosito/flutter-action v2.12.0 runs
+        # Git Bash `unzip` without `set -e`, which fails on modern windows-2022 / windows-11-arm
+        # runners, deletes CACHE-PATH, and exits 0 with Flutter missing.
+        # arm64 builds with FLUTTER_WINDOWS_ARM_VERSION (>=3.44) and re-bootstraps Dart to arm64
+        # in the next step; x64 stays on FLUTTER_VERSION (3.24.5).
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $flutterVer = "${{ matrix.job.arch == 'aarch64' && env.FLUTTER_WINDOWS_ARM_VERSION || env.FLUTTER_VERSION }}"
+          $flutterRoot = "C:\hostedtoolcache\windows\flutter\stable-$flutterVer-x64"
+          if (-not (Test-Path "$flutterRoot\bin\flutter.bat")) {
+            Write-Host "Bootstrapping Flutter $flutterVer into $flutterRoot ..."
+            $manifest = Invoke-RestMethod -Uri "https://storage.googleapis.com/flutter_infra_release/releases/releases_windows.json"
+            $rel = $manifest.releases | Where-Object { $_.version -eq $flutterVer -and $_.channel -eq 'stable' } | Select-Object -First 1
+            if (-not $rel) {
+              throw "Flutter stable release $flutterVer not found in releases_windows.json"
+            }
+            $zipPath = Join-Path $env:RUNNER_TEMP "flutter_windows_$flutterVer.zip"
+            $extractDir = Join-Path $env:RUNNER_TEMP "flutter_extract_$flutterVer"
+            & curl.exe -fSL --retry 5 --retry-delay 3 -o $zipPath "$($manifest.base_url)/$($rel.archive)"
+            if ($LASTEXITCODE -ne 0) {
+              throw "curl.exe failed to download Flutter $flutterVer (exit code $LASTEXITCODE)"
+            }
+            $actualHash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+            $expectedHash = $rel.sha256.ToLowerInvariant()
+            if ($actualHash -ne $expectedHash) {
+              throw "Flutter ${flutterVer} SHA-256 mismatch: expected $expectedHash, got $actualHash"
+            }
+            Remove-Item -Recurse -Force $extractDir, $flutterRoot -ErrorAction SilentlyContinue
+            New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
+            New-Item -ItemType Directory -Force -Path (Split-Path -Parent $flutterRoot) | Out-Null
+            if (Get-Command 7z -ErrorAction SilentlyContinue) {
+              & 7z x $zipPath "-o$extractDir" -y | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "7z extraction failed with exit code $LASTEXITCODE" }
+            } elseif (Get-Command tar.exe -ErrorAction SilentlyContinue) {
+              & tar.exe -xf $zipPath -C $extractDir
+              if ($LASTEXITCODE -ne 0) { throw "tar.exe extraction failed with exit code $LASTEXITCODE" }
+            } else {
+              Add-Type -AssemblyName System.IO.Compression.FileSystem
+              [System.IO.Compression.ZipFile]::ExtractToDirectory($zipPath, $extractDir)
+            }
+            Move-Item -Path (Join-Path $extractDir "flutter") -Destination $flutterRoot
+            Remove-Item -Recurse -Force $zipPath, $extractDir -ErrorAction SilentlyContinue
+          }
+          if (-not (Test-Path "$flutterRoot\bin\internal\update_dart_sdk.ps1")) {
+            throw "Flutter SDK incomplete at ${flutterRoot}: update_dart_sdk.ps1 missing"
+          }
+          & git config --global --add safe.directory ($flutterRoot -replace '\\', '/')
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::AppendAllLines($env:GITHUB_OUTPUT, [string[]]@("CACHE-PATH=$flutterRoot"), $utf8NoBom)
+          [System.IO.File]::AppendAllLines($env:GITHUB_ENV, [string[]]@(
+            "FLUTTER_ROOT=$flutterRoot",
+            "PUB_CACHE=$flutterRoot\.pub-cache"
+          ), $utf8NoBom)
+          [System.IO.File]::AppendAllLines($env:GITHUB_PATH, [string[]]@(
+            "$flutterRoot\bin",
+            "$flutterRoot\bin\cache\dart-sdk\bin",
+            "$flutterRoot\.pub-cache\bin"
+          ), $utf8NoBom)
 
       - name: Force arm64 Dart SDK + engine
-        # The x64 SDK subosito installs bundles an x64 Dart with a matching engine-dart-sdk.stamp,
+        # The x64 SDK bundles an x64 Dart with a matching engine-dart-sdk.stamp,
         # so update_dart_sdk.ps1 short-circuits (stamp matches -> return) and keeps x64 Dart;
         # `flutter build windows` then targets the Dart VM's arch = x64, even on this arm64 host.
         # On this native-arm64 runner (PROCESSOR_ARCHITECTURE=ARM64), deleting the stamp and
@@ -300,14 +350,18 @@ jobs:
       # windows-x64-release.zip is built for the 3.24-era x64 engine (matches FLUTTER_VERSION).
       - name: Replace engine with rustdesk custom flutter engine
         if: ${{ matrix.job.arch == 'x86_64' }}
+        shell: pwsh
         run: |
+          $ErrorActionPreference = "Stop"
           flutter doctor -v
           flutter precache --windows
-          Invoke-WebRequest -Uri https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip -OutFile windows-x64-release.zip
+          & curl.exe -fSL --retry 5 --retry-delay 3 -o windows-x64-release.zip https://github.com/rustdesk/engine/releases/download/main/windows-x64-release.zip
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download custom windows-x64-release.zip" }
           # The `main` release is re-uploaded in place: a new engine needs its hash here.
           if ((Get-FileHash windows-x64-release.zip -Algorithm SHA256).Hash -ne 'ec8cabf36ee4ff24c8d98de25b00e70781eb03876265aee84d0fe554a110036e') { throw 'windows-x64-release.zip: SHA-256 mismatch' }
-          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release
-          mv -Force windows-x64-release/*  C:/hostedtoolcache/windows/flutter/stable-${{ env.FLUTTER_VERSION }}-x64/bin/cache/artifacts/engine/windows-x64-release/
+          Expand-Archive -Path windows-x64-release.zip -DestinationPath windows-x64-release -Force
+          Copy-Item -Path "windows-x64-release\*" -Destination "$env:FLUTTER_ROOT\bin\cache\artifacts\engine\windows-x64-release\" -Recurse -Force
+          Remove-Item -Recurse -Force windows-x64-release, windows-x64-release.zip -ErrorAction SilentlyContinue
 
       - name: Patch flutter
         # x64 stays on Flutter 3.24.5, which needs the dropdown filter patch.
