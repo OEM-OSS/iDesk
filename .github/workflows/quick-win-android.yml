@@ -508,9 +508,13 @@ jobs:
                clang \
                cmake \
                curl \
+               gcc-multilib \
                git \
                g++ \
+               g++-multilib \
+               libc6-dev \
                libclang-dev \
+               libunwind-dev \
                llvm-dev \
                nasm \
                ninja-build \
