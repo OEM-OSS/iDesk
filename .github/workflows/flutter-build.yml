@@ -68,7 +68,7 @@ env:
   # for arm64 linux because official Dart SDK does not work
   FLUTTER_ELINUX_VERSION: "3.16.9"
   TAG_NAME: "${{ inputs.upload-tag }}"
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_BINARY_SOURCES: "clear"
   # vcpkg version: 2026.07.29
   # If we change the `VCPKG COMMIT_ID`, please remember:
   # 1. Call `$VCPKG_ROOT/vcpkg x-update-baseline` to update the baseline in `vcpkg.json`.
@@ -225,13 +225,6 @@ jobs:
               build-args: "",
             }
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -371,6 +364,7 @@ jobs:
         run: |
           cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff $(dirname $(dirname $(which flutter)))
           cd $(dirname $(dirname $(which flutter)))
+          git checkout -- .
           if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
             git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
@@ -401,7 +395,7 @@ jobs:
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -414,10 +408,19 @@ jobs:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
           VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
         run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet ${{ matrix.job.vcpkg-triplet }} \
-            --x-install-root="$VCPKG_ROOT/installed"; then
+          vcpkg_ok=0
+          for attempt in 1 2 3; do
+            if "$VCPKG_ROOT/vcpkg" \
+              install \
+              --triplet ${{ matrix.job.vcpkg-triplet }} \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              vcpkg_ok=1
+              break
+            fi
+            echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$vcpkg_ok" -ne 1 ]; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -431,7 +434,7 @@ jobs:
         shell: bash
 
       - name: Save vcpkg binary cache
-        if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: ${{ matrix.job.target }}
@@ -460,20 +463,25 @@ jobs:
 
           # Download printer driver files and extract them to ./rustdesk
           try {
-            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/rustdesk_printer_driver_v4-1.4.zip -OutFile rustdesk_printer_driver_v4-1.4.zip
-            Invoke-WebRequest -Uri https://github.com/rustdesk/hbb_common/releases/download/driver/printer_driver_adapter.zip -OutFile printer_driver_adapter.zip
-
-            # Check and move the files. The hashes live here, not in a sha256sums file from the
-            # same release, so replacing the release assets cannot also replace what they are checked against.
+            $suffix = ''
             $checksum_driver = 'c4cf4d3b48c4d9079b243edc43bb1db03b076282bc259c9f49883e9db20fa8b5'
-            $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256
             $checksum_adapter = 'e90e5d52c8807b4c6293c78a52479338715e0bf396b1b34802777b8c452e6781'
+            if ('${{ matrix.job.arch }}' -eq 'aarch64') {
+                $suffix = '-arm64'
+                $checksum_driver = '40c54efcb5d8d4c3907295d6f6421fbb3950a5302b198d3e8b34b96fb8a87009'
+                $checksum_adapter = 'f22341626fadef002800e52b7c41181e15726b1d51271de1d344df6b7982b7d5'
+            }
+            $baseUrl = 'https://github.com/rustdesk/hbb_common/releases/download/driver'
+            Invoke-WebRequest -Uri "$baseUrl/rustdesk_printer_driver_v4-1.4$suffix.zip" -OutFile rustdesk_printer_driver_v4-1.4.zip
+            Invoke-WebRequest -Uri "$baseUrl/printer_driver_adapter$suffix.zip" -OutFile printer_driver_adapter.zip
+
+            $downloadsum_driver = Get-FileHash -Path rustdesk_printer_driver_v4-1.4.zip -Algorithm SHA256
             $downloadsum_adapter = Get-FileHash -Path printer_driver_adapter.zip -Algorithm SHA256
             if ($checksum_driver -eq $downloadsum_driver.Hash -and $checksum_adapter -eq $downloadsum_adapter.Hash) {
                 Write-Output "rustdesk_printer_driver_v4-1.4, checksums match, extract the file."
                 Expand-Archive rustdesk_printer_driver_v4-1.4.zip -DestinationPath .
                 mkdir ./rustdesk/drivers
-                mv -Force .\rustdesk_printer_driver_v4-1.4 ./rustdesk/drivers/RustDeskPrinterDriver
+                Move-Item -Force ".\rustdesk_printer_driver_v4-1.4$suffix" ./rustdesk/drivers/RustDeskPrinterDriver
                 Expand-Archive printer_driver_adapter.zip -DestinationPath .
                 mv -Force .\printer_driver_adapter.dll ./rustdesk
             } elseif ($checksum_driver -ne $downloadsum_driver.Hash) {
@@ -716,13 +724,6 @@ jobs:
             }
           # - { target: aarch64-pc-windows-msvc, os: windows-2022 }
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -754,7 +755,7 @@ jobs:
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -767,10 +768,19 @@ jobs:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
           VCPKG_DEFAULT_HOST_TRIPLET: ${{ matrix.job.vcpkg-triplet }}
         run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet ${{ matrix.job.vcpkg-triplet }} \
-            --x-install-root="$VCPKG_ROOT/installed"; then
+          vcpkg_ok=0
+          for attempt in 1 2 3; do
+            if "$VCPKG_ROOT/vcpkg" \
+              install \
+              --triplet ${{ matrix.job.vcpkg-triplet }} \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              vcpkg_ok=1
+              break
+            fi
+            echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$vcpkg_ok" -ne 1 ]; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -784,7 +794,7 @@ jobs:
         shell: bash
 
       - name: Save vcpkg binary cache
-        if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: ${{ matrix.job.target }}
@@ -935,13 +945,6 @@ jobs:
               vcpkg-triplet: arm64-ios,
             }
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Install dependencies
         run: |
           HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1 brew install nasm yasm
@@ -959,6 +962,7 @@ jobs:
       - name: Patch flutter
         run: |
           cd $(dirname $(dirname $(which flutter)))
+          git checkout -- .
           if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
@@ -967,14 +971,31 @@ jobs:
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
+
+      - name: Restore vcpkg binary cache
+        id: vcpkg-cache
+        uses: ./.github/actions/vcpkg-cache-restore
+        with:
+          name: ${{ matrix.job.target }}
 
       - name: Install vcpkg dependencies
+        env:
+          VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
         run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet ${{ matrix.job.vcpkg-triplet }} \
-            --x-install-root="$VCPKG_ROOT/installed"; then
+          vcpkg_ok=0
+          for attempt in 1 2 3; do
+            if "$VCPKG_ROOT/vcpkg" \
+              install \
+              --triplet ${{ matrix.job.vcpkg-triplet }} \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              vcpkg_ok=1
+              break
+            fi
+            echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$vcpkg_ok" -ne 1 ]; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -986,6 +1007,12 @@ jobs:
           fi
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
         shell: bash
+
+      - name: Save vcpkg binary cache
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
+        uses: ./.github/actions/vcpkg-cache-save
+        with:
+          name: ${{ matrix.job.target }}
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
@@ -1072,13 +1099,6 @@ jobs:
               vcpkg-triplet: arm64-osx,
             }
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -1172,6 +1192,7 @@ jobs:
         if: ${{ matrix.job.arch == 'x86_64' }}
         run: |
           cd $(dirname $(dirname $(which flutter)))
+          git checkout -- .
           if [[ "3.24.5" == ${{env.FLUTTER_VERSION}} ]]; then
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
@@ -1221,7 +1242,7 @@ jobs:
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -1233,9 +1254,18 @@ jobs:
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
         run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --x-install-root="$VCPKG_ROOT/installed"; then
+          vcpkg_ok=0
+          for attempt in 1 2 3; do
+            if "$VCPKG_ROOT/vcpkg" \
+              install \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              vcpkg_ok=1
+              break
+            fi
+            echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$vcpkg_ok" -ne 1 ]; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -1248,7 +1278,7 @@ jobs:
           head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
 
       - name: Save vcpkg binary cache
-        if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: ${{ matrix.job.target }}
@@ -1628,13 +1658,6 @@ jobs:
           docker-images: true
           swap-storage: false
 
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -1697,6 +1720,7 @@ jobs:
       - name: Patch flutter
         run: |
           cd $(dirname $(dirname $(which flutter)))
+          git checkout -- .
           if [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]]; then
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
@@ -1716,7 +1740,7 @@ jobs:
         with:
           vcpkgDirectory: /opt/artifacts/vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -1742,7 +1766,16 @@ jobs:
               ANDROID_TARGET=x86
             ;;
           esac
-          if ! ./flutter/build_android_deps.sh "${ANDROID_TARGET}"; then
+          vcpkg_ok=0
+          for attempt in 1 2 3; do
+            if ./flutter/build_android_deps.sh "${ANDROID_TARGET}"; then
+              vcpkg_ok=1
+              break
+            fi
+            echo "::warning::build_android_deps.sh attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$vcpkg_ok" -ne 1 ]; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -1755,7 +1788,7 @@ jobs:
         shell: bash
 
       - name: Save vcpkg binary cache
-        if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: ${{ matrix.job.target }}
@@ -1812,12 +1845,26 @@ jobs:
         shell: bash
         env:
           JAVA_HOME: /usr/lib/jvm/java-17-openjdk-amd64
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           # Increase Gradle JVM memory for CI builds
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
           # temporary use debug sign config
           sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          run_flutter_apk() {
+            local target_plat="$1"
+            local ok=0
+            for attempt in 1 2 3; do
+              if flutter build apk "--${{ matrix.job.reltype }}" --target-platform "${target_plat}" --split-per-abi; then
+                ok=1
+                break
+              fi
+              echo "::warning::flutter build apk (${target_plat}) attempt ${attempt}/3 failed; retrying in 5s..."
+              sleep 5
+            done
+            [ "$ok" -eq 1 ] || exit 1
+          }
           case ${{ matrix.job.target }} in
             aarch64-linux-android)
               mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
@@ -1825,7 +1872,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm64 --split-per-abi
+              run_flutter_apk android-arm64
               mv build/app/outputs/flutter-apk/app-arm64-v8a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             armv7-linux-androideabi)
@@ -1834,7 +1881,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/armeabi-v7a/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-arm --split-per-abi
+              run_flutter_apk android-arm
               mv build/app/outputs/flutter-apk/app-armeabi-v7a-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             x86_64-linux-android)
@@ -1843,7 +1890,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86_64/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x64 --split-per-abi
+              run_flutter_apk android-x64
               mv build/app/outputs/flutter-apk/app-x86_64-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
             i686-linux-android)
@@ -1852,7 +1899,7 @@ jobs:
               cp ./target/${{ matrix.job.target }}/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/x86/librustdesk.so
               # build flutter
               pushd flutter
-              flutter build apk "--${{ matrix.job.reltype }}" --target-platform android-x86 --split-per-abi
+              run_flutter_apk android-x86
               mv build/app/outputs/flutter-apk/app-x86-${{ matrix.job.reltype }}.apk ../rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.apk
             ;;
           esac
@@ -1886,7 +1933,7 @@ jobs:
         if: env.ANDROID_SIGNING_KEY != '' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
+          name: rustdesk-${{ env.VERSION }}-universal.apk
           path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
       - name: Publish signed apk package
@@ -1927,13 +1974,6 @@ jobs:
           large-packages: false
           docker-images: true
           swap-storage: false
-
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
 
       - name: Install dependencies
         run: |
@@ -1983,6 +2023,7 @@ jobs:
       - name: Patch flutter
         run: |
           cd $(dirname $(dirname $(which flutter)))
+          git checkout -- .
           if [[ "3.24.5" == ${{env.ANDROID_FLUTTER_VERSION}} ]]; then
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
@@ -2044,7 +2085,16 @@ jobs:
           fi
           # build flutter
           pushd flutter
-          flutter build apk "--${{ env.reltype }}" --target-platform android-arm64,android-arm,android-x64${{ env.x86_target }}
+          apk_ok=0
+          for attempt in 1 2 3; do
+            if flutter build apk "--${{ env.reltype }}" --target-platform android-arm64,android-arm,android-x64${{ env.x86_target }}; then
+              apk_ok=1
+              break
+            fi
+            echo "::warning::flutter build apk (universal) attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          [ "$apk_ok" -eq 1 ] || exit 1
           popd
           mkdir -p signed-apk
           mv ./flutter/build/app/outputs/flutter-apk/app-${{ env.reltype }}.apk signed-apk/rustdesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk
@@ -2075,7 +2125,7 @@ jobs:
         if: env.ANDROID_SIGNING_KEY != '' && env.UPLOAD_ARTIFACT == 'true'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
-          name: rustdesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
+          name: rustdesk-${{ env.VERSION }}-universal.apk
           path: ${{steps.sign-rustdesk.outputs.signedReleaseFile}}
 
       - name: Publish signed apk package
@@ -2122,13 +2172,6 @@ jobs:
               vcpkg-triplet: arm64-linux,
             }
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Maximize build space
         run: |
           sudo rm -rf /opt/ghc
@@ -2195,7 +2238,7 @@ jobs:
         with:
           vcpkgDirectory: /opt/artifacts/vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -2210,10 +2253,19 @@ jobs:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
         run: |
           sudo apt install -y libva-dev && apt show libva-dev
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet ${{ matrix.job.vcpkg-triplet }} \
-            --x-install-root="$VCPKG_ROOT/installed"; then
+          vcpkg_ok=0
+          for attempt in 1 2 3; do
+            if "$VCPKG_ROOT/vcpkg" \
+              install \
+              --triplet ${{ matrix.job.vcpkg-triplet }} \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              vcpkg_ok=1
+              break
+            fi
+            echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$vcpkg_ok" -ne 1 ]; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -2227,7 +2279,7 @@ jobs:
         shell: bash
 
       - name: Save vcpkg binary cache
-        if: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && (matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true') }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) && (matrix.job.arch == 'x86_64' || env.UPLOAD_ARTIFACT == 'true') }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: ${{ matrix.job.target }}
@@ -2263,7 +2315,7 @@ jobs:
         with:
           arch: ${{ matrix.job.arch }}
           distro: ${{ matrix.job.distro }}
-          githubToken: ${{ github.token }}
+          githubToken: ${{ !inputs.upload-artifact && github.token || '' }}
           setup: |
             ls -l "${PWD}"
             ls -l /opt/artifacts/vcpkg/installed
@@ -2275,9 +2327,9 @@ jobs:
             --env "RS_PUB_KEY=${{ env.RS_PUB_KEY }}"
           shell: /bin/bash
           install: |
-            apt-get update -y
+            apt-get -o Acquire::Retries=5 update -y
             echo -e "installing deps"
-            apt-get install -y \
+            apt-get -o Acquire::Retries=5 install -y \
                build-essential \
                clang \
                cmake \
@@ -2902,13 +2954,6 @@ jobs:
               extra_features: ",unix-file-copy-paste",
             }
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -2951,7 +2996,7 @@ jobs:
         with:
           arch: ${{ matrix.job.arch }}
           distro: ${{ matrix.job.distro }}
-          githubToken: ${{ github.token }}
+          githubToken: ${{ !inputs.upload-artifact && github.token || '' }}
           setup: |
             ls -l "${PWD}"
           dockerRunArgs: |
@@ -2961,8 +3006,8 @@ jobs:
             --env "RS_PUB_KEY=${{ env.RS_PUB_KEY }}"
           shell: /bin/bash
           install: |
-            apt-get update
-            apt-get install -y \
+            apt-get -o Acquire::Retries=5 update
+            apt-get -o Acquire::Retries=5 install -y \
                build-essential \
                clang \
                curl \
@@ -2999,7 +3044,7 @@ jobs:
             # are no prebuilts available from Kitware and Microsoft
             if [ "${{ matrix.job.vcpkg-triplet }}" = "arm-linux" ]; then
               # install gcc/g++ 8 for vcpkg and OpenSSL headers for CMake
-              apt-get install -y gcc-8 g++-8
+              apt-get -o Acquire::Retries=5 install -y gcc-8 g++-8
               # bootstrap CMake amd add it to PATH
               git clone --depth 1 https://github.com/kitware/cmake -b "v${{ env.SCITER_ARMV7_CMAKE_VERSION }}" /tmp/cmake
               # The commit the tag points to, because a tag can be moved.
@@ -3034,7 +3079,7 @@ jobs:
             # rust
             pushd /opt
             # do not use rustup, because memory overflow in qemu
-            wget --output-document rust.tar.gz https://static.rust-lang.org/dist/rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }}.tar.gz
+            wget --tries=5 --retry-connrefused --output-document rust.tar.gz https://static.rust-lang.org/dist/rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }}.tar.gz
             # From static.rust-lang.org/dist/channel-rust-<version>.toml; a new Rust version or target needs its line.
             case rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }} in
               rust-1.75.0-x86_64-unknown-linux-gnu) RUST_SHA256=473978b6f8ff216389f9e89315211c6b683cf95a966196e7914b46e8cf0d74f6 ;;
@@ -3048,7 +3093,7 @@ jobs:
             rm -rf rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }}
             popd
             # install newer nasm for aom
-            wget --output-document nasm.deb "http://ftp.us.debian.org/debian/pool/main/n/nasm/nasm_${{ env.SCITER_NASM_DEBVERSION }}_${{ matrix.job.deb_arch }}.deb"
+            wget --tries=5 --retry-connrefused --output-document nasm.deb "http://ftp.us.debian.org/debian/pool/main/n/nasm/nasm_${{ env.SCITER_NASM_DEBVERSION }}_${{ matrix.job.deb_arch }}.deb"
             # From the Debian bullseye Packages index; this is plain http, so the hash is the only check.
             case nasm_${{ env.SCITER_NASM_DEBVERSION }}_${{ matrix.job.deb_arch }} in
               nasm_2.15.05-1_amd64) NASM_SHA256=c860caec653b865d5b83359452d97b11f1b3ba5b18b07cac554cf72550b3bfc9 ;;
@@ -3078,7 +3123,16 @@ jobs:
             export VCPKG_ROOT=/opt/artifacts/vcpkg
             # remove this when support higher version
             export USE_AOM_391=1
-            if ! $VCPKG_ROOT/vcpkg install --triplet ${{ matrix.job.vcpkg-triplet }} --x-install-root="$VCPKG_ROOT/installed"; then
+            vcpkg_ok=0
+            for attempt in 1 2 3; do
+              if "$VCPKG_ROOT/vcpkg" install --triplet ${{ matrix.job.vcpkg-triplet }} --x-install-root="$VCPKG_ROOT/installed"; then
+                vcpkg_ok=1
+                break
+              fi
+              echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
+              sleep 5
+            done
+            if [ "$vcpkg_ok" -ne 1 ]; then
               find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
                 echo "$_1:"
                 echo "======"
@@ -3248,15 +3302,15 @@ jobs:
         with:
           arch: ${{ matrix.job.arch }}
           distro: ${{ matrix.job.distro }}
-          githubToken: ${{ github.token }}
+          githubToken: ${{ !inputs.upload-artifact && github.token || '' }}
           setup: |
             ls -l "${PWD}"
           dockerRunArgs: |
             --volume "${PWD}:/workspace"
           shell: /bin/bash
           install: |
-            apt-get update -y
-            apt-get install -y git flatpak flatpak-builder
+            apt-get -o Acquire::Retries=5 update -y
+            apt-get -o Acquire::Retries=5 install -y git flatpak flatpak-builder
           run: |
             # disable git safe.directory
             git config --global --add safe.directory "*"

@@ -40,7 +40,7 @@ env:
   LLVM_VERSION: "15.0.6"
   FLUTTER_VERSION: "3.24.5"
   ANDROID_FLUTTER_VERSION: "3.24.5"
-  VCPKG_BINARY_SOURCES: "clear;x-gha,readwrite"
+  VCPKG_BINARY_SOURCES: "clear"
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VERSION: "1.5.5"
   NDK_VERSION: "r28c"
@@ -122,6 +122,7 @@ jobs:
             cargo install flutter_rust_bridge_codegen --version ${{ env.FLUTTER_RUST_BRIDGE_VERSION }} --features "uuid" --locked
           fi
           chmod +x ~/.cargo/bin/cargo-expand ~/.cargo/bin/flutter_rust_bridge_codegen
+          git checkout -- flutter/pubspec.yaml flutter/pubspec.lock
           sed -i -e 's/extended_text: 14.0.0/extended_text: 13.0.0/g' flutter/pubspec.yaml
           git apply .github/patches/flutter_3.22_bridge_pubspec.lock.diff
           pushd flutter && flutter pub get --enforce-lockfile && popd
@@ -161,13 +162,6 @@ jobs:
     needs: [generate-bridge, build-topmost-window]
     runs-on: windows-2022
     steps:
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
@@ -257,8 +251,10 @@ jobs:
       - name: Patch flutter
         shell: bash
         run: |
-          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "$(dirname "$(dirname "$(which flutter)")")"
-          cd "$(dirname "$(dirname "$(which flutter)")")"
+          FLUTTER_DIR="$(dirname "$(dirname "$(which flutter)")")"
+          cp .github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff "${FLUTTER_DIR}/"
+          cd "${FLUTTER_DIR}"
+          git checkout -- .
           if [[ "3.24.5" == "${{ env.FLUTTER_VERSION }}" ]]; then
             git apply flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
@@ -274,12 +270,12 @@ jobs:
           targets: x86_64-pc-windows-msvc
           components: "rustfmt"
 
-      - name: Setup vcpkg with Github Actions binary cache
+      - name: Setup vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgDirectory: C:\vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -293,10 +289,19 @@ jobs:
           VCPKG_DEFAULT_HOST_TRIPLET: x64-windows-static
         shell: bash
         run: |
-          if ! $VCPKG_ROOT/vcpkg \
-            install \
-            --triplet x64-windows-static \
-            --x-install-root="$VCPKG_ROOT/installed"; then
+          vcpkg_ok=0
+          for attempt in 1 2 3; do
+            if "$VCPKG_ROOT/vcpkg" \
+              install \
+              --triplet x64-windows-static \
+              --x-install-root="$VCPKG_ROOT/installed"; then
+              vcpkg_ok=1
+              break
+            fi
+            echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$vcpkg_ok" -ne 1 ]; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -308,7 +313,7 @@ jobs:
           fi
 
       - name: Save vcpkg binary cache
-        if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: x86_64-pc-windows-msvc
@@ -452,13 +457,6 @@ jobs:
           docker-images: true
           swap-storage: false
 
-      - name: Export GitHub Actions cache environment variables
-        uses: actions/github-script@d7906e4ad0b1822421a7e6a35d5ca353c962f410 # v6
-        with:
-          script: |
-            core.exportVariable('ACTIONS_CACHE_URL', process.env.ACTIONS_CACHE_URL || '');
-            core.exportVariable('ACTIONS_RUNTIME_TOKEN', process.env.ACTIONS_RUNTIME_TOKEN || '');
-
       - name: Install dependencies
         run: |
           sudo apt-get update
@@ -516,11 +514,11 @@ jobs:
         with:
           channel: "stable"
           flutter-version: ${{ env.ANDROID_FLUTTER_VERSION }}
-          cache: true
 
       - name: Patch flutter
         run: |
           cd "$(dirname "$(dirname "$(which flutter)")")"
+          git checkout -- .
           if [[ "3.24.5" == "${{ env.ANDROID_FLUTTER_VERSION }}" ]]; then
             git apply "${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff"
           fi
@@ -535,12 +533,12 @@ jobs:
           ndk-version: ${{ env.NDK_VERSION }}
           add-to-path: true
 
-      - name: Setup vcpkg with Github Actions binary cache
+      - name: Setup vcpkg
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
           vcpkgDirectory: /opt/artifacts/vcpkg
           vcpkgGitCommitId: ${{ env.VCPKG_COMMIT_ID }}
-          doNotCache: false
+          doNotCache: true
 
       - name: Restore vcpkg binary cache
         id: vcpkg-cache
@@ -553,7 +551,16 @@ jobs:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
         shell: bash
         run: |
-          if ! ./flutter/build_android_deps.sh "arm64-v8a"; then
+          vcpkg_ok=0
+          for attempt in 1 2 3; do
+            if ./flutter/build_android_deps.sh "arm64-v8a"; then
+              vcpkg_ok=1
+              break
+            fi
+            echo "::warning::build_android_deps.sh attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          if [ "$vcpkg_ok" -ne 1 ]; then
             find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
               echo "$_1:"
               echo "======"
@@ -565,7 +572,7 @@ jobs:
           fi
 
       - name: Save vcpkg binary cache
-        if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: aarch64-linux-android
@@ -616,7 +623,16 @@ jobs:
           cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" ./flutter/android/app/src/main/jniLibs/arm64-v8a/
           cp ./target/aarch64-linux-android/release/liblibrustdesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/librustdesk.so
           pushd flutter
-          flutter build apk --release --target-platform android-arm64 --split-per-abi
+          apk_ok=0
+          for attempt in 1 2 3; do
+            if flutter build apk --release --target-platform android-arm64 --split-per-abi; then
+              apk_ok=1
+              break
+            fi
+            echo "::warning::flutter build apk attempt ${attempt}/3 failed; retrying in 5s..."
+            sleep 5
+          done
+          [ "$apk_ok" -eq 1 ] || exit 1
           popd
           mkdir -p ./signed-apk
           mv ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "./signed-apk/idesk-${VERSION}-arm64-v8a.apk"
