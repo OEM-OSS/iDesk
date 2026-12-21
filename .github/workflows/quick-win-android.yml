@@ -426,14 +426,17 @@ jobs:
       - name: Write Windows direct download link to Build Summary
         shell: bash
         run: |
-          SERVER_HOST="${RENDEZVOUS_SERVER:-snoss.cc}"
-          SERVER_API="${API_SERVER:-https://snoss.cc}"
+          plain_text() {
+            python3 -c 'import sys; s = sys.argv[1]; print(s.replace("&", "&amp;").replace(":", "&#58;").replace(".", "&#46;").replace("/", "&#47;").replace("@", "&#64;"), end="")' "$1"
+          }
+          SERVER_HOST="$(plain_text "${RENDEZVOUS_SERVER:-snoss.cc}")"
+          SERVER_API="$(plain_text "${API_SERVER:-https://snoss.cc}")"
           {
             echo "### Windows 安装包"
             echo ""
             echo "| 项目 | 详情 |"
             echo "| :--- | :--- |"
-            echo "| **一键下载直链** | **[点击直接下载 ${{ steps.prepare_win.outputs.file_name }}](${{ steps.upload_win.outputs.artifact-url }})** |"
+            echo "| **一键下载直链** | **[点击直接下载](${{ steps.upload_win.outputs.artifact-url }})** |"
             echo "| **文件大小** | ${{ steps.prepare_win.outputs.file_size }} |"
             echo "| **ID / Relay** | ${SERVER_HOST} |"
             echo "| **Web / API** | ${SERVER_API} |"
@@ -693,14 +696,17 @@ jobs:
       - name: Write Android direct download link to Build Summary
         shell: bash
         run: |
-          SERVER_HOST="${RENDEZVOUS_SERVER:-snoss.cc}"
-          SERVER_API="${API_SERVER:-https://snoss.cc}"
+          plain_text() {
+            python3 -c 'import sys; s = sys.argv[1]; print(s.replace("&", "&amp;").replace(":", "&#58;").replace(".", "&#46;").replace("/", "&#47;").replace("@", "&#64;"), end="")' "$1"
+          }
+          SERVER_HOST="$(plain_text "${RENDEZVOUS_SERVER:-snoss.cc}")"
+          SERVER_API="$(plain_text "${API_SERVER:-https://snoss.cc}")"
           {
             echo "### Android 安装包"
             echo ""
             echo "| 项目 | 详情 |"
             echo "| :--- | :--- |"
-            echo "| **一键下载直链** | **[点击直接下载 ${{ steps.prepare_apk.outputs.file_name }}](${{ steps.upload_apk.outputs.artifact-url }})** |"
+            echo "| **一键下载直链** | **[点击直接下载](${{ steps.upload_apk.outputs.artifact-url }})** |"
             echo "| **文件大小** | ${{ steps.prepare_apk.outputs.file_size }} |"
             echo "| **签名状态** | ${{ steps.prepare_apk.outputs.sign_mode }} |"
             echo "| **ID / Relay** | ${SERVER_HOST} |"
