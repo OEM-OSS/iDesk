@@ -1317,7 +1317,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             return format!("http://{}", s);
         }
     }
-    "https://admin.rustdesk.com".to_owned()
+    config::API_SERVER.to_owned()
 }
 
 #[inline]
@@ -2466,7 +2466,14 @@ pub fn create_symmetric_key_msg(their_pk_b: [u8; 32]) -> (Bytes, Bytes, secretbo
 
 #[inline]
 pub fn using_public_server() -> bool {
-    crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server")).is_empty()
+    let custom = crate::get_custom_rendezvous_server(get_option("custom-rendezvous-server"));
+    if !custom.is_empty() {
+        return is_public(&custom);
+    }
+    config::RENDEZVOUS_SERVERS
+        .first()
+        .map(|s| is_public(s))
+        .unwrap_or(false)
 }
 
 pub struct ThrottledInterval {

@@ -113,8 +113,26 @@ const CHARS: &[char] = &[
     'm', 'n', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
 ];
 
-pub const RENDEZVOUS_SERVERS: &[&str] = &["rs-ny.rustdesk.com"];
-pub const RS_PUB_KEY: &str = "OeVuKk5nlHiXp+APNn0Y3pC1Iwpwn44JGqrQCsWqmBw=";
+const fn non_empty_or<'a>(opt: Option<&'a str>, fallback: &'a str) -> &'a str {
+    match opt {
+        Some(s) => {
+            if s.is_empty() {
+                fallback
+            } else {
+                s
+            }
+        }
+        None => fallback,
+    }
+}
+
+pub const RENDEZVOUS_SERVERS: &[&str] =
+    &[non_empty_or(option_env!("RENDEZVOUS_SERVER"), "snoss.cc")];
+pub const RS_PUB_KEY: &str = non_empty_or(
+    option_env!("RS_PUB_KEY"),
+    "h7VMnMh9WDADvXDSgtHvN3eZ9lj5xizV2piUeh7nUTQ=",
+);
+pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://snoss.cc");
 
 pub const RENDEZVOUS_PORT: i32 = 21116;
 pub const RELAY_PORT: i32 = 21117;

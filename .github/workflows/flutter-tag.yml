@@ -1,7 +1,31 @@
-name: Flutter Tag Build
+name: Full Platform Release Build
+
+permissions:
+  contents: write
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "GitHub Release tag to publish all platform packages under (e.g. nightly or v1.5.5)"
+        required: false
+        default: "nightly"
+        type: string
+      rendezvous_server:
+        description: "Optional ID/Rendezvous server override (leave empty for built-in snoss.cc or repo var)"
+        required: false
+        default: ""
+        type: string
+      api_server:
+        description: "Optional Web/API server URL override (leave empty for built-in https://snoss.cc or repo var)"
+        required: false
+        default: ""
+        type: string
+      rs_pub_key:
+        description: "Optional Ed25519 public key override (leave empty for built-in key or repo var)"
+        required: false
+        default: ""
+        type: string
   push:
     tags:
       - 'v[0-9]+.[0-9]+.[0-9]+'
@@ -15,5 +39,8 @@ jobs:
     secrets: inherit
     with:
       upload-artifact: true
-      upload-tag: ${{ github.ref_name }}
-      publish-update-metadata: ${{ github.repository == 'rustdesk/rustdesk' }}
+      upload-tag: ${{ github.event_name == 'workflow_dispatch' && (inputs.release_tag || 'nightly') || github.ref_name }}
+      rendezvous-server: ${{ inputs.rendezvous_server }}
+      api-server: ${{ inputs.api_server }}
+      rs-pub-key: ${{ inputs.rs_pub_key }}
+      publish-update-metadata: false

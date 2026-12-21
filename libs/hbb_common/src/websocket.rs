@@ -522,7 +522,17 @@ pub fn check_ws(endpoint: &str) -> String {
         (format!("{}{}{}", endpoint_host, port, domain_path), true)
     };
     let protocol = if is_domain {
-        let api_server = Config::get_option("api-server");
+        let mut api_server = Config::get_option("api-server");
+        if api_server.is_empty()
+            && crate::config::RENDEZVOUS_SERVERS.iter().any(|server| {
+                split_host_port(server)
+                    .map(|(h, _)| h)
+                    .unwrap_or_else(|| server.to_string())
+                    .eq_ignore_ascii_case(&endpoint_host)
+            })
+        {
+            api_server = crate::config::API_SERVER.to_owned();
+        }
         if api_server.starts_with("https") {
             "wss"
         } else {
