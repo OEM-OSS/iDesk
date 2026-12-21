@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       build_windows:
-        description: "编译 Windows x86-64 EXE"
+        description: "编译 Windows x86-x64 EXE"
         required: false
         default: true
         type: boolean
@@ -155,8 +155,8 @@ jobs:
       platform: x64
       target_version: Windows10
 
-  windows-x64:
-    name: Windows x86-64 EXE
+  windows-x86-x64:
+    name: Windows x86-x64 EXE
     if: ${{ inputs.build_windows }}
     needs: [generate-bridge, build-topmost-window]
     runs-on: windows-2022
@@ -313,7 +313,7 @@ jobs:
         with:
           name: x86_64-pc-windows-msvc
 
-      - name: Build Windows x64 application & drivers
+      - name: Build Windows x86-x64 application & drivers
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -384,7 +384,7 @@ jobs:
           python3 ./generate.py -f ../../rustdesk/ -o . -e ../../rustdesk/rustdesk.exe
           popd
           mkdir -p ./SignOutput
-          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/idesk-${VERSION}-x86_64.exe"
+          mv ./target/release/rustdesk-portable-packer.exe "./SignOutput/idesk-${VERSION}-x86-x64.exe"
 
       - name: Sign self-extracting EXE (optional)
         if: env.SIGN_BASE_URL != '-2'
@@ -396,7 +396,7 @@ jobs:
         id: prepare_win
         shell: bash
         run: |
-          FINAL_EXE="./SignOutput/idesk-${VERSION}-x86_64.exe"
+          FINAL_EXE="./SignOutput/idesk-${VERSION}-x86-x64.exe"
           if [[ ! -f "${FINAL_EXE}" ]]; then
             echo "::error::Expected ${FINAL_EXE} not found!"
             exit 1
@@ -405,12 +405,12 @@ jobs:
           FILE_SHA256=$(sha256sum "${FINAL_EXE}" | awk '{print $1}')
           {
             echo "exe_path=${FINAL_EXE}"
-            echo "file_name=idesk-${VERSION}-x86_64.exe"
+            echo "file_name=idesk-${VERSION}-x86-x64.exe"
             echo "file_size=${FILE_SIZE}"
             echo "sha256=${FILE_SHA256}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Upload Windows x86_64 EXE (direct unzipped download)
+      - name: Upload Windows x86-x64 EXE
         id: upload_win
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
@@ -666,7 +666,7 @@ jobs:
             echo "sign_mode=${SIGN_MODE}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Upload Android arm64-v8a APK (direct unzipped download)
+      - name: Upload Android arm64-v8a APK
         id: upload_apk
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
