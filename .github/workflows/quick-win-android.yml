@@ -17,17 +17,17 @@ on:
         default: true
         type: boolean
       rendezvous_server:
-        description: "覆盖 ID / 中继服 (留空使用内置 snoss.cc)"
+        description: "覆盖 ID / 中继服"
         required: false
         default: ""
         type: string
       api_server:
-        description: "覆盖 Web / API (留空使用内置 https://snoss.cc)"
+        description: "覆盖 Web / API"
         required: false
         default: ""
         type: string
       rs_pub_key:
-        description: "覆盖公钥 (留空使用内置公钥)"
+        description: "覆盖公钥"
         required: false
         default: ""
         type: string
