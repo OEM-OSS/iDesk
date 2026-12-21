@@ -37,7 +37,6 @@ env:
   RUST_VERSION: "1.75" # sciter failed on m1 with 1.78 because of https://blog.rust-lang.org/2024/03/30/i128-layout-update.html
   MAC_RUST_VERSION: "1.81" # 1.81 is requred for macos, because of https://github.com/yury/cidre requires 1.81
   CARGO_NDK_VERSION: "3.1.2"
-  SCITER_ARMV7_CMAKE_VERSION: "3.29.7"
   SCITER_NASM_DEBVERSION: "2.15.05-1"
   LLVM_VERSION: "15.0.6"
   # The builds below hold pub packages to flutter/pubspec.lock (`flutter pub get --enforce-lockfile`),
@@ -77,7 +76,7 @@ env:
   # 2. Update the `VCPKG_COMMIT_ID` in `ci.yml` and `playground.yml`.
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VCPKG_CMAKE_VERSION: "4.3.0"
-  ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13, got "/opt/artifacts/vcpkg/vcpkg: No such file or directory" with latest version
+  ARMV7_VCPKG_COMMIT_ID: "6f29f12e82a8293156836ad81cc9bf5af41fe836" # 2025.01.13 arm-linux ports
   VERSION: "1.5.5"
   NDK_VERSION: "r28c"
   #signing keys env variable checks
@@ -165,6 +164,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             idesk.sbom.json
 
@@ -699,6 +699,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             ./SignOutput/idesk-*.msi
             ./SignOutput/idesk-*.exe
@@ -926,6 +927,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             ./SignOutput/idesk-*.exe
 
@@ -1070,13 +1072,15 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             idesk-${{ env.VERSION }}-ios-${{ matrix.job.arch }}-unsigned.ipa
 
 
   build-for-macOS:
     name: ${{ matrix.job.target }}
-    runs-on: ${{ matrix.job.os }}
+    # Use a different hosted ARM image on retries after runner capacity failures.
+    runs-on: ${{ matrix.job.arch == 'aarch64' && github.run_attempt != '1' && 'macos-26' || matrix.job.os }}
     needs: [generate-bridge]
     strategy:
       fail-fast: false
@@ -1092,7 +1096,7 @@ jobs:
             }
           - {
               target: aarch64-apple-darwin,
-              os: macos-26,
+              os: macos-15,
               # extra-build-args: "--disable-flutter-texture-render", # disable this for mac, because we see a lot of users reporting flickering both on arm and x64, and we can not confirm if texture rendering has better performance if htere is no vram, https://github.com/rustdesk/rustdesk/issues/6296
               extra-build-args: "--screencapturekit",
               extra-cargo-features: ",screencapturekit",
@@ -1296,6 +1300,12 @@ jobs:
 
       - name: Build idesk
         run: |
+          # Keep signed and tagged releases on the normal release profile.
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/test &&
+                -z "$MACOS_P12_BASE64" && "$PUBLISH_UPDATE_METADATA" != true ]]; then
+            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
           if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
             MIN_MACOS_VERSION="12.3"
             sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
@@ -1394,6 +1404,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             idesk*-${{ matrix.job.arch }}.dmg
 
@@ -1504,6 +1515,7 @@ jobs:
           prerelease: true
           fail_on_unmatched_files: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             ./artifacts/idesk-${{ env.VERSION }}-x86_64.exe
             ./artifacts/idesk-${{ env.VERSION }}-x86_64.msi
@@ -1521,6 +1533,7 @@ jobs:
           prerelease: true
           fail_on_unmatched_files: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: ./idesk-update.json.sig
 
       # Clients discover the release through metadata, so publish it only after every referenced asset.
@@ -1530,6 +1543,7 @@ jobs:
           prerelease: true
           fail_on_unmatched_files: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: ./idesk-update.json
 
   publish_unsigned:
@@ -1616,6 +1630,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: idesk-${{ env.VERSION }}-unsigned.tar.gz
 
   build-idesk-android:
@@ -1943,6 +1958,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             ${{steps.sign-idesk.outputs.signedReleaseFile}}
 
@@ -1952,6 +1968,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             signed-apk/idesk-${{ env.VERSION }}-${{ matrix.job.arch }}.apk
 
@@ -2135,6 +2152,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             ${{steps.sign-idesk.outputs.signedReleaseFile}}
 
@@ -2144,6 +2162,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             signed-apk/idesk-${{ env.VERSION }}-universal${{ env.suffix }}.apk
 
@@ -2569,6 +2588,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             idesk-*.deb
             idesk-*.rpm
@@ -2581,6 +2601,7 @@ jobs:
         with:
           name: idesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
           path: idesk-${{ env.VERSION }}-${{ matrix.job.arch }}.deb
+          if-no-files-found: error
 
       # only x86_64 for arch since we can not find newest arm64 docker image to build
       # old arch image does not make sense for arch since it is "arch" which always update to date
@@ -2627,6 +2648,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             res/idesk-${{ env.VERSION }}*.zst
 
@@ -2914,6 +2936,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             ${{ env.DEB }}
 
@@ -2932,7 +2955,6 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # use a high level qemu-user-static
         job:
           - {
               arch: x86_64,
@@ -2944,35 +2966,11 @@ jobs:
               vcpkg-triplet: x64-linux,
               extra_features: ",hwcodec,unix-file-copy-paste",
             }
-          - {
-              arch: armv7,
-              target: armv7-unknown-linux-gnueabihf,
-              on: ubuntu-22.04-arm,
-              distro: ubuntu18.04-rustdesk,
-              deb_arch: armhf,
-              sciter_arch: arm32,
-              vcpkg-triplet: arm-linux,
-              extra_features: ",unix-file-copy-paste",
-            }
     steps:
       - name: Checkout source code
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
         with:
           persist-credentials: false
-
-      - name: Modify vcpkg.json for armv7
-        if: matrix.job.vcpkg-triplet == 'arm-linux'
-        run: |
-          # Replace the baseline in vcpkg.json with ARMV7_VCPKG_COMMIT_ID for armv7 builds
-          sed -i 's/"baseline": ".*"/"baseline": "${{ env.ARMV7_VCPKG_COMMIT_ID }}"/' vcpkg.json
-          echo "Modified vcpkg.json for armv7 build:"
-          grep -A 2 -B 2 '"baseline"' vcpkg.json
-
-      - name: Set Swap Space
-        if: matrix.job.arch == 'armv7'
-        uses: pierotofy/set-swap-space@49819abfb41bd9b44fb781159c033dba90353a7c # v1.0
-        with:
-          swap-size-gb: 12
 
       - name: Free Space
         run: |
@@ -2991,20 +2989,9 @@ jobs:
           RUST_TOOLCHAIN_VERSION=$(cargo --version | awk '{print $2}')
           echo "RUST_TOOLCHAIN_VERSION=$RUST_TOOLCHAIN_VERSION" >> $GITHUB_ENV
 
-      # run-on-arch builds the armhf image before its setup script runs.
-      # Register ARM32 on the ARM64 host before the first Dockerfile RUN.
-      - name: Enable ARMv7 emulation for Sciter
-        if: matrix.job.arch == 'armv7'
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
-        with:
-          platforms: arm
-          cache-image: false
-
       - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # no release tag; commit 2026-05-26
         name: Build idesk sciter binary for ${{ matrix.job.arch }}
         id: vcpkg
-        env:
-          DOCKER_DEFAULT_PLATFORM: ${{ matrix.job.arch == 'armv7' && 'linux/arm/v7' || '' }}
         with:
           arch: ${{ matrix.job.arch }}
           distro: ${{ matrix.job.distro }}
@@ -3052,25 +3039,6 @@ jobs:
                xz-utils \
                zip \
                libssl-dev
-            # arm-linux needs CMake and vcokg built from source as there
-            # are no prebuilts available from Kitware and Microsoft
-            if [ "${{ matrix.job.vcpkg-triplet }}" = "arm-linux" ]; then
-              # install gcc/g++ 8 for vcpkg and OpenSSL headers for CMake
-              apt-get -o Acquire::Retries=5 install -y gcc-8 g++-8
-              # bootstrap CMake amd add it to PATH
-              git clone --depth 1 https://github.com/kitware/cmake -b "v${{ env.SCITER_ARMV7_CMAKE_VERSION }}" /tmp/cmake
-              # The commit the tag points to, because a tag can be moved.
-              case ${{ env.SCITER_ARMV7_CMAKE_VERSION }} in
-                3.29.7) CMAKE_COMMIT=928571f3c25637ed7d38fb100b3966ce1e2ab51f ;;
-              esac
-              [ "$(git -C /tmp/cmake rev-parse HEAD)" = "${CMAKE_COMMIT:?no pinned CMake commit for this version}" ] || exit 1
-              pushd /tmp/cmake
-              ./bootstrap --generator='Unix Makefiles' "--prefix=/opt/cmake-${{ env.SCITER_ARMV7_CMAKE_VERSION }}-linux-armhf"
-              make -j1 install
-              popd
-              rm -rf /tmp/cmake
-              export PATH="/opt/cmake-${{ env.SCITER_ARMV7_CMAKE_VERSION }}-linux-armhf/bin:$PATH"
-            fi
             # bootstrap vcpkg and set VCPKG_ROOT
             export VCPKG_ROOT=/opt/artifacts/vcpkg
             mkdir -p /opt/artifacts
@@ -3078,14 +3046,8 @@ jobs:
             rm -rf vcpkg
             git clone https://github.com/microsoft/vcpkg
             pushd vcpkg
-            # build vcpkg helper executable with gcc-8 for arm-linux but use prebuilt one on x64-linux
-            if [ "${{ matrix.job.vcpkg-triplet }}" = "arm-linux" ]; then
-              git reset --hard ${{ env.ARMV7_VCPKG_COMMIT_ID }}
-              CC=/usr/bin/gcc-8 CXX=/usr/bin/g++-8 sh bootstrap-vcpkg.sh -disableMetrics
-            else
-              git reset --hard ${{ env.VCPKG_COMMIT_ID }}
-              sh bootstrap-vcpkg.sh -disableMetrics
-            fi
+            git reset --hard ${{ env.VCPKG_COMMIT_ID }}
+            sh bootstrap-vcpkg.sh -disableMetrics
             popd
             popd
             # rust
@@ -3095,7 +3057,6 @@ jobs:
             # From static.rust-lang.org/dist/channel-rust-<version>.toml; a new Rust version or target needs its line.
             case rust-${{env.RUST_TOOLCHAIN_VERSION}}-${{ matrix.job.target }} in
               rust-1.75.0-x86_64-unknown-linux-gnu) RUST_SHA256=473978b6f8ff216389f9e89315211c6b683cf95a966196e7914b46e8cf0d74f6 ;;
-              rust-1.75.0-armv7-unknown-linux-gnueabihf) RUST_SHA256=bd876a75f72040d96be2fb882770b16b482ac0ab15d7e3ad24e6d25b7c74bcf7 ;;
             esac
             echo "${RUST_SHA256:?no pinned SHA-256 for this Rust tarball}  rust.tar.gz" | sha256sum -c - || exit 1
             tar -zxvf rust.tar.gz > /dev/null && rm rust.tar.gz
@@ -3109,7 +3070,6 @@ jobs:
             # From the Debian bullseye Packages index; this is plain http, so the hash is the only check.
             case nasm_${{ env.SCITER_NASM_DEBVERSION }}_${{ matrix.job.deb_arch }} in
               nasm_2.15.05-1_amd64) NASM_SHA256=c860caec653b865d5b83359452d97b11f1b3ba5b18b07cac554cf72550b3bfc9 ;;
-              nasm_2.15.05-1_armhf) NASM_SHA256=b75ac48595c6029e043f72c32024a1d7c5d18a54b57aca2e61a2114c7019a8a6 ;;
             esac
             echo "${NASM_SHA256:?no pinned SHA-256 for this nasm package}  nasm.deb" | sha256sum -c - || exit 1
             dpkg -i nasm.deb
@@ -3119,11 +3079,6 @@ jobs:
             git config --global --add safe.directory "*"
             # set python3.7 as default python3
             update-alternatives --install /usr/bin/python3 python3 /usr/bin/python3.7 1
-            # add built CMake to PATH and set VCPKG_FORCE_SYSTEM_BINARIES Afor arm-linux
-            if [ "${{ matrix.job.vcpkg-triplet }}" = "arm-linux" ]; then
-              export PATH="/opt/cmake-${{ env.SCITER_ARMV7_CMAKE_VERSION }}-linux-armhf/bin:$PATH"
-              export VCPKG_FORCE_SYSTEM_BINARIES=1
-            fi
             # edit cargo config
             mkdir -p ~/.cargo/
             echo """
@@ -3158,16 +3113,6 @@ jobs:
             # build idesk
             python3 ./res/inline-sciter.py
             export CARGO_INCREMENTAL=0
-            # armv7 is the only 32-bit target in this job that links the whole binary, and the
-            # release profile uses fat LTO with codegen-units=1. LLVM then merges every module
-            # into a single unit and runs past the ~3GB address space a 32-bit process gets,
-            # aborting rustc with "Rust cannot catch foreign exceptions" (a C++ bad_alloc from
-            # LLVM unwinding into rustc's Rust frames). Thin LTO keeps peak memory bounded and
-            # still allows cross-crate inlining; 64-bit targets keep fat LTO untouched.
-            if [ "${{ matrix.job.arch }}" = "armv7" ]; then
-              export CARGO_PROFILE_RELEASE_LTO=thin
-              export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-            fi
             cargo build --locked --features inline${{ matrix.job.extra_features }} --release --bins --jobs 1
             # make debian package
             mkdir -p ./Release
@@ -3175,7 +3120,6 @@ jobs:
             wget -O ./Release/libsciter-gtk.so https://github.com/c-smile/sciter-sdk/raw/f33df075d9eb2f8d252cb88f1b2c8096e56197ed/bin.lnx/${{ matrix.job.sciter_arch }}/libsciter-gtk.so
             case ${{ matrix.job.sciter_arch }} in
               x64) SCITER_SHA256=a1682fbf55e004f1862d6ace31b5220121d20906bdbf308d0a9237b451e4db86 ;;
-              arm32) SCITER_SHA256=e68092ef9182ab42c69f0954de5709ccc9266a2e73af47dc1eeab3a5114fe435 ;;
             esac
             echo "${SCITER_SHA256:?no pinned SHA-256 for this sciter_arch}  ./Release/libsciter-gtk.so" | sha256sum -c - || exit 1
             export DEB_ARCH=${{ matrix.job.deb_arch }}
@@ -3195,6 +3139,8 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
           files: |
             idesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
 
@@ -3204,6 +3150,55 @@ jobs:
         with:
           name: idesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
           path: idesk-${{ env.VERSION }}-${{ matrix.job.arch }}-sciter.deb
+          if-no-files-found: error
+
+  # Flatpak consumes the amd64 Sciter DEB only. Keep armhf out of that
+  # matrix so it cannot hold up the three Flatpak jobs.
+  build-idesk-linux-sciter-armv7:
+    if: ${{ inputs.upload-artifact }}
+    needs: [validate-update-metadata-keys]
+    runs-on: ubuntu-22.04
+    name: build-idesk-linux-sciter armv7-unknown-linux-gnueabihf
+    timeout-minutes: 90
+    steps:
+      - name: Checkout source code
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install native Rust with the ARMv7 standard library
+        uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # v1
+        with:
+          toolchain: ${{ env.SCITER_RUST_VERSION }}
+          targets: armv7-unknown-linux-gnueabihf
+
+      - name: Cross-compile and verify the ARMv7 Sciter DEB
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run --rm --platform linux/amd64 \
+            --volume "$PWD:/workspace" --workdir /workspace \
+            --volume "$(rustc --print sysroot):/opt/rust:ro" \
+            --env ARMV7_VCPKG_COMMIT_ID --env VERSION \
+            --env RENDEZVOUS_SERVER --env API_SERVER --env RS_PUB_KEY \
+            amd64/ubuntu:18.04@sha256:dca176c9663a7ba4c1f0e710986f5a25e672842963d95b960191e2d9f7185ebe \
+            bash .github/scripts/build-sciter-armv7.sh
+
+      - name: Publish ARMv7 Sciter DEB
+        uses: softprops/action-gh-release@de2c0eb89ae2a093876385947365aca7b0e5f844 # v1
+        with:
+          prerelease: true
+          tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
+          files: idesk-${{ env.VERSION }}-armv7-sciter.deb
+
+      - name: Upload ARMv7 Sciter DEB
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: idesk-${{ env.VERSION }}-armv7-sciter.deb
+          path: idesk-${{ env.VERSION }}-armv7-sciter.deb
+          if-no-files-found: error
 
   build-appimage:
     name: Build appimage ${{ matrix.job.target }}
@@ -3255,6 +3250,7 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             ./appimage/idesk-${{ env.VERSION }}-*.AppImage
 
@@ -3264,8 +3260,8 @@ jobs:
       - build-idesk-linux
       - build-idesk-linux-sciter
     runs-on: ${{ matrix.job.on }}
-    # ARMv7 Sciter has no Flatpak target. Allow the other packages to proceed
-    # after a Sciter failure. Each leg still requires its exact DEB below.
+    # Only the x64 Sciter job is needed. Each leg requires its own DEB,
+    # so a missing Sciter package cannot suppress the two Flutter builds.
     if: >-
       ${{ !cancelled() && inputs.upload-artifact &&
           needs.build-idesk-linux.result == 'success' &&
@@ -3347,6 +3343,8 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
+          fail_on_unmatched_files: true
           files: |
             flatpak/idesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak
 
@@ -3439,5 +3437,6 @@ jobs:
         with:
           prerelease: true
           tag_name: ${{ env.TAG_NAME }}
+          target_commitish: ${{ github.sha }}
           files: |
             flutter/build/idesk-${{ env.VERSION }}-${{ env.RELEASE_NAME }}.tar.gz
