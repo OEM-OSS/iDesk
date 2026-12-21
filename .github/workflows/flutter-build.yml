@@ -2991,9 +2991,20 @@ jobs:
           RUST_TOOLCHAIN_VERSION=$(cargo --version | awk '{print $2}')
           echo "RUST_TOOLCHAIN_VERSION=$RUST_TOOLCHAIN_VERSION" >> $GITHUB_ENV
 
+      # run-on-arch builds the armhf image before its setup script runs.
+      # Register ARM32 on the ARM64 host before the first Dockerfile RUN.
+      - name: Enable ARMv7 emulation for Sciter
+        if: matrix.job.arch == 'armv7'
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
+        with:
+          platforms: arm
+          cache-image: false
+
       - uses: rustdesk-org/run-on-arch-action@d3fcfbb632b84cf7f6bc772bfaaa2c2f4f8789a8 # no release tag; commit 2026-05-26
         name: Build idesk sciter binary for ${{ matrix.job.arch }}
         id: vcpkg
+        env:
+          DOCKER_DEFAULT_PLATFORM: ${{ matrix.job.arch == 'armv7' && 'linux/arm/v7' || '' }}
         with:
           arch: ${{ matrix.job.arch }}
           distro: ${{ matrix.job.distro }}
@@ -3253,7 +3264,13 @@ jobs:
       - build-idesk-linux
       - build-idesk-linux-sciter
     runs-on: ${{ matrix.job.on }}
-    if: ${{ inputs.upload-artifact }}
+    # ARMv7 Sciter has no Flatpak target. Allow the other packages to proceed
+    # after a Sciter failure. Each leg still requires its exact DEB below.
+    if: >-
+      ${{ !cancelled() && inputs.upload-artifact &&
+          needs.build-idesk-linux.result == 'success' &&
+          (needs.build-idesk-linux-sciter.result == 'success' ||
+           needs.build-idesk-linux-sciter.result == 'failure') }}
     strategy:
       fail-fast: false
       matrix:
@@ -3334,7 +3351,8 @@ jobs:
             flatpak/idesk-${{ env.VERSION }}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak
 
   build-idesk-web:
-    if: False
+    # This legacy Flutter web preview is not part of a client release.
+    if: ${{ false }}
     needs: [validate-update-metadata-keys]
     name: build-idesk-web
     runs-on: ubuntu-22.04
