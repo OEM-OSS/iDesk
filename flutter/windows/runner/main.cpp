@@ -67,6 +67,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
   std::vector<std::string> rust_args(c_args, c_args + args_len);
   free_c_args(c_args, args_len);
+  // Rust can select the installation page for a newer portable build.
+  // Apply that decision before forwarding launches to the existing window.
+  command_line_arguments.insert(command_line_arguments.end(), rust_args.begin(), rust_args.end());
   FUNC_IDESK_IS_DISABLE_INSTALLATION idesk_is_disable_installation =
       (FUNC_IDESK_IS_DISABLE_INSTALLATION)GetProcAddress(hInstance, "idesk_is_disable_installation");
   bool is_disable_installation =
@@ -151,7 +154,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     is_install_page = true;
   }
 
-  command_line_arguments.insert(command_line_arguments.end(), rust_args.begin(), rust_args.end());
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);

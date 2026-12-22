@@ -824,6 +824,8 @@ pub struct CheckIfRestart {
     disable_udp: String,
     allow_insecure_tls_fallback: String,
     api_server: String,
+    relay_server: String,
+    server_key: String,
 }
 
 impl CheckIfRestart {
@@ -839,6 +841,8 @@ impl CheckIfRestart {
                 keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK,
             ),
             api_server: Config::get_option("api-server"),
+            relay_server: Config::get_option(keys::OPTION_RELAY_SERVER),
+            server_key: Config::get_option(keys::OPTION_KEY),
         }
     }
 }
@@ -855,6 +859,8 @@ impl Drop for CheckIfRestart {
             || self.ws != Config::get_option(OPTION_ALLOW_WEBSOCKET)
             || self.disable_udp != Config::get_option(keys::OPTION_DISABLE_UDP)
             || self.api_server != Config::get_option("api-server")
+            || self.relay_server != Config::get_option(keys::OPTION_RELAY_SERVER)
+            || self.server_key != Config::get_option(keys::OPTION_KEY)
         {
             if allow_insecure_tls_fallback_changed {
                 hbb_common::tls::reset_tls_cache();

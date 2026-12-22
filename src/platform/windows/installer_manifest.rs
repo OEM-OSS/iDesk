@@ -4,6 +4,7 @@
 use super::{
     get_reg_string_of, installed_exe_name, installer_files::ProtectedInstallFile,
     installer_handoff::directory,
+    installer_transaction::Transaction,
     installer_shell::{get_system_executable, path_for_cmd_environment},
     validate_install_value, InstallCommands, REG_NAME_UNINSTALL_STRING, TOAST_APP_ID,
     WIN_TOPMOST_INJECTED_PROCESS_EXE,
@@ -168,7 +169,13 @@ impl InstalledFiles {
         }
     }
 
-    pub(super) fn cleanup(&self, path: &str, keep: Option<&Files>) -> ResultType<String> {
+    pub(super) fn retire(
+        &self,
+        tx: &mut Transaction,
+        path: &str,
+        dir: &str,
+        keep: Option<&Files>,
+    ) -> ResultType<String> {
         let root = Path::new(path);
         let mut commands = String::new();
         let mut dirs = BTreeSet::new();
@@ -186,7 +193,7 @@ impl InstalledFiles {
                     return Ok(());
                 }
             }
-            commands.push_str(&delete_file(path_for_cmd_environment(&file)?));
+            tx.file(dir, None, &file, true)?;
             for dir in file.ancestors().skip(1).take_while(|dir| *dir != root) {
                 dirs.insert(dir.to_owned());
             }
@@ -326,18 +333,6 @@ fn check_target(root: &Path, name: &str, previous: Option<&InstalledFiles>) -> R
     Ok(())
 }
 
-fn copy(source: &Path, target: &Path, failure: &str) -> ResultType<String> {
-    // Stage on the destination volume. A truncated COPY must never replace
-    // the old file, and MOVE replaces the final name only after COPY succeeds.
-    Ok(format!(
-        "copy /B /Y \"{}\" \"%IDESK_INSTALL_TEMP%\" >nul && \
-         move /Y \"%IDESK_INSTALL_TEMP%\" \"{}\" >nul || \
-         (del /f /q \"%IDESK_INSTALL_TEMP%\" >nul 2>&1 & {failure})\n",
-        path_for_cmd_environment(source)?,
-        path_for_cmd_environment(target)?
-    ))
-}
-
 fn check_copy(
     root: &Path,
     name: &str,
@@ -374,13 +369,19 @@ fn keep_custom_policy(
     Ok(())
 }
 
+pub(super) struct Prepared {
+    pub tx: Transaction,
+    pub commands: InstallCommands,
+    pub cleanup: String,
+}
+
 pub(super) fn prepare(
     runner: &Path,
     path: &str,
     key: &str,
     previous: Option<&InstalledFiles>,
     update: bool,
-) -> ResultType<InstallCommands> {
+) -> ResultType<Prepared> {
     validate_root(path)?;
     let root = Path::new(path);
     let source = runner
@@ -391,13 +392,9 @@ pub(super) fn prepare(
         bail!("Cannot install over the running package");
     }
     let mut files = Files::new();
-    let mut script = String::new();
+    let mut tx = Transaction::default();
+    let dir = tx.volume(path);
     let mut dirs = BTreeSet::new();
-    let failure = if update {
-        "goto :idesk_update_failed"
-    } else {
-        "exit /b 1"
-    };
     for name in package_files(source, runner)? {
         let src = source.join(&name);
         if !regular_file(&src)? {
@@ -414,10 +411,13 @@ pub(super) fn prepare(
         let dst = root.join(&name);
         if let Some(dir) = dst.parent().filter(|dir| *dir != root) {
             if dirs.insert(dir.to_owned()) {
-                script.push_str(&format!("if not exist \"{0}\" md \"{0}\"\n", dir.display()));
+                tx.stage.push_str(&format!(
+                    "if not exist \"{0}\\\" md \"{0}\"\nif not exist \"{0}\\\" exit /b 1\n",
+                    dir.display()
+                ));
             }
         }
-        script.push_str(&copy(&src, &dst, failure)?);
+        tx.file(&dir, Some(&src), &dst, regular_file(&dst)?)?;
         files.insert(name, digest(&src)?);
     }
 
@@ -426,7 +426,8 @@ pub(super) fn prepare(
         check_target(root, &format!("Uninstall {app}.lnk"), previous)?;
     }
     let icon = ProtectedInstallFile::new(&directory::path()?.with_extension("png"), ICON_BYTES)?;
-    script.push_str(&copy(icon.path(), &root.join(TOAST_ICON), failure)?);
+    let toast = root.join(TOAST_ICON);
+    tx.file(&dir, Some(icon.path()), &toast, regular_file(&toast)?)?;
     files.insert(TOAST_ICON.into(), sha256_reader_hex(&mut &ICON_BYTES[..])?);
     keep_custom_policy(root, previous, &mut files)?;
     let bytes = serde_json::to_vec(&files)?;
@@ -436,36 +437,41 @@ pub(super) fn prepare(
         check_copy(root, name, previous, retry, expected)?;
     }
     check_copy(root, MANIFEST, previous, retry, &hash)?;
-    let temp = format!("{path}\\.idesk-{}.tmp", uuid::Uuid::new_v4().simple());
-    script.insert_str(0, &format!(
-        "set \"IDESK_INSTALL_TEMP={temp}\"\n\
-         if exist \"%IDESK_INSTALL_TEMP%\" {failure}\n\
-         reg add {key} /f /v {PENDING} /t REG_SZ /d \"{hash}:{path}\" || {failure}\n"
-    ));
-    if let Some(old) = previous {
-        script.push_str(&old.cleanup(path, Some(&files))?);
-    }
+    let cleanup = match previous {
+        Some(old) => old.retire(&mut tx, path, &dir, Some(&files))?,
+        None => String::new(),
+    };
     let manifest = ProtectedInstallFile::new(&directory::path()?.with_extension("json"), &bytes)?;
-    script.push_str(&copy(manifest.path(), &root.join(MANIFEST), failure)?);
-    let aumid = format!(r"HKEY_LOCAL_MACHINE\Software\Classes\AppUserModelId\{TOAST_APP_ID}");
-    script.push_str(&format!(
-        "reg add {key} /f /v {DIGEST} /t REG_SZ /d {hash} || {failure}\n\
-         reg add {aumid} /f /v DisplayName /t REG_EXPAND_SZ /d \"{app}\"\n\
-         reg add {aumid} /f /v IconUri /t REG_EXPAND_SZ /d \"{path}\\{TOAST_ICON}\"\n"
+    let dest = root.join(MANIFEST);
+    tx.file(&dir, Some(manifest.path()), &dest, regular_file(&dest)?)?;
+    tx.apply.insert_str(0, &format!(
+        "reg add {key} /f /v {PENDING} /t REG_SZ /d \"{hash}:{path}\" || exit /b 1\n"
     ));
+    let aumid = format!(r"HKEY_LOCAL_MACHINE\Software\Classes\AppUserModelId\{TOAST_APP_ID}");
+    tx.apply.push_str(&format!(
+        "reg add {key} /f /v {DIGEST} /t REG_SZ /d {hash} || exit /b 1\n"
+    ));
+    let mut script = format!(
+        "reg add {aumid} /f /v DisplayName /t REG_EXPAND_SZ /d \"{app}\"\n\
+         reg add {aumid} /f /v IconUri /t REG_EXPAND_SZ /d \"{path}\\{TOAST_ICON}\"\n"
+    );
     // Some Windows editions have no RuntimeBroker. The helper is optional,
     // and an existing copy is maintained separately by the privacy feature.
     if let Ok(broker) = get_system_executable("RuntimeBroker.exe") {
         let dst = root.join(WIN_TOPMOST_INJECTED_PROCESS_EXE);
         if broker.is_file() && matches!(regular_file(&dst), Ok(false)) {
-            if let Ok(commands) = copy(&broker, &dst, "echo Optional RuntimeBroker copy skipped") {
-                script.push_str(&commands);
+            if let (Ok(src), Ok(dst)) = (path_for_cmd_environment(&broker), path_for_cmd_environment(&dst)) {
+                script.push_str(&format!("copy /B /Y \"{src}\" \"{dst}\" >nul\n"));
             }
         }
     }
-    Ok(InstallCommands {
-        script,
-        files: vec![manifest, icon],
+    Ok(Prepared {
+        tx,
+        commands: InstallCommands {
+            script,
+            files: vec![manifest, icon],
+        },
+        cleanup,
     })
 }
 
@@ -523,13 +529,19 @@ mod tests {
         for name in ["edited.txt", "user.txt"] {
             assert!(check_target(&root, name, Some(&previous)).is_err());
         }
-        let uninstall = previous.cleanup(path, None).unwrap();
+        let retiring = |owner: &InstalledFiles, keep: Option<&Files>| {
+            let mut tx = Transaction::default();
+            let dir = tx.volume(path);
+            owner.retire(&mut tx, path, &dir, keep).unwrap();
+            tx.apply
+        };
+        let uninstall = retiring(&previous, None);
         assert!(uninstall.contains("old.dll"));
         assert!(!uninstall.contains("edited.txt") && !uninstall.contains("user.txt"));
         assert!(!uninstall.contains("rd /s"));
-        assert!(!previous.cleanup(path, Some(&files)).unwrap().contains("old.dll"));
+        assert!(!retiring(&previous, Some(&files)).contains("old.dll"));
         let legacy = InstalledFiles { files: None };
-        assert!(!legacy.cleanup(path, None).unwrap().contains("old.dll"));
+        assert!(!retiring(&legacy, None).contains("old.dll"));
         assert!(!remove_shortcuts("menu").contains("rd /s"));
         fs::write(&manifest, b"{}").unwrap();
         assert!(read_manifest(&manifest, &expected).is_err());

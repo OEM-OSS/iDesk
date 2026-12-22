@@ -176,6 +176,17 @@ pub fn core_main() -> Option<CoreMainAction> {
         return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
     }
     let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
+    // Only a bare launch from the portable wrapper may offer an upgrade.
+    // Count the original argv: flags such as --quick_support and --no-server
+    // have already been removed from args. Keep these and URI launches intact.
+    #[cfg(all(windows, feature = "flutter"))]
+    let click_setup = click_setup
+        || (i == 1
+            && !config::is_disable_installation()
+            && std::env::var_os(crate::common::PORTABLE_APPNAME_RUNTIME_ENV_KEY).is_some()
+            && crate::platform::is_installed()
+            && !crate::platform::is_cur_exe_the_installed()
+            && crate::ui_interface::is_installed_lower_version());
     if click_setup && !config::is_disable_installation() {
         args.push("--install".to_owned());
         flutter_args.push("--install".to_string());
@@ -278,7 +289,10 @@ pub fn core_main() -> Option<CoreMainAction> {
             use crate::platform;
             if args[0] == "--uninstall" {
                 if let Err(err) = platform::uninstall_me(true) {
-                    log::error!("Failed to uninstall: {}", err);
+                    platform::show_install_notification(&translate(
+                        "Uninstall failed. Close any apps using iDesk files and try again.".to_owned(),
+                    ));
+                    return Some(CoreMainAction::ExitFailure(err));
                 }
                 return None;
             } else if args[0] == "--update" {
@@ -500,13 +514,9 @@ pub fn core_main() -> Option<CoreMainAction> {
                     };
                     if let Ok(lic) = crate::custom_server::get_custom_server_from_string(&name) {
                         if !lic.host.is_empty() {
-                            crate::ui_interface::set_option("key".into(), lic.key);
-                            crate::ui_interface::set_option(
-                                "custom-rendezvous-server".into(),
-                                lic.host,
-                            );
-                            crate::ui_interface::set_option("api-server".into(), lic.api);
-                            crate::ui_interface::set_option("relay-server".into(), lic.relay);
+                            if let Err(err) = crate::common::set_server_config(lic) {
+                                return Some(CoreMainAction::ExitFailure(err));
+                            }
                         }
                     }
                 } else {

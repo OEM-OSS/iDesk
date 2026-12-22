@@ -125,6 +125,17 @@ pub const RS_PUB_KEY: &str = non_empty_or(
 pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://snoss.cc");
 
 pub const RENDEZVOUS_PORT: i32 = 21116;
+
+/// Match only this build's ID endpoint. A different port on the same host
+/// may be a separate deployment with its own API and verification key.
+pub fn is_bundled_rendezvous_server(server: &str) -> bool {
+    let address = crate::socket_client::check_port(server, RENDEZVOUS_PORT);
+    RENDEZVOUS_SERVERS.iter().any(|host| {
+        !host.is_empty()
+            && address.eq_ignore_ascii_case(&crate::socket_client::check_port(host, RENDEZVOUS_PORT))
+    })
+}
+
 // These ports are for client listeners only, separate from the server ports.
 pub const DIRECT_ACCESS_PORT: i32 = 21218;
 pub const LAN_DISCOVERY_PORT: u16 = 21219;
@@ -1069,34 +1080,34 @@ impl Config {
     }
 
     pub fn get_rendezvous_server() -> String {
-        let mut rendezvous_server = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
-        if rendezvous_server.is_empty() {
-            rendezvous_server = Self::get_option("custom-rendezvous-server");
+        let servers = Self::get_rendezvous_servers();
+        let cached = CONFIG2.read().unwrap().rendezvous_server.clone();
+        Self::select_rendezvous_server(&servers, &cached)
+    }
+
+    // Latency measurements can outlive a server change. Never reuse a
+    // cached host outside the current list, including after a reset.
+    fn select_rendezvous_server(servers: &[String], cached: &str) -> String {
+        let mut addresses = servers
+            .iter()
+            .map(|s| crate::socket_client::check_port(s, RENDEZVOUS_PORT));
+        let first = addresses.next().unwrap_or_default();
+        if servers.len() <= 1 || cached.is_empty() {
+            return first;
         }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
-        }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = CONFIG2.read().unwrap().rendezvous_server.clone();
-        }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = Self::get_rendezvous_servers()
-                .drain(..)
-                .next()
-                .unwrap_or_default();
-        }
-        if !rendezvous_server.contains(':') {
-            rendezvous_server = format!("{rendezvous_server}:{RENDEZVOUS_PORT}");
-        }
-        rendezvous_server
+        let cached = crate::socket_client::check_port(cached, RENDEZVOUS_PORT);
+        addresses
+            .find(|s| s.eq_ignore_ascii_case(&cached))
+            .unwrap_or(first)
     }
 
     pub fn get_rendezvous_servers() -> Vec<String> {
-        let s = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
+        // An explicit ID server is the entire retry list, even when offline.
+        let s = Self::get_option("custom-rendezvous-server");
         if !s.is_empty() {
             return vec![s];
         }
-        let s = Self::get_option("custom-rendezvous-server");
+        let s = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
         if !s.is_empty() {
             return vec![s];
         }
@@ -3088,6 +3099,29 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
+
+    #[test]
+    fn rendezvous_cache_stays_within_the_current_server_list() {
+        let custom = "custom.invalid:32116";
+        let bundled = RENDEZVOUS_SERVERS[0];
+        assert_eq!(
+            Config::select_rendezvous_server(&[custom.into()], bundled),
+            custom
+        );
+        assert_eq!(
+            Config::select_rendezvous_server(&[bundled.into()], custom),
+            crate::socket_client::check_port(bundled, RENDEZVOUS_PORT)
+        );
+        let pool = ["first.invalid".into(), "second.invalid".into()];
+        assert_eq!(
+            Config::select_rendezvous_server(&pool, custom),
+            "first.invalid:21116"
+        );
+        assert_eq!(
+            Config::select_rendezvous_server(&pool, "SECOND.invalid:21116"),
+            "second.invalid:21116"
+        );
+    }
 
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 

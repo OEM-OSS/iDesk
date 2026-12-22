@@ -29,6 +29,7 @@ import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
 import 'consts.dart';
+import 'common/widgets/api_server_warning.dart' show resolveServerApi;
 import 'common/widgets/overlay.dart';
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
@@ -3673,19 +3674,38 @@ Future<bool> setServerConfig(
       return false;
     }
   }
-  final oldApiServer = await bind.mainGetApiServer();
-
-  // should set one by one
-  await bind.mainSetOption(
-      key: 'custom-rendezvous-server', value: config.idServer);
-  await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
-  await bind.mainSetOption(key: 'api-server', value: config.apiServer);
-  await bind.mainSetOption(key: 'key', value: config.key);
-  final newApiServer = await bind.mainGetApiServer();
-  if (oldApiServer.isNotEmpty &&
-      oldApiServer != newApiServer &&
-      gFFI.userModel.isLogin) {
-    gFFI.userModel.logOut(apiServer: oldApiServer);
+  try {
+    // Finish signing out against the old API before changing its destination.
+    final oldApiServer = await bind.mainGetApiServer();
+    if (oldApiServer.isNotEmpty &&
+        (gFFI.userModel.isLogin ||
+            bind.mainGetLocalOption(key: 'access_token').isNotEmpty) &&
+        oldApiServer !=
+            resolveServerApi(api: config.apiServer, custom: config.idServer)) {
+      await gFFI.userModel.logOut(apiServer: oldApiServer);
+    }
+    if (isWeb) {
+      // The legacy JS bridge only understands individual option names.
+      await bind.mainSetOption(
+          key: 'custom-rendezvous-server', value: config.idServer);
+      await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
+      await bind.mainSetOption(key: 'api-server', value: config.apiServer);
+      await bind.mainSetOption(key: 'key', value: config.key);
+    } else {
+      await bind.mainSetOption(
+          key: 'server-config',
+          value: jsonEncode({
+            'host': config.idServer,
+            'relay': config.relayServer,
+            'api': config.apiServer,
+            'key': config.key,
+          }));
+    }
+  } catch (_) {
+    if (errMsgs != null) {
+      errMsgs[0].value = translate('Invalid server configuration');
+    }
+    return false;
   }
   return true;
 }

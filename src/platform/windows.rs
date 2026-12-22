@@ -13,7 +13,7 @@ use hbb_common::{
     config::{self, Config},
     libc::{c_int, wchar_t},
     log, sleep,
-    sysinfo::{Pid, System},
+    sysinfo::System,
     timeout, tokio,
 };
 use std::{
@@ -104,6 +104,7 @@ pub(crate) mod installer_files;
 mod installer_handoff;
 mod installer_manifest;
 mod installer_shell;
+mod installer_transaction;
 pub(crate) mod keyboard;
 mod verified_update;
 mod msi_registry;
@@ -1577,6 +1578,7 @@ fn get_after_install(
     reg_value_start_menu_shortcuts: Option<String>,
     reg_value_desktop_shortcuts: Option<String>,
     reg_value_printer: Option<String>,
+    create_service: bool,
 ) -> String {
     let app_name = crate::get_app_name();
     let ext = app_name.to_lowercase();
@@ -1640,7 +1642,48 @@ fn get_after_install(
     netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=in action=allow program=\"{exe}\" enable=yes
     )
     {create_service}
-    ", create_service=get_create_service(&exe))
+    ", create_service = if create_service { get_create_service(exe) } else { String::new() })
+}
+
+// A failed status query or a pending transition is not a stopped service.
+// Refuse to replace files if we cannot determine the state to restore.
+fn installed_service_running() -> ResultType<Option<bool>> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(err))
+            if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    match service.query_status()?.current_state {
+        ServiceState::Running => Ok(Some(true)),
+        ServiceState::Stopped => Ok(Some(false)),
+        _ => bail!("iDesk service is changing state. Retry in a moment."),
+    }
+}
+
+fn prevent_exe_downgrade() -> ResultType<()> {
+    if crate::ui_interface::installed_build_order() == Some(std::cmp::Ordering::Greater) {
+        bail!("A newer iDesk build is already installed. Use the same or a newer EXE to repair it.");
+    }
+    Ok(())
+}
+
+fn service_path(exe: &str, failure: &str) -> String {
+    let exe = escape_nested_cmd_ampersands(exe);
+    format!("sc config {SERVICE_NAME} binpath= \"\\\"{exe}\\\" --service\" || {failure}\n")
+}
+
+fn checked_registration(commands: &str) -> String {
+    let mut checked = String::new();
+    for line in commands.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        checked.push_str(line);
+        checked.push_str(" || exit /b 1\n");
+    }
+    checked
 }
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
@@ -1666,24 +1709,11 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     } else {
         path.trim_end_matches('\\').to_owned()
     };
-    // Keep the original registration and owned files during an in-place
-    // reinstall, so the same package can safely resume an interrupted copy.
+    if previous.is_some() {
+        prevent_exe_downgrade()?;
+        subkey = installed_subkey;
+    }
     let same_path = installed_path.eq_ignore_ascii_case(&path);
-    let uninstall_str = match &mut previous {
-        Some(_) if same_path => {
-            subkey = installed_subkey.clone();
-            format!(
-                "{}\n{}",
-                get_before_uninstall(false)?,
-                installer_manifest::remove_shortcuts(&start_menu)
-            )
-        }
-        Some(files) => {
-            files.retain_policy();
-            get_exe_uninstall(false, false, &installed_subkey, &installed_path, files)?
-        }
-        None => String::new(),
-    };
     let exe = format!("{}\\{}", path, installed_exe_name());
     let mut version_major = "0";
     let mut version_minor = "0";
@@ -1708,7 +1738,7 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     for value in [&path, &exe, &cur_exe] {
         validate_install_value(value)?;
     }
-    let mut payload = installer_manifest::prepare(
+    let mut prepared = installer_manifest::prepare(
         &current_exe,
         &path,
         &subkey,
@@ -1785,18 +1815,24 @@ if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} 
     );
     let src_exe = cur_exe.clone();
 
-    // potential bug here: if run_cmd cancelled, but config file is changed.
-    if let Some(lic) = get_license() {
-        Config::set_option("key".into(), lic.key);
-        Config::set_option("custom-rendezvous-server".into(), lic.host);
-        Config::set_option("api-server".into(), lic.api);
+    // A legacy preset may seed a fresh installation only.
+    if previous.is_none()
+        && ["custom-rendezvous-server", "relay-server", "api-server", "key"]
+            .iter()
+            .all(|k| Config::get_option(k).is_empty())
+    {
+        if let Some(lic) = get_license() {
+            Config::set_option("key".into(), lic.key);
+            Config::set_option("custom-rendezvous-server".into(), lic.host);
+            Config::set_option("api-server".into(), lic.api);
+            Config::set_option("relay-server".into(), lic.relay);
+        }
     }
 
-    let tray_shortcuts = if config::is_outgoing_only() {
+    let tray_shortcuts = if config::is_outgoing_only() || Config::get_option("stop-service") == "Y" {
         "".to_owned()
     } else {
         format!("
-{tray_shortcut_commands}
 copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
 ")
     };
@@ -1816,57 +1852,116 @@ copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\
         Some(reg_value_start_menu_shortcuts),
         Some(reg_value_desktop_shortcuts),
         Some(reg_value_printer),
+        false,
     );
-    let after_install = native_after_install_commands(
-        format!("{after_install}\r\n{install_remote_printer}"),
-        &exe,
-        true,
-    )?;
-    // Remember to check if `update_me` need to be changed if changing the `cmds`.
-    // No need to merge the existing dup code, because the code in these two functions are too critical.
-    // New code should be written in a common function.
-    let cmds = format!(
+    // Register shell integration only once the service and files are usable.
+    let mut payload = prepared.commands;
+    let tx = &mut prepared.tx;
+    if let Some(old) = previous.as_mut().filter(|_| !same_path) {
+        old.retain_policy();
+        let dir = tx.volume(&installed_path);
+        prepared.cleanup.push_str(&old.retire(tx, &installed_path, &dir, None)?);
+    }
+    tx.stage.push_str(&format!(
+        "{mk_shortcut_commands}\n{uninstall_shortcut_commands}\n{tray_shortcut_commands}\n"
+    ));
+    let existing = previous.is_some();
+    let cleanup_key = installer_transaction::checkpoint(tx, &subkey, existing);
+    let registration = format!(
         "
-{uninstall_str}
-chcp 65001
-md \"{path}\"
-{copy_exe}
-reg add {subkey} /f
 reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
 reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{app_name}\"
 reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
-reg add {subkey} /f /v InstallLocation /t REG_SZ /d \"{path}\" || exit /b 1
+reg add {subkey} /f /v InstallLocation /t REG_SZ /d \"{path}\"
 reg add {subkey} /f /v Publisher /t REG_SZ /d \"{app_name}\"
 reg add {subkey} /f /v VersionMajor /t REG_DWORD /d {version_major}
 reg add {subkey} /f /v VersionMinor /t REG_DWORD /d {version_minor}
 reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {version_build}
-reg add {subkey} /f /v UninstallString /t REG_SZ /d \"\\\"{nested_exe}\\\" --uninstall\" || exit /b 1
+reg add {subkey} /f /v UninstallString /t REG_SZ /d \"\\\"{nested_exe}\\\" --uninstall\"
 reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
-reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0 || exit /b 1
-reg delete {subkey} /v {pending} /f
-{mk_shortcut_commands}
-{uninstall_shortcut_commands}
-{tray_shortcuts}
-{shortcuts}
-copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
-{dels}
-{import_config}
-{after_install}
-{sleep}
-    ",
+reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
+",
         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
         nested_exe = escape_nested_cmd_ampersands(&exe),
         version = crate::VERSION.replace("-", "."),
         build_date = crate::BUILD_DATE,
+    );
+    tx.apply.push_str(&checked_registration(&registration));
+    let service = installed_service_running()?;
+    let service_exists = service.is_some();
+    let was_running = service == Some(true);
+    if !existing && service_exists {
+        bail!("An iDesk service already exists without a confirmed EXE installation");
+    }
+    let mut stop = String::new();
+    let mut activate = String::new();
+    let mut before_undo = String::new();
+    let mut resume = String::new();
+    if existing {
+        if service_exists {
+            stop = installer_transaction::service(&src_exe, "stop", "exit /b 1");
+        }
+        stop.push_str(&installer_transaction::close_apps(false));
+    }
+    if service_exists {
+        // Preserve the original SCM account, startup type and installed identity.
+        // Never import a portable profile over an installed service on upgrade.
+        if !same_path {
+            let old_exe = format!("{}\\{}", installed_path, installed_exe_name());
+            activate.push_str(&service_path(&exe, "exit /b 1"));
+            resume.push_str(&service_path(&old_exe, "set \"IDESK_ROLLBACK_FAILED=1\""));
+        }
+        if was_running {
+            activate.push_str(&installer_transaction::service(&src_exe, "start", "exit /b 1"));
+            before_undo = installer_transaction::service(
+                &src_exe, "stop", "set \"IDESK_ROLLBACK_FAILED=1\"",
+            );
+            resume.push_str(&installer_transaction::service(
+                &src_exe, "start", "set \"IDESK_ROLLBACK_FAILED=1\"",
+            ));
+        }
+    } else if !config::is_outgoing_only() {
+        if !existing {
+            activate.push_str(&get_import_config(&exe));
+        }
+        if Config::get_option("stop-service") != "Y" {
+            activate.push_str(&service_control_command("create-service-with-rollback", &exe, true)?);
+            activate.push('\n');
+            activate.push_str(&installer_transaction::service(&src_exe, "start", "exit /b 1"));
+            before_undo = installer_transaction::service(
+                &src_exe, "remove", "set \"IDESK_ROLLBACK_FAILED=1\"",
+            );
+        }
+    }
+    let after_commit = format!(
+        r#"{cleanup}
+reg delete {subkey} /v {pending} /f
+{assets}
+{remove_links}
+netsh advfirewall firewall delete rule name="{app_name} Service"
+{tray_shortcuts}
+{shortcuts}
+copy /Y "{tmp_path}\Uninstall {app_name}.lnk" "{path}\"
+{dels}
+{after_install}
+{install_remote_printer}
+{sleep}
+"#,
+        cleanup = prepared.cleanup,
+        assets = payload.script,
+        remove_links = installer_manifest::remove_shortcuts(&start_menu),
         sleep = if debug { "timeout 300" } else { "" },
         dels = if debug { "" } else { &dels },
-        copy_exe = payload.script,
         pending = installer_manifest::PENDING,
-        import_config = get_import_config(&exe),
     );
-    payload.script = cmds;
+    if !before_undo.is_empty() {
+        before_undo.push_str(&installer_transaction::close_apps(false));
+    }
+    payload.script = prepared.tx.script(
+        &stop, &activate, &before_undo, &resume, &after_commit, &cleanup_key,
+    );
     payload.files.extend([
         mk_shortcut_file,
         uninstall_shortcut_file,
@@ -1880,7 +1975,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 pub fn run_after_install() -> ResultType<()> {
     let (_, _, _, exe) = get_install_info();
     run_cmds(
-        native_after_install_commands(get_after_install(&exe, None, None, None), &exe, false)?,
+        native_after_install_commands(get_after_install(&exe, None, None, None, true), &exe, false)?,
         true,
         "after_install",
     )
@@ -1949,28 +2044,59 @@ fn get_exe_uninstall(
     files: &installer_manifest::InstalledFiles,
 ) -> ResultType<String> {
     let (_, _, start_menu, _) = get_install_info_with_subkey(subkey.to_owned());
-
-    // Driver packages and certificates may be shared with another installation.
-    let mut uninstall_printer_cmd = "".to_string();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_path) = exe.to_str() {
-            if uninstall_printer {
-                uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
-            }
-        }
+    let mut tx = installer_transaction::Transaction::default();
+    let dir = tx.volume(path);
+    let cleanup = files.retire(&mut tx, path, &dir, None)?;
+    let cleanup_key = installer_transaction::checkpoint(&mut tx, subkey, true);
+    let runner = std::env::current_exe()?;
+    let runner = installer_shell::path_for_cmd_environment(&runner)?;
+    let service = installed_service_running()?;
+    let app_name = crate::get_app_name();
+    let restore_printer = uninstall_printer
+        && remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
+    let mut stop = String::from("set \"IDESK_PRINTER_REMOVED=\"\n");
+    stop.push_str(&installer_transaction::service(runner, "stop", "exit /b 1"));
+    if uninstall_printer {
+        stop.push_str(&format!(
+            "\"{runner}\" --uninstall-remote-printer\nset \"IDESK_PRINTER_REMOVED=1\"\n"
+        ));
     }
-    Ok(format!(
-        "
-    {before_uninstall}
-    {uninstall_printer_cmd}
-    reg delete {subkey} /f
-    {cleanup}
-    {shortcuts}
-    ",
-        before_uninstall = get_before_uninstall(kill_self)?,
-        cleanup = files.cleanup(path, None)?,
+    stop.push_str(&installer_transaction::close_apps(kill_self));
+    // Keep the uninstall entry until every owned file, including the manifest,
+    // is off the live path. Restore the entry if SCM refuses the removal.
+    let mut commit = format!("reg delete {subkey} /f || exit /b 1\n");
+    if service.is_some() {
+        commit.push_str(&format!("sc delete {SERVICE_NAME} || exit /b 1\n"));
+    }
+    let mut resume = if service == Some(true) {
+        format!("sc start {SERVICE_NAME} || set \"IDESK_ROLLBACK_FAILED=1\"\n")
+    } else {
+        String::new()
+    };
+    if restore_printer {
+        resume.push_str(&format!(
+            "if defined IDESK_PRINTER_REMOVED if not defined IDESK_ROLLBACK_FAILED if exist \"{runner}\" \"{runner}\" --install-remote-printer\n"
+        ));
+    }
+    let ext = app_name.to_lowercase();
+    let after_commit = format!(
+        r#"{cleanup}
+{shortcuts}
+reg delete HKEY_CLASSES_ROOT\.{ext} /f
+reg delete HKEY_CLASSES_ROOT\{ext} /f
+reg delete HKEY_LOCAL_MACHINE\Software\Classes\AppUserModelId\{TOAST_APP_ID} /f
+netsh advfirewall firewall delete rule name="{app_name} Service"
+"#,
         shortcuts = installer_manifest::remove_shortcuts(&start_menu),
-    ))
+    );
+    // taskkill can already have terminated the UI. Keep the console visible
+    // for an interactive uninstall so the user can see the retry instruction.
+    let on_error = format!(
+        "{cleanup_key}echo iDesk uninstall failed. Close applications using iDesk files and retry.\n\
+         if defined IDESK_ROLLBACK_FAILED echo Recovery incomplete. Keep the .idesk-* folder and repair with the same installer.\n{}",
+        if kill_self { "pause\n" } else { "" }
+    );
+    Ok(tx.script(&stop, &commit, "", &resume, &after_commit, &on_error))
 }
 
 pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
@@ -3528,7 +3654,8 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         bail!("EXE update requires a confirmed EXE installation");
     }
     let previous = installer_manifest::load(&subkey, &path)?;
-    let mut payload = installer_manifest::prepare(
+    prevent_exe_downgrade()?;
+    let mut prepared = installer_manifest::prepare(
         Path::new(&src_exe),
         &path,
         &subkey,
@@ -3536,6 +3663,7 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         true,
     )?;
 
+    let is_service_running = installed_service_running()? == Some(true);
     let app_exe_name = installed_exe_name();
     // NOTE: The pids below are matched by command line, which can silently come
     // back empty even while the processes are running:
@@ -3556,15 +3684,12 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         .map(|pid| get_session_id_of_process(pid.as_u32()))
         .flatten()
         .collect::<Vec<_>>();
-    kill_process_by_pids(&app_exe_name, main_window_pids)?;
     let tray_pids = crate::platform::get_pids_of_process_with_args(&app_exe_name, &["--tray"]);
     let tray_sessions = tray_pids
         .iter()
         .map(|pid| get_session_id_of_process(pid.as_u32()))
         .flatten()
         .collect::<Vec<_>>();
-    kill_process_by_pids(&app_exe_name, tray_pids)?;
-    let is_service_running = is_self_service_running();
 
     let mut version_major = "0";
     let mut version_minor = "0";
@@ -3620,13 +3745,6 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
         size,
     );
 
-    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
-    let restore_service_cmd = if is_service_running {
-        format!("sc start {SERVICE_NAME}")
-    } else {
-        "".to_owned()
-    };
-
     // No need to check the install option here, `is_rd_printer_installed` rarely fails.
     let is_printer_installed = remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
     // Do nothing if the printer is not installed or failed to query if the printer is installed.
@@ -3639,34 +3757,36 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
         ("".to_owned(), "".to_owned())
     };
 
-    // We need `taskkill` because:
-    // 1. There may be some other processes like `idesk --connect` are running.
-    // 2. Sometimes, the main window and the tray icon are showing
-    // while I cannot find them by `tasklist` or the methods above.
-    // There's should be 4 processes running: service, server, tray and main window.
-    // But only 2 processes are shown in the tasklist.
-    let cmds = format!(
-        "
-chcp 65001
-sc stop {SERVICE_NAME}
-taskkill /F /IM {app_exe}{filter}
-taskkill /F /IM {WIN_TOPMOST_INJECTED_PROCESS_EXE}
-{copy_exe}
-{reg_cmd}
-reg delete {subkey} /v {pending} /f
-{restore_service_cmd}
-{uninstall_printer_cmd}
-{install_printer_cmd}
-{sleep}
-exit /b 0
-:idesk_update_failed
-{restore_service_cmd}
-exit /b 1
-    ",
-        app_exe = app_exe_name,
-        copy_exe = payload.script,
+    let mut payload = prepared.commands;
+    let cleanup_key = installer_transaction::checkpoint(&mut prepared.tx, &subkey, true);
+    prepared.tx.apply.push_str(&checked_registration(&reg_cmd));
+    let stop = installer_transaction::service(&src_exe, "stop", "exit /b 1")
+        + &installer_transaction::close_apps(false);
+    let mut activate = String::new();
+    let mut resume = String::new();
+    let mut before_undo = String::new();
+    if is_service_running {
+        activate = installer_transaction::service(&src_exe, "start", "exit /b 1");
+        before_undo = installer_transaction::service(
+            &src_exe, "stop", "set \"IDESK_ROLLBACK_FAILED=1\"",
+        );
+        resume = installer_transaction::service(
+            &src_exe, "start", "set \"IDESK_ROLLBACK_FAILED=1\"",
+        );
+    }
+    let after_commit = format!(
+        "{cleanup}\nreg delete {subkey} /v {pending} /f\n{assets}\n\
+         {uninstall_printer_cmd}\n{install_printer_cmd}\n{sleep}\n",
+        cleanup = prepared.cleanup,
+        assets = payload.script,
         pending = installer_manifest::PENDING,
         sleep = if debug { "timeout 300" } else { "" },
+    );
+    if !before_undo.is_empty() {
+        before_undo.push_str(&installer_transaction::close_apps(false));
+    }
+    let cmds = prepared.tx.script(
+        &stop, &activate, &before_undo, &resume, &after_commit, &cleanup_key,
     );
 
     let _restore_session_guard = crate::common::SimpleCallOnReturn {
@@ -3832,27 +3952,6 @@ fn get_msi_product_code(subkey: &str, installer_state: Option<bool>) -> ResultTy
         }
         None => Ok(None),
     }
-}
-
-// Double confirm the process name
-fn kill_process_by_pids(name: &str, pids: Vec<Pid>) -> ResultType<()> {
-    let name = name.to_lowercase();
-    let s = System::new_all();
-    // No need to check all names of `pids` first, and kill them then.
-    // It's rare case that they're not matched.
-    for pid in pids {
-        if let Some(process) = s.process(pid) {
-            if process.name().to_lowercase() != name {
-                bail!("Failed to kill the process, the names are mismatched.");
-            }
-            if !process.kill() {
-                bail!("Failed to kill the process");
-            }
-        } else {
-            bail!("Failed to kill the process, the pid is not found");
-        }
-    }
-    Ok(())
 }
 
 pub fn handle_custom_client_staging_dir_before_update(

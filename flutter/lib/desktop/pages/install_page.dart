@@ -66,6 +66,11 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   static const _printerStatusTimeout = Duration(seconds: 5);
 
   late final TextEditingController controller;
+  final bool upgrading = isWindows &&
+      bind.mainIsInstalled() &&
+      bind.mainIsInstalledLowerVersion();
+  late final _upgradeInfo =
+      Future.wait([bind.mainGetVersion(), bind.mainGetBuildDate()]);
   final RxBool startmenu = true.obs;
   final RxBool desktopicon = true.obs;
   final RxBool printer = false.obs;
@@ -163,8 +168,13 @@ class _InstallPageBodyState extends State<_InstallPageBody>
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(translate('Installation'),
+              Text(translate(upgrading ? '{$appName} Update' : 'Installation'),
                   style: Theme.of(context).textTheme.headlineMedium),
+              if (upgrading)
+                futureBuilder(
+                    future: _upgradeInfo,
+                    hasData: (info) => Text(
+                        "${translate('Version')}: ${info[0]}   ${translate('Build Date')}: ${info[1]}")),
               Table(
                 columnWidths: const {
                   0: IntrinsicColumnWidth(),
@@ -268,7 +278,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                   Obx(
                     () => ElevatedButton.icon(
                       icon: Icon(Icons.done_rounded, size: 16),
-                      label: Text(translate('Accept and Install')),
+                      label: Text(translate(
+                          upgrading ? 'Click to upgrade' : 'Accept and Install')),
                       onPressed: btnEnabled.value ? install : null,
                       style: buttonStyle,
                     ),

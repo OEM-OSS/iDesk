@@ -604,19 +604,72 @@ pub fn set_share_rdp(_enable: bool) {
     crate::platform::windows::set_share_rdp(_enable);
 }
 
+// Quick packages can have identical version names. Use the build date only
+// to break ties. An older release repacked today is still an older release.
+#[cfg(any(windows, test))]
+fn compare_install_builds(
+    installed: (&str, &str),
+    package: (&str, &str),
+) -> Option<std::cmp::Ordering> {
+    fn version(value: &str) -> Option<[u32; 4]> {
+        // The EXE installer writes the optional "-N" patch as ".N".
+        let mut parts = value.split(['.', '-']);
+        let result = [
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next().unwrap_or("0").parse().ok()?,
+        ];
+        parts.next().is_none().then_some(result)
+    }
+
+    let order = version(installed.0)?.cmp(&version(package.0)?);
+    if !order.is_eq() {
+        return Some(order);
+    }
+    let date = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").ok();
+    Some(date(installed.1)?.cmp(&date(package.1)?))
+}
+
+/// Installed EXE relative to this build. An unknown version is not an upgrade signal.
+#[cfg(windows)]
+pub(crate) fn installed_build_order() -> Option<std::cmp::Ordering> {
+    use crate::platform::windows::get_reg;
+    compare_install_builds(
+        (&get_reg("DisplayVersion"), &get_reg("BuildDate")),
+        (crate::VERSION, crate::BUILD_DATE),
+    )
+}
+
 #[inline]
 pub fn is_installed_lower_version() -> bool {
     #[cfg(not(windows))]
     return false;
     #[cfg(windows)]
     {
-        // This card launches the current EXE installer, not a matching MSI.
-        if !matches!(crate::platform::windows::is_msi_installed(), Ok(false)) {
-            return false;
-        }
-        let b = crate::platform::windows::get_reg("BuildDate");
-        return crate::BUILD_DATE.cmp(&b).is_gt();
+        // Both the home card and portable launch open the EXE installer only.
+        matches!(crate::platform::windows::is_msi_installed(), Ok(false))
+            && installed_build_order() == Some(std::cmp::Ordering::Less)
     }
+}
+
+#[test]
+fn exe_upgrade_requires_a_newer_release_or_build() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let old = ("1.5.5", "2026-12-22 12:00");
+    let new = ("1.5.5", "2026-12-22 12:01");
+    assert_eq!(compare_install_builds(old, new), Some(Less));
+    assert_eq!(compare_install_builds(new, old), Some(Greater));
+    assert_eq!(compare_install_builds(new, new), Some(Equal));
+    assert_eq!(compare_install_builds(("1.5.10", old.1), new), Some(Greater));
+    assert_eq!(compare_install_builds(new, ("1.5.6", old.1)), Some(Less));
+    assert_eq!(
+        compare_install_builds(("1.5.5.1", new.1), ("1.5.5-1", new.1)),
+        Some(Equal)
+    );
+    assert_eq!(compare_install_builds(("", ""), new), None);
+    assert_eq!(compare_install_builds(("1.5.5", ""), new), None);
+    assert_eq!(compare_install_builds(("1.5.5", "invalid"), new), None);
 }
 
 #[inline]

@@ -802,12 +802,9 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
     let (mut a, mut b) = get_rendezvous_server_(ms_timeout);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (mut a, mut b) = get_rendezvous_server_(ms_timeout).await;
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::get_license_from_exe_name() {
-        if !lic.host.is_empty() {
-            a = lic.host;
-        }
-    }
+    // The service (or local Config on mobile) has already resolved any
+    // executable defaults behind the user's explicitly configured server.
+    a = socket_client::check_port(a, config::RENDEZVOUS_PORT);
     let mut b: Vec<String> = b
         .drain(..)
         .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
@@ -1208,20 +1205,57 @@ pub fn is_setup(name: &str) -> bool {
     !config::is_disable_installation() && name.to_lowercase().ends_with("install.exe")
 }
 
+fn replace_server_options(
+    options: &mut HashMap<String, String>,
+    server: crate::custom_server::CustomServer,
+) {
+    for (name, value) in [
+        (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, server.host),
+        (keys::OPTION_RELAY_SERVER, server.relay),
+        (keys::OPTION_API_SERVER, server.api),
+        (keys::OPTION_KEY, server.key),
+    ] {
+        if value.is_empty() {
+            options.remove(name);
+        } else {
+            options.insert(name.to_owned(), value);
+        }
+    }
+}
+
+/// Submit the four settings together. Restarting after the ID alone could
+/// register on the new server while the previous API and key were still set.
+pub(crate) fn set_server_config(server: crate::custom_server::CustomServer) -> ResultType<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let mut options = crate::ipc::get_options();
+        replace_server_options(&mut options, server);
+        crate::ipc::set_options(options)?;
+        crate::ui_interface::refresh_options();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let mut options = Config::get_options();
+        replace_server_options(&mut options, server);
+        crate::trusted_devices::config::set_options(options)?;
+        #[cfg(target_os = "android")]
+        crate::rendezvous_mediator::RendezvousMediator::restart();
+        test_rendezvous_server();
+    }
+    Ok(())
+}
+
 pub fn get_custom_rendezvous_server(custom: String) -> String {
+    if !custom.is_empty() {
+        return custom;
+    }
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         if !lic.host.is_empty() {
             return lic.host.clone();
         }
     }
-    if !custom.is_empty() {
-        return custom;
-    }
-    if !config::PROD_RENDEZVOUS_SERVER.read().unwrap().is_empty() {
-        return config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
-    }
-    "".to_owned()
+    config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone()
 }
 
 #[inline]
@@ -1233,27 +1267,24 @@ pub fn get_api_server(api: String, custom: String) -> String {
     if res.ends_with('/') {
         res.pop();
     }
-    if res.starts_with("https")
-        && res.ends_with(":21114")
-        && get_builtin_option(keys::OPTION_ALLOW_HTTPS_21114) != "Y"
-    {
-        return res.replace(":21114", "");
-    }
     res
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
+    // An explicit API, including an explicit HTTPS port, is authoritative.
+    if !api.is_empty() {
+        return api;
+    }
     #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.api.is_empty() {
-            return lic.api.clone();
+    if custom.is_empty() {
+        if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+            if !lic.api.is_empty() {
+                return lic.api;
+            }
         }
     }
-    if !api.is_empty() {
-        return api.to_owned();
-    }
     let s0 = get_custom_rendezvous_server(custom);
-    if !s0.is_empty() {
+    if !s0.is_empty() && !config::is_bundled_rendezvous_server(&s0) {
         let s = crate::increase_port(&s0, -2);
         if s == s0 {
             let s = if hbb_common::is_ipv6_str(&s) && !s.starts_with('[') {
@@ -1295,11 +1326,7 @@ fn transport_option<'a>(value: &'a str, server: &str) -> &'a str {
     if !value.is_empty() {
         return value;
     }
-    let address = check_port(server, RENDEZVOUS_PORT);
-    let bundled = config::RENDEZVOUS_SERVERS.iter().any(|host| {
-        !host.is_empty() && address.eq_ignore_ascii_case(&check_port(host, RENDEZVOUS_PORT))
-    });
-    if bundled {
+    if config::is_bundled_rendezvous_server(server) {
         // This includes WebRTC. The peer may negotiate a direct ICE path.
         return "Y";
     }
@@ -1371,19 +1398,26 @@ fn should_use_tcp_proxy_for_api_url(url: &str, api_url: &str) -> bool {
         return false;
     }
 
-    let target_host = url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()));
-    let api_host = url::Url::parse(api_url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()));
+    let (Ok(target), Ok(api)) = (url::Url::parse(url), url::Url::parse(api_url)) else {
+        return false;
+    };
+    matches!(api.scheme(), "http" | "https")
+        && target.origin() == api.origin()
+        && target.path().starts_with(&format!("{}/", api.path().trim_end_matches('/')))
+}
 
-    matches!((target_host, api_host), (Some(target), Some(api)) if target == api)
+// A raw TCP proxy forwards a path only. If the user selected a different
+// API, do not send its requests to the bundled ID server on HTTP failure.
+fn api_proxy_allowed(server: &str, api: &str) -> bool {
+    !config::is_bundled_rendezvous_server(server)
+        || api.trim_end_matches('/') == config::API_SERVER.trim_end_matches('/')
 }
 
 #[inline]
 fn is_tcp_proxy_api_target(url: &str) -> bool {
-    should_use_tcp_proxy_for_api_url(url, &ui_get_api_server())
+    let api = ui_get_api_server();
+    should_use_tcp_proxy_for_api_url(url, &api)
+        && api_proxy_allowed(&get_tcp_proxy_addr(), &api)
 }
 
 macro_rules! api_log {
@@ -1452,6 +1486,10 @@ async fn tcp_proxy_request(
     headers: Vec<HeaderEntry>,
 ) -> ResultType<HttpProxyResponse> {
     let addr = get_tcp_proxy_addr();
+    let api = ui_get_api_server();
+    if !api_proxy_allowed(&addr, &api) || !should_use_tcp_proxy_for_api_url(url, &api) {
+        bail!("The API server changed or does not use this rendezvous proxy");
+    }
     let key = crate::get_key(true).await;
     tcp_proxy_request_to(&addr, &key, method, url, body, headers).await
 }
@@ -2163,25 +2201,42 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
 }
 
 pub async fn get_key(sync: bool) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !sync {
+        let mut options = crate::ipc::get_options_async().await;
+        return resolve_server_key(
+            options.remove(keys::OPTION_KEY).unwrap_or_default(),
+            options
+                .remove(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER)
+                .unwrap_or_default(),
+        );
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = sync;
+    resolve_server_key(
+        Config::get_option(keys::OPTION_KEY),
+        Config::get_option(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER),
+    )
+}
+
+fn resolve_server_key(key: String, custom: String) -> String {
+    if !key.is_empty() {
+        return key;
+    }
     #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.key.is_empty() {
-            return lic.key;
+    if custom.is_empty() {
+        if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+            if !lic.key.is_empty() {
+                return lic.key;
+            }
         }
     }
-    #[cfg(target_os = "ios")]
-    let mut key = Config::get_option("key");
-    #[cfg(not(target_os = "ios"))]
-    let mut key = if sync {
-        Config::get_option("key")
+    let host = get_custom_rendezvous_server(custom);
+    if host.is_empty() || config::is_bundled_rendezvous_server(&host) {
+        config::RS_PUB_KEY.to_owned()
     } else {
-        let mut options = crate::ipc::get_options_async().await;
-        options.remove("key").unwrap_or_default()
-    };
-    if key.is_empty() {
-        key = config::RS_PUB_KEY.to_owned();
+        String::new()
     }
-    key
 }
 
 pub fn pk_to_fingerprint(pk: Vec<u8>) -> String {
@@ -3380,6 +3435,57 @@ mod tests {
     }
 
     #[test]
+    fn bundled_id_reuses_only_bundled_defaults() {
+        let host = config::RENDEZVOUS_SERVERS[0];
+        let address = check_port(host, RENDEZVOUS_PORT);
+        for server in [host.to_owned(), address.to_ascii_uppercase()] {
+            assert_eq!(get_api_server_(String::new(), server.clone()), config::API_SERVER);
+            assert_eq!(resolve_server_key(String::new(), server.clone()), config::RS_PUB_KEY);
+            let api = "https://api.other.invalid:21114";
+            assert_eq!(get_api_server(api.into(), server.clone()), api);
+            assert_eq!(resolve_server_key("user-key".into(), server.clone()), "user-key");
+            assert!(!api_proxy_allowed(&server, api));
+        }
+        assert!(api_proxy_allowed(&address, config::API_SERVER));
+        let other_port = increase_port(&address, 1);
+        assert!(!config::is_bundled_rendezvous_server(&other_port));
+    }
+
+    #[test]
+    fn custom_server_never_borrows_the_bundled_api_or_key() {
+        for (host, api) in [
+            ("other.invalid", "http://other.invalid:21114"),
+            ("other.invalid:32116", "http://other.invalid:32114"),
+            ("[2001:db8::1]:32116", "http://[2001:db8::1]:32114"),
+        ] {
+            assert_eq!(get_api_server_(String::new(), host.into()), api);
+            assert_eq!(resolve_server_key(String::new(), host.into()), "");
+            assert_eq!(resolve_server_key("user-key".into(), host.into()), "user-key");
+            let other_api = "https://api.other.invalid";
+            assert_eq!(get_api_server_(other_api.into(), host.into()), other_api);
+        }
+    }
+
+    #[test]
+    fn server_change_replaces_only_the_four_connection_settings() {
+        let mut options = HashMap::from([("unrelated".to_owned(), "keep".to_owned())]);
+        let original = options.clone();
+        let server = crate::custom_server::CustomServer {
+            host: "id.other.invalid".into(),
+            relay: "relay.other.invalid".into(),
+            api: "https://api.other.invalid".into(),
+            key: "user-key".into(),
+        };
+        replace_server_options(&mut options, server.clone());
+        assert_eq!(options[keys::OPTION_CUSTOM_RENDEZVOUS_SERVER], server.host);
+        assert_eq!(options[keys::OPTION_RELAY_SERVER], server.relay);
+        assert_eq!(options[keys::OPTION_API_SERVER], server.api);
+        assert_eq!(options[keys::OPTION_KEY], server.key);
+        replace_server_options(&mut options, Default::default());
+        assert_eq!(options, original);
+    }
+
+    #[test]
     fn test_api_server_from_bare_ipv6_rendezvous_server() {
         assert_eq!(
             get_api_server_("".to_owned(), "2001:db8::1".to_owned()),
@@ -3408,9 +3514,13 @@ mod tests {
             "https://admin.example.com/api/login",
             "https://admin.example.com"
         ));
-        assert!(should_use_tcp_proxy_for_api_url(
+        assert!(!should_use_tcp_proxy_for_api_url(
             "https://admin.example.com:21114/api/login",
             "https://admin.example.com"
+        ));
+        assert!(should_use_tcp_proxy_for_api_url(
+            "https://admin.example.com:21114/api/login",
+            "https://admin.example.com:21114"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
             "https://api.telegram.org/bot123/sendMessage",

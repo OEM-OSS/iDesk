@@ -509,6 +509,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("HSV Color", "HSV 色"),
         ("Installation Successful!", "安装成功!"),
         ("Installation failed!", "安装失败!"),
+        ("Uninstall failed. Close any apps using iDesk files and try again.", "卸载失败。请关闭占用 iDesk 文件的程序后重试。"),
         ("Reverse mouse wheel", "鼠标滚轮反向"),
         ("{} sessions", "{} 个会话"),
         ("scam_title", "你可能被骗了！"),

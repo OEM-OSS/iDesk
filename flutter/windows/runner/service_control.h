@@ -17,7 +17,7 @@ namespace service_control {
 
 using ServiceHandle = std::unique_ptr<std::remove_pointer_t<SC_HANDLE>,
                                       decltype(&CloseServiceHandle)>;
-constexpr DWORD kStopTimeoutMilliseconds = 30000;
+constexpr DWORD kTransitionTimeoutMilliseconds = 30000;
 constexpr DWORD kPollIntervalMilliseconds = 100;
 
 inline DWORD StopService(SC_HANDLE service) {
@@ -42,7 +42,7 @@ inline DWORD StopService(SC_HANDLE service) {
   // the service has reached SERVICE_STOPPED.
   const ULONGLONG started = GetTickCount64();
   while (status.dwCurrentState != SERVICE_STOPPED) {
-    if (GetTickCount64() - started >= kStopTimeoutMilliseconds) {
+    if (GetTickCount64() - started >= kTransitionTimeoutMilliseconds) {
       return ERROR_TIMEOUT;
     }
     Sleep(kPollIntervalMilliseconds);
@@ -53,6 +53,66 @@ inline DWORD StopService(SC_HANDLE service) {
     }
   }
   return ERROR_SUCCESS;
+}
+
+// In-place upgrades must preserve the existing SCM registration, including
+// its executable path, startup settings and account. A successful request
+// alone is not enough to commit an upgrade or start replacing files.
+inline DWORD SetExistingServiceRunning(const wchar_t* name, bool running) {
+  ServiceHandle manager(OpenSCManagerW(nullptr, nullptr, SC_MANAGER_CONNECT),
+                        CloseServiceHandle);
+  if (!manager) {
+    return GetLastError();
+  }
+  const DWORD access =
+      SERVICE_QUERY_STATUS | (running ? SERVICE_START : SERVICE_STOP);
+  ServiceHandle service(OpenServiceW(manager.get(), name, access),
+                        CloseServiceHandle);
+  if (!service) {
+    const DWORD error = GetLastError();
+    return !running && error == ERROR_SERVICE_DOES_NOT_EXIST ? ERROR_SUCCESS
+                                                             : error;
+  }
+  const ULONGLONG started = GetTickCount64();
+  bool starting = false;
+  for (;;) {
+    SERVICE_STATUS_PROCESS status{};
+    DWORD bytes_needed = 0;
+    if (!QueryServiceStatusEx(service.get(), SC_STATUS_PROCESS_INFO,
+                              reinterpret_cast<BYTE*>(&status), sizeof(status),
+                              &bytes_needed)) {
+      return GetLastError();
+    }
+    const DWORD state = status.dwCurrentState;
+    if (!running) {
+      // A starting service may not yet accept STOP.
+      if (state != SERVICE_START_PENDING) {
+        return StopService(service.get());
+      }
+    } else if (state == SERVICE_RUNNING) {
+      return ERROR_SUCCESS;
+    } else if (state == SERVICE_START_PENDING) {
+      starting = true;
+    } else if (state == SERVICE_STOPPED) {
+      if (starting) {
+        return status.dwWin32ExitCode == ERROR_SUCCESS ? ERROR_SERVICE_NOT_ACTIVE
+                                                      : status.dwWin32ExitCode;
+      }
+      if (!StartServiceW(service.get(), 0, nullptr)) {
+        const DWORD error = GetLastError();
+        if (error != ERROR_SERVICE_ALREADY_RUNNING) {
+          return error;
+        }
+      }
+      starting = true;
+    } else if (state != SERVICE_STOP_PENDING) {
+      return ERROR_SERVICE_CANNOT_ACCEPT_CTRL;
+    }
+    if (GetTickCount64() - started >= kTransitionTimeoutMilliseconds) {
+      return ERROR_TIMEOUT;
+    }
+    Sleep(kPollIntervalMilliseconds);
+  }
 }
 
 inline DWORD RemoveService(const wchar_t* name) {
@@ -130,9 +190,9 @@ inline DWORD InstallService(const wchar_t* name, const wchar_t* executable,
 }
 
 inline DWORD RunCommand(int count, wchar_t** args) {
-  constexpr int kRemoveArgumentCount = 4;
+  constexpr int kControlArgumentCount = 4;
   constexpr int kInstallArgumentCount = 5;
-  if (count < kRemoveArgumentCount) {
+  if (count < kControlArgumentCount) {
     return ERROR_BAD_ARGUMENTS;
   }
   if (std::wstring_view(args[3]) != L"iDeskSvc") {
@@ -144,8 +204,13 @@ inline DWORD RunCommand(int count, wchar_t** args) {
       count == kInstallArgumentCount) {
     return InstallService(args[3], args[4], rollback_on_failure);
   }
-  if (operation == L"remove" && count == kRemoveArgumentCount) {
-    return RemoveService(args[3]);
+  if (count == kControlArgumentCount) {
+    if (operation == L"remove") {
+      return RemoveService(args[3]);
+    }
+    if (operation == L"start" || operation == L"stop") {
+      return SetExistingServiceRunning(args[3], operation == L"start");
+    }
   }
   return ERROR_BAD_ARGUMENTS;
 }

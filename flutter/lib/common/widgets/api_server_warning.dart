@@ -3,7 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:idesk/models/platform_model.dart';
 
-String _resolveApiServer({required String api, required String custom}) {
+String resolveServerApi({required String api, required String custom}) {
   final key = 'resolve-api-server:${jsonEncode([api, custom])}';
   final response = jsonDecode(bind.mainGetCommonSync(key: key));
   if (response['error'] != null) {
@@ -34,7 +34,7 @@ class ApiServerWarning extends StatelessWidget {
     required this.idController,
     required this.message,
     required this.emptyMessage,
-    this.resolveApiServer = _resolveApiServer,
+    this.resolveApiServer = resolveServerApi,
   });
 
   @override
