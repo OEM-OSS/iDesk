@@ -1693,14 +1693,23 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
             .ok_or_else(|| anyhow!("Configuration path is not valid Unicode"))?,
     )?;
     let shortcut_icon_location = get_custom_icon(&path, &cur_exe);
-    if let Some(icon) = shortcut_icon_location.as_deref() {
+    // Only the desktop and Start menu app links use the white-backed icon.
+    let app_shortcut_icon = shortcut_icon_location.clone().or_else(|| {
+        const ICON: &str = r"data\idesk-shortcut.ico";
+        let icon = current_exe.parent()?.join(ICON);
+        icon.symlink_metadata()
+            .ok()?
+            .is_file()
+            .then(|| format!(r"{path}\{ICON}"))
+    });
+    if let Some(icon) = app_shortcut_icon.as_deref() {
         validate_install_value(icon)?;
     }
     // The elevated runner expands this to `%~f0.dir`, beside its protected copy.
     // Do not stage privileged shortcut artifacts in the user-writable `%TEMP%`.
     let tmp_path = "%IDESK_OUTPUT_DIR%".to_owned();
     let (mk_shortcut_commands, mk_shortcut_file) = staged_shortcut_commands(
-        shortcut_bytes(&exe, None, shortcut_icon_location.as_deref())?,
+        shortcut_bytes(&exe, None, app_shortcut_icon.as_deref())?,
         &format!("{app_name}.lnk"),
     )?;
     let (uninstall_shortcut_commands, uninstall_shortcut_file) = staged_shortcut_commands(
