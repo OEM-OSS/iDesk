@@ -1,7 +1,63 @@
-import 'package:idesk/common.dart';
-import 'package:flutter_test/flutter_test.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_test/flutter_test.dart' hide isLinux;
+import 'package:idesk/common.dart'
+    show handleUriLink, isLinux, isWeb, listenUniLinks, urlLinkToCmdArgs;
 
 void main() {
+  test('a malformed incoming link stays out of the error log', () async {
+    const link = 'idesk://demo:invalid/connect?label=review-sample';
+    const channel = EventChannel('uni_links/events');
+    final messenger =
+        TestWidgetsFlutterBinding.ensureInitialized().defaultBinaryMessenger;
+    messenger.setMockStreamHandler(
+      channel,
+      MockStreamHandler.inline(onListen: (_, events) => events.success(link)),
+    );
+    addTearDown(() => messenger.setMockStreamHandler(channel, null));
+    await expectLater(() async {
+      final sub = listenUniLinks()!;
+      await Future<void>.delayed(Duration.zero);
+      await sub.cancel();
+    },
+        prints(allOf(
+            contains('FormatException'), isNot(contains('review-sample')))));
+  }, skip: isLinux || isWeb);
+
+  test('missing payloads do not reach configuration or connection handlers', () {
+    for (final type in ['config', 'password', 'connect', 'terminal-admin']) {
+      for (final path in ['', '/', '?relay=true']) {
+        expect(urlLinkToCmdArgs(Uri.parse('idesk://$type$path')), isNull);
+      }
+    }
+    expect(urlLinkToCmdArgs(Uri.parse('idesk://connection/new/')), isNull);
+    expect(urlLinkToCmdArgs(Uri.parse('idesk://rdp/--password')), isNull);
+    expect(
+        urlLinkToCmdArgs(
+            Uri.parse('idesk://connect/123456789?switch_uuid=--terminal-admin')),
+        isNull);
+    expect(urlLinkToCmdArgs(Uri.parse('idesk://connection/new/123456789')),
+        ['--connect', '123456789']);
+    expect(urlLinkToCmdArgs(Uri.parse('idesk://')), isEmpty);
+  });
+
+  test('malformed URI query data is ignored', () {
+    expect(handleUriLink(uriString: 'idesk://connect/123456789?key=%FF'),
+        isFalse);
+  });
+
+  test('missing command values are rejected before launching a session', () {
+    for (final args in [
+      ['--connect'],
+      ['--connect', '--relay'],
+      ['--file-transfer', ''],
+      ['--terminal-admin'],
+      ['--terminal-admin', '123456789', '--password'],
+      ['--connect', '123456789', '--switch_uuid'],
+    ]) {
+      expect(handleUriLink(cmdArgs: args), isFalse);
+    }
+  });
+
   test('links for other applications are ignored', () {
     for (final scheme in ['https', 'other']) {
       expect(urlLinkToCmdArgs(Uri.parse('$scheme://connect/123456789')), isNull);

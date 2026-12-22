@@ -122,13 +122,17 @@ class MainService : Service() {
                     val peerId = jsonObject["peer_id"] as String
                     val authorized = jsonObject["authorized"] as Boolean
                     val isFileTransfer = jsonObject["is_file_transfer"] as Boolean
-                    val type = if (isFileTransfer) {
-                        translate("Transfer file")
-                    } else {
-                        translate("Share screen")
+                    val isPortForward = jsonObject.optString("port_forward").isNotEmpty()
+                    val isTerminal = jsonObject.optBoolean("is_terminal")
+                    val type = when {
+                        isFileTransfer -> translate("Transfer file")
+                        jsonObject.optBoolean("is_view_camera") -> translate("View camera")
+                        isTerminal -> translate("Terminal")
+                        isPortForward -> translate("TCP tunneling")
+                        else -> translate("Share screen")
                     }
                     if (authorized) {
-                        if (!isFileTransfer && !isStart) {
+                        if (!isFileTransfer && !isTerminal && !isPortForward && !isStart) {
                             startCapture()
                         }
                         onClientAuthorizedNotification(id, type, username, peerId)

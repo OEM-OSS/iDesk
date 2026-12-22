@@ -620,7 +620,7 @@ impl UI {
     }
 
     fn is_ok_change_id(&self) -> bool {
-        hbb_common::machine_uid::get().is_ok()
+        !hbb_common::get_uuid().is_empty()
     }
 
     fn get_async_job_status(&self) -> String {

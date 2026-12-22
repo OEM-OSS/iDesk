@@ -360,11 +360,11 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
 /// materialize (no public v6 address, offerer setup error) leaves this alone, because the
 /// relay fallback already covers a round that ends up with no usable direct transport.
-fn tcp_punch_allowed() -> bool {
+fn tcp_punch_allowed(server: &str) -> bool {
     crate::get_tcp_punch_enabled()
-        || !(crate::get_udp_punch_enabled()
-            || crate::get_ipv6_punch_enabled()
-            || crate::get_webrtc_enabled())
+        || !(crate::get_udp_punch_enabled(server)
+            || crate::get_ipv6_punch_enabled(server)
+            || crate::get_webrtc_enabled(server))
 }
 
 impl Client {
@@ -491,7 +491,9 @@ impl Client {
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
-        if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let try_ipv6 =
+            !interface.is_force_relay() && crate::get_ipv6_punch_enabled(&rendezvous_server);
+        if try_ipv6 {
             crate::test_ipv6().await;
         }
 
@@ -499,7 +501,7 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is actually not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if !interface.is_force_relay() && crate::get_udp_punch_enabled(&rendezvous_server) {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -517,7 +519,7 @@ impl Client {
         };
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let ipv6 = if try_ipv6 {
             crate::get_ipv6_socket().await
         } else {
             None
@@ -525,7 +527,7 @@ impl Client {
         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
+        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface, &rendezvous_server) {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
@@ -559,7 +561,7 @@ impl Client {
         // relay.
         if interface.is_force_relay()
             || (udp.0.is_none() && !has_webrtc_offerer)
-            || !tcp_punch_allowed()
+            || !tcp_punch_allowed(&rendezvous_server)
         {
             return fut.await;
         }
@@ -609,8 +611,8 @@ impl Client {
     /// the proxy and with the real IP. Relay-by-policy without TURN rules it out too, since
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
-    fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
-        if !crate::get_webrtc_enabled() {
+    fn should_create_webrtc_offerer(interface: &impl Interface, server: &str) -> bool {
+        if !crate::get_webrtc_enabled(server) {
             return false;
         }
         if Config::is_proxy() {
@@ -929,7 +931,8 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let allow_tcp_punch =
+            tcp_punch_allowed(&rendezvous_server) && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,

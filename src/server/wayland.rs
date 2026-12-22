@@ -205,6 +205,16 @@ fn staged_message(tag: &str, ubuntu_before_21: bool) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "drm")]
+    #[test]
+    fn screenshot_count_follows_the_available_capture_backends() {
+        assert_eq!(monitor_count_for_capture(0, Some(2), false), 2);
+        assert_eq!(monitor_count_for_capture(3, Some(1), false), 1);
+        assert_eq!(monitor_count_for_capture(3, Some(1), true), 3);
+        assert_eq!(monitor_count_for_capture(1, Some(2), true), 2);
+        assert_eq!(monitor_count_for_capture(3, None, true), 3);
+    }
+
     #[test]
     fn staged_message_names_the_outcome() {
         let m = |tag| staged_message(tag, false);
@@ -633,6 +643,30 @@ fn init_displays() -> ResultType<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "drm")]
+pub(super) fn capture_display_count() -> usize {
+    monitor_count_for_capture(
+        super::display_service::get_sync_displays().len(),
+        super::drm_capturer::cached_display_count(),
+        *PIPEWIRE_INITIALIZED.read().unwrap(),
+    )
+}
+
+#[cfg(feature = "drm")]
+fn monitor_count_for_capture(
+    published: usize,
+    drm: Option<usize>,
+    pipewire_initialized: bool,
+) -> usize {
+    // DRM may capture a connector before its layout is published. PipeWire
+    // can also expose monitors on a card that DRM could not open.
+    match drm {
+        Some(count) if pipewire_initialized => count.max(published),
+        Some(count) => count,
+        None => published,
+    }
 }
 
 pub(super) async fn get_displays_and_primary() -> ResultType<(Vec<DisplayInfo>, usize)> {

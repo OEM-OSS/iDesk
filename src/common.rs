@@ -1067,7 +1067,7 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if is_custom_client() {
+    if !crate::update_metadata::online_updates_enabled() {
         return;
     }
     let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
@@ -1289,38 +1289,51 @@ pub fn get_tcp_punch_enabled() -> bool {
     )
 }
 
-pub fn get_udp_punch_enabled() -> bool {
-    config::option2bool(
-        keys::OPTION_ENABLE_UDP_PUNCH,
-        &get_local_option(keys::OPTION_ENABLE_UDP_PUNCH),
-    )
+// Use the actual destination, including an explicit peer@server, for transport
+// defaults. Do not classify an iDesk endpoint as public for API or audit use.
+fn transport_option<'a>(value: &'a str, server: &str) -> &'a str {
+    if !value.is_empty() {
+        return value;
+    }
+    let address = check_port(server, RENDEZVOUS_PORT);
+    let bundled = config::RENDEZVOUS_SERVERS.iter().any(|host| {
+        !host.is_empty() && address.eq_ignore_ascii_case(&check_port(host, RENDEZVOUS_PORT))
+    });
+    if bundled {
+        // This includes WebRTC. The peer may negotiate a direct ICE path.
+        return "Y";
+    }
+    if is_public(server) {
+        return value;
+    }
+    "N"
 }
 
-pub fn get_ipv6_punch_enabled() -> bool {
-    config::option2bool(
-        keys::OPTION_ENABLE_IPV6_PUNCH,
-        &get_local_option(keys::OPTION_ENABLE_IPV6_PUNCH),
-    )
+fn transport_enabled(key: &str, server: &str) -> bool {
+    let value = LocalConfig::get_option(key);
+    config::option2bool(key, transport_option(&value, server))
 }
 
-pub fn get_webrtc_enabled() -> bool {
-    config::option2bool(
-        keys::OPTION_ENABLE_WEBRTC,
-        &get_local_option(keys::OPTION_ENABLE_WEBRTC),
-    )
+pub fn get_udp_punch_enabled(server: &str) -> bool {
+    transport_enabled(keys::OPTION_ENABLE_UDP_PUNCH, server)
+}
+
+pub fn get_ipv6_punch_enabled(server: &str) -> bool {
+    transport_enabled(keys::OPTION_ENABLE_IPV6_PUNCH, server)
+}
+
+pub fn get_webrtc_enabled(server: &str) -> bool {
+    transport_enabled(keys::OPTION_ENABLE_WEBRTC, server)
 }
 
 pub fn get_local_option(key: &str) -> String {
     let v = LocalConfig::get_option(key);
-    if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
-        || key == keys::OPTION_ENABLE_WEBRTC
+    if v.is_empty()
+        && (key == keys::OPTION_ENABLE_UDP_PUNCH
+            || key == keys::OPTION_ENABLE_IPV6_PUNCH
+            || key == keys::OPTION_ENABLE_WEBRTC)
     {
-        if v.is_empty() {
-            if !is_public(&Config::get_rendezvous_server()) {
-                return "N".to_owned();
-            }
-        }
+        return transport_option(&v, &Config::get_rendezvous_server()).to_owned();
     }
     if key == "lang" && (v == "pt" || v == "br") {
         return "pt-br".to_owned();
@@ -1373,21 +1386,32 @@ fn is_tcp_proxy_api_target(url: &str) -> bool {
     should_use_tcp_proxy_for_api_url(url, &ui_get_api_server())
 }
 
-#[inline]
-fn should_throttle_log(url: &str) -> bool {
-    url::Url::parse(url)
-        .map(|parsed| parsed.path().ends_with("/api/heartbeat"))
-        .unwrap_or(false)
-}
-
 macro_rules! api_log {
     ($level:ident, $url:expr, $interval:expr, $($arg:tt)+) => {{
-        if should_throttle_log($url) {
-            hbb_common::throttled_log!($interval, $level, $($arg)+);
-        } else {
-            log::$level!($($arg)+);
+        // Separate call sites give polling and heartbeat failures independent throttles.
+        match url::Url::parse($url) {
+            Ok(parsed) if parsed.path().ends_with("/api/heartbeat") => {
+                hbb_common::throttled_log!($interval, $level, $($arg)+);
+            }
+            Ok(parsed) if parsed.path().ends_with("/api/oidc/auth-query") => {
+                hbb_common::throttled_log!($interval, $level, $($arg)+);
+            }
+            _ => log::$level!($($arg)+),
         }
     }};
+}
+
+fn api_error_for_log(url: &str, detail: impl std::fmt::Display) -> String {
+    // Transport errors can echo a login code or the last redirect's ticket,
+    // even when the initial authorization URL did not contain either one.
+    if url::Url::parse(url).is_ok_and(|parsed| {
+        let path = parsed.path().trim_end_matches('/');
+        path.ends_with("/api/oidc/auth") || path.ends_with("/api/oidc/auth-query")
+    }) {
+        "OIDC error details omitted".to_owned()
+    } else {
+        detail.to_string()
+    }
 }
 
 fn tcp_proxy_log_target(url: &str) -> String {
@@ -1415,7 +1439,7 @@ fn get_tcp_proxy_addr() -> String {
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
-/// Connects with `connect_tcp` + `secure_tcp`, sends `HttpProxyRequest`,
+/// Connects with `connect_tcp` + `secure_tcp_required`, sends `HttpProxyRequest`,
 /// receives `HttpProxyResponse`.
 ///
 /// The entire operation (connect + handshake + send + receive) is wrapped in
@@ -1427,7 +1451,19 @@ async fn tcp_proxy_request(
     body: &[u8],
     headers: Vec<HeaderEntry>,
 ) -> ResultType<HttpProxyResponse> {
-    let tcp_addr = get_tcp_proxy_addr();
+    let addr = get_tcp_proxy_addr();
+    let key = crate::get_key(true).await;
+    tcp_proxy_request_to(&addr, &key, method, url, body, headers).await
+}
+
+async fn tcp_proxy_request_to(
+    tcp_addr: &str,
+    key: &str,
+    method: &str,
+    url: &str,
+    body: &[u8],
+    headers: Vec<HeaderEntry>,
+) -> ResultType<HttpProxyResponse> {
     if tcp_addr.is_empty() {
         bail!("No rendezvous server configured for TCP proxy");
     }
@@ -1451,9 +1487,13 @@ async fn tcp_proxy_request(
 
     let overall_timeout = CONNECT_TIMEOUT + READ_TIMEOUT;
     timeout(overall_timeout, async {
-        let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
-        let key = crate::get_key(true).await;
-        secure_tcp_silent(&mut conn, &key).await?;
+        let mut conn = socket_client::connect_tcp(tcp_addr, CONNECT_TIMEOUT).await?;
+        // The transport preference can change while a request is in flight.
+        // Never use the WebSocket exemption to forward API credentials.
+        if !matches!(conn, Stream::Tcp(_)) {
+            bail!("Expected a TCP connection for the API proxy");
+        }
+        secure_tcp_required(&mut conn, key).await?;
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
@@ -1612,7 +1652,7 @@ where
             http_result
                 .as_ref()
                 .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| api_error_for_log(url, e)),
         );
         match tcp_fn.await {
             Ok(resp) => return Ok(resp),
@@ -1621,8 +1661,8 @@ where
                     warn,
                     url,
                     API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
+                    "TCP proxy fallback also failed: {}",
+                    api_error_for_log(url, format_args!("{tcp_err:?}"))
                 );
             }
         }
@@ -1690,7 +1730,7 @@ pub async fn post_request_with_status(
             http_result
                 .as_ref()
                 .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| api_error_for_log(&url, e)),
         );
         match post_request_via_tcp_proxy_status(&url, &body, header).await {
             Ok(resp) => return Ok(resp),
@@ -1699,8 +1739,8 @@ pub async fn post_request_with_status(
                     warn,
                     &url,
                     API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
+                    "TCP proxy fallback also failed: {}",
+                    api_error_for_log(&url, format_args!("{tcp_err:?}"))
                 );
             }
         }
@@ -1762,8 +1802,8 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                            "HTTP request failed: {}, try again, danger accept invalid cert",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         post_request_(
                             url,
@@ -1780,8 +1820,8 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again with native-tls",
-                            e
+                            "HTTP request failed: {}, try again with native-tls",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         post_request_(
                             url,
@@ -1874,9 +1914,12 @@ async fn get_http_response_async(
             Err(e) => {
                 if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
                     if danger_accept_invalid_cert.is_none() {
-                        log::warn!(
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                        api_log!(
+                            warn,
+                            url,
+                            API_LOG_INTERVAL,
+                            "HTTP request failed: {}, try again, danger accept invalid cert",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         get_http_response_async(
                             url,
@@ -1890,7 +1933,13 @@ async fn get_http_response_async(
                         )
                         .await
                     } else {
-                        log::warn!("HTTP request failed: {:?}, try again with native-tls", e);
+                        api_log!(
+                            warn,
+                            url,
+                            API_LOG_INTERVAL,
+                            "HTTP request failed: {}, try again with native-tls",
+                            api_error_for_log(url, format_args!("{e:?}"))
+                        );
                         get_http_response_async(
                             url,
                             tls_url,
@@ -2334,20 +2383,18 @@ pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
     secure_tcp_impl(conn, key, true).await
 }
 
-async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, false).await
-}
-
 /// Like [`secure_tcp`], but returns only once the server's key exchange has actually encrypted
 /// the stream; a server that answers with anything else, or with nothing, is an error, so the
 /// caller can withhold what it was about to send instead of sending it in the clear.
 /// `secure_tcp` keeps tolerating such a server, which the paths from before the exchange depend
-/// on. WebSocket is treated as `secure_tcp` treats it, as a transport that is encrypted already.
+/// on. WebSocket skips this exchange. Callers sending sensitive data must
+/// require a TLS endpoint or restrict the connection to TCP.
 pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()> {
-    if use_ws() {
+    if matches!(conn, Stream::WebSocket(_)) {
         return Ok(());
     }
-    if key_exchange(conn, key, true).await? {
+    // The API proxy opens a fresh connection for each heartbeat.
+    if key_exchange(conn, key, false).await? && conn.is_secured() {
         Ok(())
     } else {
         bail!("the rendezvous server did not complete the key exchange");
@@ -2569,27 +2616,48 @@ pub fn get_dst_align_rgba() -> usize {
     1
 }
 
-pub fn read_custom_client(config: &str) {
+struct CustomClientPolicy {
+    allow_hide_cm: bool,
+}
+
+impl CustomClientPolicy {
+    fn from_signed_settings(settings: &HashMap<String, Value>) -> Self {
+        // Only an explicit, signed override can authorize hiding the connection
+        // manager. A successful sysinfo upload is not an authorization.
+        let allow_hide_cm = settings
+            .get("override-settings")
+            .and_then(|overrides| overrides.get("allow-hide-cm"))
+            .and_then(Value::as_str)
+            == Some("Y");
+        Self { allow_hide_cm }
+    }
+}
+
+static CUSTOM_CLIENT_POLICY: RwLock<Option<CustomClientPolicy>> = RwLock::new(None);
+
+// The result describes this input, even when a valid config was loaded earlier.
+pub fn read_custom_client(config: &str) -> bool {
     let Ok(data) = decode64(config) else {
         log::error!("Failed to decode custom client config");
-        return;
+        return false;
     };
     const KEY: &str = "5Qbwsde3unUcJBtrx9ZkvUmwFNoExHzpryHuPUdqlWM=";
     let Some(pk) = get_rs_pk(KEY) else {
         log::error!("Failed to parse public key of custom client");
-        return;
+        return false;
     };
     let Ok(data) = sign::verify(&data, &pk) else {
-        log::error!("Failed to dec custom client config");
-        return;
+        log::error!("Failed to verify custom client config");
+        return false;
     };
     let Ok(mut data) =
         serde_json::from_slice::<std::collections::HashMap<String, serde_json::Value>>(&data)
     else {
         log::error!("Failed to parse custom client config");
-        return;
+        return false;
     };
 
+    let policy = CustomClientPolicy::from_signed_settings(&data);
     // The product name also selects the IPC and configuration namespace.
     data.remove("app-name");
 
@@ -2637,6 +2705,8 @@ pub fn read_custom_client(config: &str) {
                 .insert(k, v.to_owned());
         };
     }
+    *CUSTOM_CLIENT_POLICY.write().unwrap() = Some(policy);
+    true
 }
 
 #[inline]
@@ -2659,6 +2729,14 @@ pub fn get_hwid() -> Bytes {
 
 #[inline]
 pub fn get_builtin_option(key: &str) -> String {
+    // Share the native policy with both UIs. A config file cannot enable a feed.
+    if key == "idesk-online-updates" {
+        return if crate::update_metadata::online_updates_enabled() {
+            "Y".to_owned()
+        } else {
+            "N".to_owned()
+        };
+    }
     config::BUILTIN_SETTINGS
         .read()
         .unwrap()
@@ -2669,8 +2747,15 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn is_custom_client() -> bool {
-    // Product policy must not depend on the display name.
-    true
+    CUSTOM_CLIENT_POLICY.read().unwrap().is_some()
+}
+
+pub(crate) fn can_hide_connection_manager() -> bool {
+    CUSTOM_CLIENT_POLICY
+        .read()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|policy| policy.allow_hide_cm)
 }
 
 pub fn verify_login(_raw: &str, _id: &str) -> bool {
@@ -3066,6 +3151,29 @@ mod tests {
     };
 
     #[test]
+    fn unsigned_settings_cannot_enable_custom_mode() {
+        init_sodium();
+        assert!(!read_custom_client("invalid!"));
+        let data = br#"{"app-name":"iDesk","override-settings":{"allow-hide-cm":"Y"}}"#;
+        assert!(!read_custom_client(&encode64(data)));
+        assert!(!is_custom_client());
+        assert!(!can_hide_connection_manager());
+        assert_eq!(get_builtin_option("idesk-online-updates"), "N");
+    }
+
+    #[test]
+    fn hiding_connection_manager_needs_an_explicit_signed_override() {
+        let allows = |settings| {
+            let settings = serde_json::from_value(settings).unwrap();
+            CustomClientPolicy::from_signed_settings(&settings).allow_hide_cm
+        };
+        assert!(!allows(json!({"app-name": "iDesk"})));
+        assert!(!allows(json!({"default-settings": {"allow-hide-cm": "Y"}})));
+        assert!(!allows(json!({"override-settings": {"allow-hide-cm": "N"}})));
+        assert!(allows(json!({"override-settings": {"allow-hide-cm": "Y"}})));
+    }
+
+    #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {
         for uuid in [
             "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12",
@@ -3228,6 +3336,27 @@ mod tests {
     }
 
     #[test]
+    fn transport_defaults_follow_the_bundled_server_and_explicit_options_win() {
+        let bundled = config::RENDEZVOUS_SERVERS[0];
+        let address = check_port(bundled, RENDEZVOUS_PORT);
+        assert_eq!(transport_option("", bundled), "Y");
+        assert_eq!(transport_option("", &address), "Y");
+        for key in [
+            keys::OPTION_ENABLE_UDP_PUNCH,
+            keys::OPTION_ENABLE_IPV6_PUNCH,
+            keys::OPTION_ENABLE_WEBRTC,
+        ] {
+            let enabled = |value: &str, server: &str| {
+                config::option2bool(key, transport_option(value, server))
+            };
+            assert!(enabled("", bundled));
+            assert!(!enabled("N", bundled));
+            assert!(!enabled("", "other.invalid:21116"));
+            assert!(enabled("Y", "other.invalid:21116"));
+        }
+    }
+
+    #[test]
     fn test_is_public_matches_upstream_root_domain() {
         assert!(is_public("rustdesk.com/"));
         assert!(is_public("rustdesk.com:21117"));
@@ -3242,6 +3371,21 @@ mod tests {
         assert_eq!(
             get_api_server_("".to_owned(), "2001:db8::1".to_owned()),
             "http://[2001:db8::1]:21114"
+        );
+    }
+
+    #[test]
+    fn oidc_retry_logs_omit_error_details() {
+        let auth = "https://example.test/tenant/api/oidc/auth";
+        let redirect = "too many redirects for https://idp.test/login?ticket=sample-ticket";
+        assert!(!api_error_for_log(auth, redirect).contains("sample-ticket"));
+
+        let poll = "https://example.test/tenant/api/oidc/auth-query?code=sample-code";
+        assert!(!tcp_proxy_log_target(poll).contains("sample-code"));
+        assert!(!api_error_for_log(poll, poll).contains("sample-code"));
+        assert_eq!(
+            api_error_for_log("https://example.test/api/version", "timeout"),
+            "timeout"
         );
     }
 
@@ -3393,6 +3537,14 @@ mod tests {
         let mut conn = connect(&host).await;
         secure_tcp(&mut conn, &key).await.unwrap();
         assert!(!conn.is_secured());
+
+        // Exercise the real proxy path without changing global server settings.
+        let host = rendezvous_stub(serve).await;
+        let error =
+            tcp_proxy_request_to(&host, &key, "GET", "https://example.com/api/test", &[], vec![])
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("did not complete the key exchange"));
     }
 
     #[tokio::test]

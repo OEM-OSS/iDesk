@@ -45,20 +45,13 @@ pub(crate) fn current_update_arch() -> &'static str {
 }
 
 pub(crate) fn current_update_format(update_msi: bool) -> &'static str {
-    #[cfg(any(
-        not(target_os = "windows"),
-        all(target_os = "windows", not(feature = "flutter"))
-    ))]
+    #[cfg(not(target_os = "windows"))]
     let _ = update_msi;
-    #[cfg(all(target_os = "windows", feature = "flutter"))]
+    #[cfg(target_os = "windows")]
     {
         if update_msi {
             return "msi";
         }
-        "exe"
-    }
-    #[cfg(all(target_os = "windows", not(feature = "flutter")))]
-    {
         "exe"
     }
     #[cfg(target_os = "macos")]
@@ -104,6 +97,9 @@ pub(super) fn verified_update_artifact_from_release_page_url(
     update_url: &str,
     query: &UpdateArtifactQuery<'_>,
 ) -> ResultType<VerifiedUpdateArtifact> {
+    if !crate::update_metadata::online_updates_enabled() {
+        bail!("Online updates are disabled for this build");
+    }
     let release_id = release_id_from_update_url(update_url)?;
     let display_version = display_version_from_release_id(&release_id)?;
     let expected_artifact_url_prefix =
@@ -177,8 +173,8 @@ pub fn get_update_download_file_from_url(url: &str) -> Option<PathBuf> {
     let tag = segments.next()?;
     let filename = segments.next()?;
 
-    if owner != "idesk"
-        || repo != "idesk"
+    if owner != "OEM-OSS"
+        || repo != "iDesk"
         || releases != "releases"
         || download != "download"
         || tag.is_empty()
@@ -211,6 +207,13 @@ fn is_plain_update_filename(filename: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn update_format_follows_installation_method() {
+        assert_eq!(current_update_format(true), "msi");
+        assert_eq!(current_update_format(false), "exe");
+    }
+
     #[test]
     fn update_download_file_accepts_expected_github_asset_urls() {
         let file = get_update_download_file_from_url(
@@ -229,12 +232,13 @@ mod tests {
         for url in [
             "http://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe",
             "https://example.com/idesk.exe",
+            "https://github.com/idesk/idesk/releases/download/1/idesk.exe",
             "https://github.com/other/project/releases/download/1/idesk.exe",
             "https://github.com/OEM-OSS/iDesk/releases/download/1/",
             "https://github.com/OEM-OSS/iDesk/releases/download/1/nested/idesk.exe",
             "https://github.com/OEM-OSS/iDesk/releases/download/1/C:idesk.exe",
             "https://user@github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe",
-            "https://github.com:443/idesk/idesk/releases/download/1/idesk.exe",
+            "https://github.com:443/OEM-OSS/iDesk/releases/download/1/idesk.exe",
             "https://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe?download=1",
             "https://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe#download",
             "not a url",

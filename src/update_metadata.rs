@@ -30,6 +30,13 @@ const SIGNATURE_ALGORITHM: &str = "ed25519";
 // Pin a dedicated iDesk release key before enabling signed update feeds.
 const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[];
 
+// This build has no iDesk version feed. A signed custom.txt or an offline
+// verification key alone must never turn on online updates.
+pub(crate) fn online_updates_enabled() -> bool {
+    const FEED_CONFIGURED: bool = false;
+    FEED_CONFIGURED && !TRUSTED_UPDATE_KEYS.is_empty()
+}
+
 #[derive(Deserialize)]
 struct UpdateMetadata {
     schema_version: u32,

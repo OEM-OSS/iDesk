@@ -728,11 +728,14 @@ class ConnectionManager extends StatelessWidget {
     return Column(
         children: serverModel.clients
             .map((client) => PaddingCard(
-                title: translate(
-                    client.isFileTransfer ? "Transfer file" : "Share screen"),
-                titleIcon: client.isFileTransfer
-                    ? Icon(Icons.folder_outlined)
-                    : Icon(Icons.mobile_screen_share),
+                title: translate(client.connectionLabel),
+                titleIcon: Icon(switch (client.type_()) {
+                  ClientType.file => Icons.folder_outlined,
+                  ClientType.camera => Icons.videocam_outlined,
+                  ClientType.terminal => Icons.terminal,
+                  ClientType.portForward => Icons.forward_outlined,
+                  ClientType.remote => Icons.mobile_screen_share,
+                }),
                 child: Column(children: [
                   Row(
                     mainAxisAlignment: MainAxisAlignment.spaceBetween,
@@ -922,7 +925,11 @@ class ClientInfo extends StatelessWidget {
                       children: [
                     Text(client.name, style: const TextStyle(fontSize: 18)),
                     const SizedBox(width: 8),
-                    Text(client.peerId, style: const TextStyle(fontSize: 10))
+                    Text(client.peerId, style: const TextStyle(fontSize: 10)),
+                    if (client.portForward.isNotEmpty)
+                      Text(
+                          "${translate('TCP tunneling')}: ${client.portForward}",
+                          style: const TextStyle(fontSize: 10)),
                   ]))
             ],
           ),
@@ -946,7 +953,7 @@ class ClientInfo extends StatelessWidget {
 
 void androidChannelInit() {
   gFFI.setMethodCallHandler((method, arguments) {
-    debugPrint("flutter got android msg,$method,$arguments");
+    debugPrint("flutter got android msg,$method");
     try {
       switch (method) {
         case "start_capture":
@@ -995,7 +1002,7 @@ void androidChannelInit() {
           }
       }
     } catch (e) {
-      debugPrintStack(label: "MethodCallHandler err:$e");
+      debugPrintStack(label: "MethodCallHandler failed (${e.runtimeType})");
     }
     return "";
   });

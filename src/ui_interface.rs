@@ -3,7 +3,6 @@ use base::config::keys::{self, *};
 use hbb_common::password_security;
 use hbb_common::{
     allow_err,
-    bytes::Bytes,
     config::{self, Config, LocalConfig, PeerConfig, CONNECT_TIMEOUT, RENDEZVOUS_PORT},
     directories_next,
     futures::future::join_all,
@@ -615,6 +614,10 @@ pub fn is_installed_lower_version() -> bool {
     return false;
     #[cfg(windows)]
     {
+        // This card launches the current EXE installer, not a matching MSI.
+        if !matches!(crate::platform::windows::is_msi_installed(), Ok(false)) {
+            return false;
+        }
         let b = crate::platform::windows::get_reg("BuildDate");
         return crate::BUILD_DATE.cmp(&b).is_gt();
     }
@@ -1557,28 +1560,11 @@ pub async fn change_id_shared(id: String, old_id: String) -> String {
 
 pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
     if !hbb_common::is_valid_custom_id(&id) {
-        log::debug!(
-            "debugging invalid id: \"{id}\", len: {}, base64: \"{}\"",
-            id.len(),
-            crate::encode64(&id)
-        );
-        let bom = id.trim_start_matches('\u{FEFF}');
-        log::debug!("bom: {}", hbb_common::is_valid_custom_id(&bom));
         return INVALID_FORMAT;
     }
 
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let uuid = Bytes::from(
-        hbb_common::machine_uid::get()
-            .unwrap_or("".to_owned())
-            .as_bytes()
-            .to_vec(),
-    );
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let uuid = Bytes::from(hbb_common::get_uuid());
-
-    if uuid.is_empty() {
-        log::error!("Failed to change id, uuid is_empty");
+    let request = change_id_request(id.clone(), old_id);
+    if request.uuid.is_empty() || request.old_id.is_empty() {
         return UNKNOWN_ERROR;
     }
 
@@ -1587,53 +1573,54 @@ pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let rendezvous_servers = Config::get_rendezvous_servers();
 
-    let mut futs = Vec::new();
-    let err: Arc<Mutex<&str>> = Default::default();
-    for rendezvous_server in rendezvous_servers {
-        let err = err.clone();
-        let id = id.to_owned();
-        let uuid = uuid.clone();
-        let old_id = old_id.clone();
-        futs.push(tokio::spawn(async move {
-            let tmp = check_id(rendezvous_server, old_id, id, uuid).await;
-            if !tmp.is_empty() {
-                *err.lock().unwrap() = tmp;
-            }
-        }));
+    if rendezvous_servers.is_empty() || rendezvous_servers.iter().any(|s| s.trim().is_empty()) {
+        return "Failed to connect to rendezvous server";
     }
-    join_all(futs).await;
-    let err = *err.lock().unwrap();
-    if err.is_empty() {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        crate::ipc::set_config_async("id", id.to_owned()).await.ok();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            Config::set_key_confirmed(false);
-            Config::set_id(&id);
-        }
+    let key = crate::get_key(cfg!(any(target_os = "android", target_os = "ios"))).await;
+    let checks = rendezvous_servers
+        .into_iter()
+        .map(|server| check_id(server, &key, request.clone()));
+    if let Some(err) = join_all(checks).await.into_iter().find(|e| !e.is_empty()) {
+        return err;
     }
-    err
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::ipc::set_config_async("id", id).await.is_err() {
+        return UNKNOWN_ERROR;
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        Config::set_key_confirmed(false);
+        Config::set_id(&id);
+    }
+    ""
 }
 
-async fn check_id(
-    rendezvous_server: String,
-    old_id: String,
-    id: String,
-    uuid: Bytes,
-) -> &'static str {
-    if let Ok(mut socket) = hbb_common::socket_client::connect_tcp(
-        crate::check_port(rendezvous_server, RENDEZVOUS_PORT),
-        CONNECT_TIMEOUT,
-    )
-    .await
+fn change_id_request(id: String, old_id: String) -> RegisterPk {
+    // Use the same scoped identity as normal registration. Keep pk empty:
+    // a server without rename support must not register a second device.
+    RegisterPk {
+        old_id,
+        id,
+        uuid: hbb_common::get_uuid().into(),
+        ..Default::default()
+    }
+}
+
+async fn check_id(rendezvous_server: String, key: &str, request: RegisterPk) -> &'static str {
+    let addr = crate::check_port(rendezvous_server, RENDEZVOUS_PORT);
+    let endpoint = hbb_common::websocket::check_ws(&addr);
+    if let Ok(mut socket) =
+        hbb_common::socket_client::connect_tcp(endpoint.as_str(), CONNECT_TIMEOUT).await
     {
+        // A rename binds both IDs to the registration UUID. Authenticate the
+        // TCP server before sending it, and allow only TLS on the WS path.
+        if (matches!(socket, hbb_common::Stream::WebSocket(_)) && !endpoint.starts_with("wss://"))
+            || crate::secure_tcp_required(&mut socket, key).await.is_err()
+        {
+            return "Insecure Connection";
+        }
         let mut msg_out = Message::new();
-        msg_out.set_register_pk(RegisterPk {
-            old_id,
-            id,
-            uuid,
-            ..Default::default()
-        });
+        msg_out.set_register_pk(request);
         let mut ok = false;
         if socket.send(&msg_out).await.is_ok() {
             if let Some(msg_in) =
@@ -1645,7 +1632,8 @@ async fn check_id(
                             Ok(register_pk_response::Result::OK) => {
                                 ok = true;
                             }
-                            Ok(register_pk_response::Result::ID_EXISTS) => {
+                            Ok(register_pk_response::Result::ID_EXISTS)
+                            | Ok(register_pk_response::Result::UUID_MISMATCH) => {
                                 return "Not available";
                             }
                             Ok(register_pk_response::Result::TOO_FREQUENT) => {
@@ -1774,6 +1762,15 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::validate_windows_service_video_save_directory;
+
+    #[test]
+    fn id_change_uses_registration_identity_without_registering_a_new_device() {
+        let request = super::change_id_request("new-id".into(), "old-id".into());
+        assert_eq!(request.uuid.as_ref(), hbb_common::get_uuid().as_slice());
+        assert_eq!(request.old_id, "old-id");
+        assert_eq!(request.id, "new-id");
+        assert!(request.pk.is_empty());
+    }
 
     #[test]
     fn validate_service_video_save_directory() {

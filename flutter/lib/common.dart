@@ -2196,7 +2196,7 @@ Future<bool> initUniLinks() async {
   // check cold boot
   try {
     final initialLink = await getInitialLink();
-    print("initialLink: $initialLink");
+    print("initialLink received: ${initialLink?.isNotEmpty == true}");
     if (initialLink == null || initialLink.isEmpty) {
       return false;
     }
@@ -2206,8 +2206,10 @@ Future<bool> initUniLinks() async {
     } else {
       return handleUriLink(uriString: initialLink);
     }
-  } catch (err) {
-    debugPrintStack(label: "$err");
+  } catch (err, stackTrace) {
+    debugPrintStack(
+        label: "Failed to get initial link (${err.runtimeType})",
+        stackTrace: stackTrace);
     return false;
   }
 }
@@ -2223,7 +2225,7 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
   }
 
   final sub = uriLinkStream.listen((Uri? uri) {
-    debugPrint("A uri was received: $uri. handleByFlutter $handleByFlutter");
+    debugPrint("A uri was received. handleByFlutter $handleByFlutter");
     if (uri != null) {
       if (handleByFlutter) {
         handleUriLink(uri: uri);
@@ -2234,7 +2236,8 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
       print("uni listen error: uri is empty.");
     }
   }, onError: (err) {
-    print("uni links error: $err");
+    // Parse errors can contain the full link, including credentials.
+    print("Failed to receive a URI link (${err.runtimeType})");
   });
   return sub;
 }
@@ -2248,6 +2251,17 @@ enum UriLinkType {
   terminal,
 }
 
+const _uriConnectionTypes = {
+  '--connect': UriLinkType.remoteDesktop,
+  '--play': UriLinkType.remoteDesktop,
+  '--file-transfer': UriLinkType.fileTransfer,
+  '--view-camera': UriLinkType.viewCamera,
+  '--port-forward': UriLinkType.portForward,
+  '--rdp': UriLinkType.rdp,
+  '--terminal': UriLinkType.terminal,
+  '--terminal-admin': UriLinkType.terminal,
+};
+
 setEnvTerminalAdmin() {
   bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: 'Y');
 }
@@ -2258,11 +2272,11 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   if (cmdArgs != null && cmdArgs.isNotEmpty) {
     args = cmdArgs;
     // idesk <uri link>
-    if (args[0].startsWith(bind.mainUriPrefixSync())) {
+    if (!args[0].startsWith('--') &&
+        args[0].startsWith(bind.mainUriPrefixSync())) {
       final uri = Uri.tryParse(args[0]);
-      if (uri != null) {
-        args = urlLinkToCmdArgs(uri);
-      }
+      if (uri == null) return false;
+      args = urlLinkToCmdArgs(uri);
     }
   } else if (uri != null) {
     args = urlLinkToCmdArgs(uri);
@@ -2287,55 +2301,32 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   String? switchUuid;
   bool? forceRelay;
   var loginMethod = '';
+  var terminalAdmin = false;
   for (int i = 0; i < args.length; i++) {
-    switch (args[i]) {
-      case '--connect':
-      case '--play':
-        type = UriLinkType.remoteDesktop;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--file-transfer':
-        type = UriLinkType.fileTransfer;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--view-camera':
-        type = UriLinkType.viewCamera;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--port-forward':
-        type = UriLinkType.portForward;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--rdp':
-        type = UriLinkType.rdp;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--terminal':
-        type = UriLinkType.terminal;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--terminal-admin':
-        setEnvTerminalAdmin();
-        type = UriLinkType.terminal;
-        id = args[i + 1];
-        i++;
-        break;
+    final arg = args[i];
+    final connectionType = _uriConnectionTypes[arg];
+    if (connectionType != null) {
+      if (i + 1 >= args.length ||
+          args[i + 1].isEmpty ||
+          args[i + 1].startsWith('--')) {
+        return false;
+      }
+      type = connectionType;
+      id = args[++i];
+      terminalAdmin = arg == '--terminal-admin';
+      continue;
+    }
+    switch (arg) {
       case '--password':
-        password = args[i + 1];
-        i++;
+        if (i + 1 >= args.length) return false;
+        password = args[++i];
         break;
       case '--request-approval':
         loginMethod = 'request-approval';
         break;
       case '--switch_uuid':
-        switchUuid = args[i + 1];
-        i++;
+        if (i + 1 >= args.length) return false;
+        switchUuid = args[++i];
         break;
       case '--relay':
         forceRelay = true;
@@ -2387,6 +2378,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         });
         break;
       case UriLinkType.terminal:
+        if (terminalAdmin) setEnvTerminalAdmin();
         Future.delayed(Duration.zero, () {
           iDeskWinManager.newTerminal(id!,
               loginMethod: loginMethod,
@@ -2405,16 +2397,6 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
   if (uri.scheme != 'idesk') return null;
   String? command;
   String? id;
-  final options = [
-    "connect",
-    "play",
-    "file-transfer",
-    "view-camera",
-    "port-forward",
-    "rdp",
-    "terminal",
-    "terminal-admin",
-  ];
   if (uri.authority.isEmpty &&
       uri.path.split('').every((char) => char == '/')) {
     return [];
@@ -2423,6 +2405,7 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     command = '--connect';
     id = uri.path.substring("/new/".length);
   } else if (uri.authority == "config") {
+    if (uri.path.length <= 1) return null;
     if (isAndroid || isIOS) {
       final allowDeepLinkServerSettings =
           bind.mainGetBuildinOption(key: kOptionAllowDeepLinkServerSettings) ==
@@ -2445,6 +2428,7 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     }
     return null;
   } else if (uri.authority == "password") {
+    if (uri.path.length <= 1) return null;
     if (isAndroid || isIOS) {
       final allowDeepLinkPassword =
           bind.mainGetBuildinOption(key: kOptionAllowDeepLinkPassword) == 'Y';
@@ -2458,16 +2442,15 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
         });
         return null;
       }
-      final password = uri.path.substring("/".length);
-      if (password.isNotEmpty) {
-        Timer(Duration(seconds: 1), () async {
-          final ok =
-              await bind.mainSetPermanentPasswordWithResult(password: password);
-          showToast(translate(ok ? 'Successful' : 'Failed'));
-        });
-      }
+      final password = uri.path.substring(1);
+      Timer(Duration(seconds: 1), () async {
+        final ok =
+            await bind.mainSetPermanentPasswordWithResult(password: password);
+        showToast(translate(ok ? 'Successful' : 'Failed'));
+      });
     }
-  } else if (options.contains(uri.authority)) {
+    return null;
+  } else if (_uriConnectionTypes.containsKey('--${uri.authority}')) {
     command = '--${uri.authority}';
     if (uri.path.length > 1) {
       id = uri.path.substring(1);
@@ -2485,21 +2468,28 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     }
   }
 
-  var queryParameters =
-      uri.queryParameters.map((k, v) => MapEntry(k.toLowerCase(), v));
+  if (command == null || id == null || id.isEmpty || id.startsWith('--')) {
+    return null;
+  }
+  final Map<String, String> queryParameters;
+  try {
+    queryParameters =
+        uri.queryParameters.map((k, v) => MapEntry(k.toLowerCase(), v));
+  } on FormatException {
+    // A syntactically valid URI can still contain invalid UTF-8 query data.
+    return null;
+  }
   final requestApproval = queryParameters['request-approval'] == 'true';
   if (requestApproval) {
     queryParameters.remove('password');
   }
 
-  var key = queryParameters["key"];
-  if (id != null) {
-    if (key != null) {
-      id = "$id?key=$key";
-    }
+  final key = queryParameters["key"];
+  if (key != null) {
+    id = "$id?key=$key";
   }
 
-  if (isMobile && id != null) {
+  if (isMobile) {
     final forceRelay = queryParameters["relay"] != null;
     final password = queryParameters["password"];
     final loginMethod = requestApproval ? 'request-approval' : '';
@@ -2530,21 +2520,17 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     return null;
   }
 
-  List<String> args = List.empty(growable: true);
-  if (command != null && id != null) {
-    args.add(command);
-    args.add(id);
-    var param = queryParameters;
-    String? password = param["password"];
-    if (password != null) args.addAll(['--password', password]);
-    if (requestApproval) args.add('--request-approval');
-    String? switch_uuid = param["switch_uuid"];
-    if (switch_uuid != null) args.addAll(['--switch_uuid', switch_uuid]);
-    if (param["relay"] != null) args.add("--relay");
-    return args;
+  final args = <String>[command, id];
+  final password = queryParameters["password"];
+  if (password != null) args.addAll(['--password', password]);
+  if (requestApproval) args.add('--request-approval');
+  final switchUuid = queryParameters["switch_uuid"];
+  if (switchUuid != null) {
+    if (switchUuid.startsWith('--')) return null;
+    args.addAll(['--switch_uuid', switchUuid]);
   }
-
-  return null;
+  if (queryParameters["relay"] != null) args.add("--relay");
+  return args;
 }
 
 connectMainDesktop(String id,
@@ -4115,21 +4101,21 @@ void earlyAssert() {
   assert('\1' == '1');
 }
 
+bool get onlineUpdatesEnabled =>
+    !isWeb && bind.mainGetBuildinOption(key: 'idesk-online-updates') == 'Y';
+
 void checkUpdate() {
-  if (!isWeb) {
-    if (!bind.isCustomClient()) {
-      platformFFI.registerEventHandler(
-          kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
-          (Map<String, dynamic> evt) async {
-        if (evt['url'] is String) {
-          stateGlobal.updateUrl.value = evt['url'];
-        }
-      });
-      Timer(const Duration(seconds: 1), () async {
-        bind.mainGetSoftwareUpdateUrl();
-      });
+  if (!onlineUpdatesEnabled) return;
+  platformFFI.registerEventHandler(
+      kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
+      (Map<String, dynamic> evt) async {
+    if (evt['url'] is String) {
+      stateGlobal.updateUrl.value = evt['url'];
     }
-  }
+  });
+  Timer(const Duration(seconds: 1), () async {
+    bind.mainGetSoftwareUpdateUrl();
+  });
 }
 
 // https://github.com/flutter/flutter/issues/153560#issuecomment-2497160535

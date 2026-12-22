@@ -23,6 +23,9 @@ pub fn update_to_verified(file: &str, expected_sha256: &str, expected_size: u64)
     if extension != "exe" && extension != "msi" {
         bail!("Unsupported update file format: {}", file);
     }
+    if extension != crate::updater::current_update_format(super::is_msi_installed()?) {
+        bail!("Update package does not match the installed package type");
+    }
 
     let update_file = copy_and_verify_update_file_sha256(file, expected_sha256)?;
     if let Err(err) = update_file.verify_size(expected_size) {
@@ -37,7 +40,7 @@ pub fn update_to_verified(file: &str, expected_sha256: &str, expected_size: u64)
         }
     };
     let custom_client_staging_dir = get_custom_client_staging_dir();
-    if crate::is_custom_client() {
+    if extension == "exe" && crate::is_custom_client() {
         if let Err(err) = handle_custom_client_staging_dir_before_update(&custom_client_staging_dir)
         {
             update_file.cleanup();

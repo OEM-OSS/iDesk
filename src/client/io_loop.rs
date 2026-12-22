@@ -1879,7 +1879,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::Clipboard(cb)) => {
                     let clipboard_allowed = {
                         let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
+                        lc.conn_type == ConnType::DEFAULT_CONN
+                            && !lc.disable_clipboard.v
+                            && !lc.view_only.v
                     };
                     if clipboard_allowed {
                         #[cfg(all(
@@ -1917,7 +1919,9 @@ impl<T: InvokeUiSession> Remote<T> {
                 Some(message::Union::MultiClipboards(_mcb)) => {
                     let clipboard_allowed = {
                         let lc = self.handler.lc.read().unwrap();
-                        !lc.disable_clipboard.v && !lc.view_only.v
+                        lc.conn_type == ConnType::DEFAULT_CONN
+                            && !lc.disable_clipboard.v
+                            && !lc.view_only.v
                     };
                     if clipboard_allowed {
                         #[cfg(all(
@@ -2825,6 +2829,24 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn handle_cliprdr_msg(&mut self, clip: base::message_proto::Cliprdr, _peer: &mut Stream) {
         if !self.is_connected {
             log::debug!("Discarding incoming file clipboard message before login");
+            return;
+        }
+        // Check every file read, including requests that do not start an exchange.
+        // Use the same permissions as handle_local_clipboard_msg: Windows can
+        // offer files without granting the peer keyboard access.
+        let (desktop, file_copy_allowed) = {
+            let lc = self.handler.lc.read().unwrap();
+            (
+                lc.conn_type == ConnType::DEFAULT_CONN,
+                lc.enable_file_copy_paste.v && !lc.view_only.v,
+            )
+        };
+        if !desktop {
+            return;
+        }
+        if crate::clipboard_file::is_file_data_request(&clip)
+            && (!file_copy_allowed || !*self.handler.server_file_transfer_enabled.read().unwrap())
+        {
             return;
         }
         log::debug!("handling cliprdr msg from server peer");

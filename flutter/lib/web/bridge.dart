@@ -1709,7 +1709,8 @@ class IDeskImpl {
   }
 
   bool isCustomClient({dynamic hint}) {
-    return true;
+    // Web has no native signed custom.txt loader.
+    return false;
   }
 
   bool isDisableSettings({dynamic hint}) {

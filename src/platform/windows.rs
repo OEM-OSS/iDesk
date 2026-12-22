@@ -1551,19 +1551,6 @@ pub fn rename_exe_cmd(src_exe: &str, path: &str) -> ResultType<String> {
     }
 }
 
-#[inline]
-pub fn remove_meta_toml_cmd(is_msi: bool, path: &str) -> String {
-    if is_msi && crate::is_custom_client() {
-        format!(
-            "
-        del /F /Q \"{path}\\meta.toml\"
-        ",
-        )
-    } else {
-        "".to_owned()
-    }
-}
-
 fn resolve_firewall_rules(
     args: impl Iterator<Item = OsString>,
     read_saved: impl FnOnce() -> io::Result<String>,
@@ -1977,8 +1964,17 @@ fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {
             tmp = dir;
         }
     }
-    tmp.push(format!("{}_{}.vbs", crate::get_app_name(), tip));
-    let mut file = fs::File::create(&tmp)?;
+    // A fallback directory may be shared. Never run a script opened over an existing file.
+    tmp.push(format!(
+        "{}_{}_{}.vbs",
+        crate::get_app_name(),
+        tip,
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     let cmds = cmds.replace("\r\n", "\n").replace('\n', "\r\n");
     let mut utf16: Vec<u16> = cmds.encode_utf16().collect();
     file.write_all(UTF16LE_BOM)?;
@@ -2113,7 +2109,7 @@ pub fn remove_custom_client_staging_dir(staging_dir: &Path) -> ResultType<bool> 
     Ok(false)
 }
 
-// Prepare custom client update by copying staged custom.txt to current directory and loading it.
+// Validate the exact staged file in memory, without replacing an existing custom.txt.
 // Returns:
 // 1. Ok(true) if preparation was successful or no staging directory exists.
 // 2. Ok(false) if custom.txt file exists but has invalid contents or fails security checks
@@ -2121,13 +2117,15 @@ pub fn remove_custom_client_staging_dir(staging_dir: &Path) -> ResultType<bool> 
 // 3. Err if any unexpected error occurs during file operations.
 pub fn prepare_custom_client_update() -> ResultType<bool> {
     let custom_client_staging_dir = get_custom_client_staging_dir();
-    let current_exe = std::env::current_exe()?;
-    let current_exe_dir = current_exe
-        .parent()
-        .ok_or(anyhow!("Cannot get parent directory of current exe"))?;
+    let custom_txt_path = custom_client_staging_dir.join("custom.txt");
+    let metadata = match fs::symlink_metadata(&custom_txt_path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(err.into()),
+    };
 
     let staging_dir = custom_client_staging_dir.clone();
-    let clear_staging_on_exit = crate::SimpleCallOnReturn {
+    let _clear_staging_on_exit = crate::SimpleCallOnReturn {
         b: true,
         f: Box::new(
             move || match remove_custom_client_staging_dir(&staging_dir) {
@@ -2147,61 +2145,12 @@ pub fn prepare_custom_client_update() -> ResultType<bool> {
         ),
     };
 
-    if custom_client_staging_dir.exists() {
-        let custom_txt_path = custom_client_staging_dir.join("custom.txt");
-        if !custom_txt_path.exists() {
-            return Ok(true);
-        }
-
-        let metadata = std::fs::symlink_metadata(&custom_txt_path)?;
-        if metadata.is_symlink() {
-            log::error!(
-                "custom.txt is a symlink. Refusing to load custom client for security reasons."
-            );
-            drop(clear_staging_on_exit);
-            return Ok(false);
-        }
-        if metadata.is_file() {
-            // Copy custom.txt to current directory
-            let local_custom_file_path = current_exe_dir.join("custom.txt");
-            log::debug!(
-                "Copying staged custom file from {:?} to {:?}",
-                custom_txt_path,
-                local_custom_file_path
-            );
-
-            // No need to check symlink before copying.
-            // `load_custom_client()` will fail if the file is not valid.
-            fs::copy(&custom_txt_path, &local_custom_file_path)?;
-            log::info!("Staged custom client file copied to current directory.");
-
-            // Load custom client
-            let is_custom_file_exists =
-                local_custom_file_path.exists() && local_custom_file_path.is_file();
-            crate::load_custom_client();
-
-            // Remove the copied custom.txt file
-            allow_err!(fs::remove_file(&local_custom_file_path));
-
-            // Check if loaded successfully
-            if is_custom_file_exists && !crate::common::is_custom_client() {
-                // The custom.txt file existed, but its contents are invalid.
-                log::error!("Failed to load custom client from custom.txt.");
-                drop(clear_staging_on_exit);
-                // ERROR_INVALID_DATA
-                return Ok(false);
-            }
-        } else {
-            log::info!("No custom client files found in staging directory.");
-        }
-    } else {
-        log::info!(
-            "Custom client staging directory {:?} does not exist.",
-            custom_client_staging_dir
-        );
+    if metadata.is_symlink() || !metadata.is_file() {
+        log::error!("Staged custom.txt is not a regular file.");
+        return Ok(false);
     }
-
-    Ok(true)
+    let config = fs::read_to_string(&custom_txt_path)?;
+    Ok(crate::common::read_custom_client(config.trim()))
 }
 
 pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
@@ -3530,8 +3479,11 @@ pub fn update_me(debug: bool) -> ResultType<()> {
     if !is_installed {
         bail!("{} is not installed.", &app_name);
     }
-    let is_msi = is_msi_installed().ok();
-    let reg_msi_key = get_reg_msi_key(&subkey, is_msi)?;
+    // --update replaces files directly. MSI installations must go through
+    // Windows Installer, even if this executable has a signed custom.txt.
+    if get_windows_installer_state(&subkey)? != Some(false) {
+        bail!("EXE update requires a confirmed EXE installation");
+    }
 
     let app_exe_name = installed_exe_name();
     // NOTE: The pids below are matched by command line, which can silently come
@@ -3584,7 +3536,6 @@ pub fn update_me(debug: bool) -> ResultType<()> {
 
     fn get_reg_cmd(
         subkey: &str,
-        is_msi: Option<bool>,
         display_icon: &str,
         version: &str,
         build_date: &str,
@@ -3593,17 +3544,9 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         version_build: &str,
         size: u64,
     ) -> String {
-        let reg_display_icon = if is_msi.unwrap_or(false) {
-            "".to_string()
-        } else {
-            format!(
-                "reg add {} /f /v DisplayIcon /t REG_SZ /d \"{}\"",
-                subkey, display_icon
-            )
-        };
         format!(
             "
-{reg_display_icon}
+reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
 reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
@@ -3615,27 +3558,16 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
         )
     }
 
-    let reg_cmd = {
-        let reg_cmd_main = get_reg_cmd(
-            &subkey,
-            is_msi,
-            &display_icon,
-            &version,
-            &build_date,
-            &version_major,
-            &version_minor,
-            &version_build,
-            size,
-        );
-        let reg_cmd_msi = if let Some(reg_msi_key) = &reg_msi_key {
-            // This is best-effort: failure may leave a stale version in the Windows app list,
-            // but should not interrupt the update.
-            format!("reg add {reg_msi_key} /f /v DisplayVersion /t REG_SZ /d \"{version}\"")
-        } else {
-            "".to_owned()
-        };
-        format!("{}{}", reg_cmd_main, reg_cmd_msi)
-    };
+    let reg_cmd = get_reg_cmd(
+        &subkey,
+        &display_icon,
+        &version,
+        &build_date,
+        &version_major,
+        &version_minor,
+        &version_build,
+        size,
+    );
 
     let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
     let restore_service_cmd = if is_service_running {
@@ -3676,7 +3608,6 @@ taskkill /F /IM {app_exe}{filter}
 {reg_cmd}
 {copy_exe}
 {rename_exe}
-{remove_meta_toml}
 {restore_service_cmd}
 {uninstall_printer_cmd}
 {install_printer_cmd}
@@ -3685,7 +3616,6 @@ taskkill /F /IM {app_exe}{filter}
         app_exe = app_exe_name,
         copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
         rename_exe = rename_exe_cmd(&src_exe, &path)?,
-        remove_meta_toml = remove_meta_toml_cmd(is_msi.unwrap_or(true), &path),
         sleep = if debug { "timeout 300" } else { "" },
     );
 
@@ -3849,52 +3779,6 @@ fn get_msi_product_code(subkey: &str, installer_state: Option<bool>) -> ResultTy
         }
         None => Ok(None),
     }
-}
-
-fn is_msi_uninstall_entry_in_view(subkey: &str, wow: bool, app_name: &str) -> ResultType<bool> {
-    let flags = KEY_READ
-        | if wow {
-            KEY_WOW64_32KEY
-        } else {
-            KEY_WOW64_64KEY
-        };
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let path = subkey.strip_prefix(HKLM_PREFIX).unwrap_or(subkey);
-    let key = match hklm.open_subkey_with_flags(path, flags) {
-        Ok(key) => key,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(anyhow!("Failed to open registry key {subkey}: {err}")),
-    };
-    msi_registry::is_matching_entry(&key, app_name, subkey)
-}
-
-fn get_msi_uninstall_subkey(product_code: &str) -> ResultType<String> {
-    let app_name = crate::get_app_name();
-    let subkey = get_subkey(product_code, false);
-    if is_msi_uninstall_entry_in_view(&subkey, false, &app_name)? {
-        return Ok(subkey);
-    }
-    if is_msi_uninstall_entry_in_view(&subkey, true, &app_name)? {
-        return Ok(get_subkey(product_code, true));
-    }
-    bail!("Matching native MSI uninstall entry {product_code} was not found")
-}
-
-fn get_reg_msi_key(subkey: &str, is_msi: Option<bool>) -> ResultType<Option<String>> {
-    // Only proceed if it's a custom client and MSI is installed.
-    // `is_msi.unwrap_or(true)` is intentional: subsequent code validates the registry,
-    // hence no early return is required upon MSI detection failure.
-    if !(crate::common::is_custom_client() && is_msi.unwrap_or(true)) {
-        return Ok(None);
-    }
-
-    let Some(product_code) = get_msi_product_code(subkey, is_msi)? else {
-        if is_msi == Some(true) {
-            bail!("MSI product code was not found in {subkey}");
-        }
-        return Ok(None);
-    };
-    Ok(Some(get_msi_uninstall_subkey(&product_code)?))
 }
 
 // Double confirm the process name
@@ -4975,6 +4859,16 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_scripts_have_distinct_paths_for_the_same_tip() {
+        let tip = format!("vbs_path_{}", uuid::Uuid::new_v4().simple());
+        let first = write_vbs("first".to_owned(), &tip).unwrap();
+        let second = write_vbs("second".to_owned(), &tip).unwrap();
+        let _ = fs::remove_file(&first);
+        let _ = fs::remove_file(&second);
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn vbs_files_use_utf16le_with_bom_and_crlf() {

@@ -1278,6 +1278,21 @@ pub fn handle_mouse_(
     }
 }
 
+// Some backends post one event per unit under the input lock. Bound the
+// delta before reversing its direction or multiplying it by WHEEL_DELTA.
+fn wheel_delta(value: i32) -> i32 {
+    const MAX_DELTA: i32 = 10_000;
+    value.clamp(-MAX_DELTA, MAX_DELTA)
+}
+
+#[test]
+fn wheel_delta_bounds_both_axes_before_negation() {
+    assert_eq!(-wheel_delta(i32::MIN), 10_000);
+    assert_eq!(wheel_delta(i32::MAX), 10_000);
+    assert_eq!(wheel_delta(-3), -3);
+    assert_eq!(wheel_delta(0), 0);
+}
+
 pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
     if !active_mouse_(conn) {
         return;
@@ -1414,9 +1429,9 @@ pub fn handle_mouse_simulation_(evt: &MouseEvent, conn: i32) {
         },
         MOUSE_TYPE_WHEEL | MOUSE_TYPE_TRACKPAD => {
             #[allow(unused_mut)]
-            let mut x = -evt.x;
+            let mut x = -wheel_delta(evt.x);
             #[allow(unused_mut)]
-            let mut y = evt.y;
+            let mut y = wheel_delta(evt.y);
             #[cfg(not(windows))]
             {
                 y = -y;

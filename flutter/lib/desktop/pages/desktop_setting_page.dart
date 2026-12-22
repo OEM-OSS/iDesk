@@ -525,7 +525,7 @@ class _GeneralState extends State<_General> {
     final incomingOnly = bind.isIncomingOnly();
     final outgoingOnly = bind.isOutgoingOnly();
     final showAutoUpdate = (isWindows || isMacOS) &&
-        !bind.isCustomClient() &&
+        onlineUpdatesEnabled &&
         bind.mainIsInstalled() &&
         (isWindows || bind.mainIsInstalledDaemon(prompt: false));
     final children = <Widget>[
@@ -603,7 +603,7 @@ class _GeneralState extends State<_General> {
             ),
           ),
       ],
-      if (!isWeb && !bind.isCustomClient())
+      if (onlineUpdatesEnabled)
         _OptionCheckBox(
           context,
           'Check for software update on startup',

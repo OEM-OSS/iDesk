@@ -439,7 +439,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         await start_service(true);
       });
     }
-    if (!bind.isCustomClient() &&
+    if (onlineUpdatesEnabled &&
         updateUrl.isNotEmpty &&
         !isCardClosed &&
         bind.mainUriPrefixSync() == 'idesk://') {
@@ -790,8 +790,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
 
     iDeskWinManager.setMethodHandler((call, fromWindowId) async {
       if (!isChattyMethod(call.method)) {
-        debugPrint(
-          "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
+        debugPrint("[Main] call ${call.method} from window $fromWindowId");
       }
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
@@ -829,13 +828,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         try {
           windowId = int.parse(args[0]);
         } catch (e) {
-          debugPrint("Failed to parse window id '${call.arguments}': $e");
+          debugPrint("Failed to parse window id (${e.runtimeType})");
         }
         WindowType? windowType;
         try {
           windowType = WindowType.values.byName(args[3]);
         } catch (e) {
-          debugPrint("Failed to parse window type '${call.arguments}': $e");
+          debugPrint("Failed to parse window type (${e.runtimeType})");
         }
         if (windowId != null && windowType != null) {
           await iDeskWinManager.moveTabToNewWindow(

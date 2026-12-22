@@ -4,6 +4,8 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:xterm/xterm.dart';
 
+import 'input_modifier_utils.dart';
+
 enum TerminalClipboardWritePermission { denied, unconfigured, allowed }
 
 class IDeskTerminal extends Terminal {
@@ -35,6 +37,12 @@ class IDeskTerminal extends Terminal {
 
   bool get isClipboardWriteAllowed =>
       _clipboardWritePermission() == TerminalClipboardWritePermission.allowed;
+
+  // xterm's own shortcuts and the desktop context menu both use this path.
+  @override
+  void paste(String text) {
+    super.paste(bracketedPasteMode ? stripBracketedPasteMarkers(text) : text);
+  }
 
   void _handlePrivateOsc(String code, List<String> args) {
     if (code != _clipboardOscCode) return;
