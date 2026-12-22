@@ -6,13 +6,13 @@
 
 Az iDesk távoli asztali hozzáférést és fájlátvitelt biztosít. Csak olyan eszközhöz csatlakozz, amelyhez van hozzáférési engedélyed.
 
-[Kiadások](https://github.com/OEM-OSS/iDesk/releases) · [Kiszolgáló beállításai](../flutter/README.md#server-settings) · [English](../README.md)
+[Kiadások](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Kiszolgáló beállításai](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 Az iDesk a Fluttert használja. A kiadások a GitHub Actions segítségével készülnek. Az alábbi példák a régebbi Sciter felületre vonatkoznak.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

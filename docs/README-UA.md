@@ -6,13 +6,13 @@
 
 iDesk дає змогу підключатися до віддаленого робочого столу й передавати файли. Підключайтеся лише до пристроїв, до яких маєте дозвіл на доступ.
 
-[Завантаження](https://github.com/OEM-OSS/iDesk/releases) · [Налаштування сервера](../flutter/README.md#server-settings) · [English](../README.md)
+[Завантаження](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Налаштування сервера](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk використовує Flutter. Випуски збираються в GitHub Actions. Наведені нижче приклади стосуються попереднього інтерфейсу Sciter.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

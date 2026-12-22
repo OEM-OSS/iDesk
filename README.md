@@ -1,6 +1,6 @@
 <p align="center">
   <img src="res/logo-header.svg" width="260" alt="iDesk"><br>
-  <a href="https://github.com/OEM-OSS/iDesk/releases">Releases</a> ·
+  <a href="https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml">Quick Build</a> ·
   <a href="flutter/README.md#server-settings">Server settings</a> ·
   <a href="PRIVACY.md">Privacy</a> ·
   <a href="LICENCE">License</a>
@@ -31,8 +31,9 @@ The application ID is `com.idesk.tunnel`. Direct IP connections default to TCP
 Local discovery uses UDP `21219`. These local defaults do not change the ports
 used by your ID or relay server.
 
-Check [iDesk releases](https://github.com/OEM-OSS/iDesk/releases) or ask your
-administrator for updates. This version has no automatic update feed.
+Open a successful [Quick Build](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml)
+run to download the Windows x64 EXE or Android arm64 APK from its summary.
+Sign in to GitHub to download the artifacts before they expire.
 
 ## Source tree
 
@@ -41,7 +42,7 @@ administrator for updates. This version has no automatic update feed.
 - [Flutter](flutter) provides desktop and mobile interfaces. [Sciter](src/ui) supports the legacy desktop interface.
 - [Resources](res) include installers, packaging scripts and platform assets.
 - [Quick Build](.github/workflows/quick-win-android.yml) packages Windows x64 and Android arm64.
-  [Full Platform Release Build](.github/workflows/flutter-build.yml) defines the wider release matrix and signing options.
+  Other platforms remain in the source tree and are outside the current build matrix.
 
 ## Origin and license
 
@@ -53,7 +54,7 @@ own credits and license terms.
 <details>
 <summary>Historical Linux, Sciter and Docker development examples</summary>
 
-These examples reflect older toolchains. Refer to the workflows above for current dependency versions.
+These examples reflect older toolchains. Refer to Quick Build for current dependency versions.
 
 ## How to Build on Linux
 

@@ -6,13 +6,13 @@
 
 Με το iDesk μπορείτε να συνδεθείτε σε απομακρυσμένη επιφάνεια εργασίας και να μεταφέρετε αρχεία. Συνδεθείτε μόνο σε συσκευές για τις οποίες έχετε άδεια πρόσβασης.
 
-[Εκδόσεις](https://github.com/OEM-OSS/iDesk/releases) · [Ρυθμίσεις διακομιστή](../flutter/README.md#server-settings) · [English](../README.md)
+[Εκδόσεις](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Ρυθμίσεις διακομιστή](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 Το iDesk χρησιμοποιεί Flutter. Οι εκδόσεις δημιουργούνται με το GitHub Actions. Τα παρακάτω παραδείγματα αφορούν το παλαιότερο περιβάλλον Sciter.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

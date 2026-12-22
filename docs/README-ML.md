@@ -6,13 +6,13 @@
 
 iDesk ഉപയോഗിച്ച് വിദൂര ഡെസ്‌ക്‌ടോപ്പ് ആക്‌സസ് ചെയ്യാനും ഫയലുകൾ കൈമാറാനും കഴിയും. നിങ്ങൾക്ക് അനുമതിയുള്ള ഉപകരണങ്ങളിലേക്ക് മാത്രം കണക്റ്റ് ചെയ്യുക.
 
-[പതിപ്പുകൾ](https://github.com/OEM-OSS/iDesk/releases) · [സെർവർ ക്രമീകരണങ്ങൾ](../flutter/README.md#server-settings) · [English](../README.md)
+[പതിപ്പുകൾ](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [സെർവർ ക്രമീകരണങ്ങൾ](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk-ന്റെ ഉപയോക്തൃ ഇന്റർഫേസ് Flutter ഉപയോഗിക്കുന്നു. പതിപ്പുകൾ GitHub Actions വഴി നിർമ്മിക്കുന്നു. താഴെയുള്ള ഉദാഹരണങ്ങൾ പഴയ Sciter ഇന്റർഫേസിനുള്ളതാണ്.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

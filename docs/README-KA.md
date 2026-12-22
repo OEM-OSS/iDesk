@@ -6,13 +6,13 @@
 
 iDesk გაძლევთ დისტანციურ სამუშაო მაგიდასთან წვდომისა და ფაილების გადაცემის საშუალებას. დაუკავშირდით მხოლოდ იმ მოწყობილობებს, რომლებზეც წვდომის უფლება გაქვთ.
 
-[გამოშვებები](https://github.com/OEM-OSS/iDesk/releases) · [სერვერის პარამეტრები](../flutter/README.md#server-settings) · [English](../README.md)
+[გამოშვებები](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [სერვერის პარამეტრები](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk იყენებს Flutter-ს. გამოშვებები მზადდება GitHub Actions-ის საშუალებით. ქვემოთ მოცემული მაგალითები ეხება Sciter-ის ძველ ინტერფეისს.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

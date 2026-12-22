@@ -6,13 +6,13 @@
 
 iDesk mahdollistaa etätyöpöydän käytön ja tiedostojen siirron. Muodosta yhteys vain laitteisiin, joiden käyttöön sinulla on lupa.
 
-[Julkaisut](https://github.com/OEM-OSS/iDesk/releases) · [Palvelinasetukset](../flutter/README.md#server-settings) · [English](../README.md)
+[Julkaisut](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Palvelinasetukset](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk käyttää Flutteria. Julkaisut kootaan GitHub Actionsilla. Seuraavat esimerkit koskevat vanhempaa Sciter-käyttöliittymää.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

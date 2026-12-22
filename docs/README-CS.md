@@ -6,13 +6,13 @@
 
 iDesk umožňuje vzdálený přístup k ploše a přenos souborů. Připojujte se pouze k zařízením, k nimž máte oprávnění.
 
-[Vydání](https://github.com/OEM-OSS/iDesk/releases) · [Nastavení serveru](../flutter/README.md#server-settings) · [English](../README.md)
+[Vydání](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Nastavení serveru](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk používá Flutter. Vydání se sestavují pomocí GitHub Actions. Následující příklady se týkají staršího rozhraní Sciter.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

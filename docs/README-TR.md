@@ -6,13 +6,13 @@
 
 iDesk ile uzak masaüstüne bağlanabilir ve dosya aktarabilirsiniz. Yalnızca erişim izniniz olan cihazlara bağlanın.
 
-[Sürümler](https://github.com/OEM-OSS/iDesk/releases) · [Sunucu ayarları](../flutter/README.md#server-settings) · [English](../README.md)
+[Sürümler](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Sunucu ayarları](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk, Flutter kullanır. Sürümler GitHub Actions ile derlenir. Aşağıdaki örnekler eski Sciter arayüzüne aittir.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

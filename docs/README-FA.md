@@ -6,13 +6,13 @@
 
 با iDesk می‌توانید از راه دور به دسکتاپ دسترسی داشته باشید و فایل منتقل کنید. فقط به دستگاه‌هایی متصل شوید که اجازهٔ دسترسی به آن‌ها را دارید.
 
-[نسخه‌ها](https://github.com/OEM-OSS/iDesk/releases) · [تنظیمات سرور](../flutter/README.md#server-settings) · [English](../README.md)
+[نسخه‌ها](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [تنظیمات سرور](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 رابط کاربری iDesk از Flutter استفاده می‌کند. نسخه‌های انتشار با GitHub Actions ساخته می‌شوند. نمونه‌های زیر مربوط به رابط قدیمی Sciter هستند.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

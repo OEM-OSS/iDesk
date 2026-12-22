@@ -6,13 +6,13 @@
 
 iDesk では、リモートデスクトップへの接続やファイルの転送ができます。アクセス許可を得た端末にのみ接続してください。
 
-[ダウンロード](https://github.com/OEM-OSS/iDesk/releases) · [サーバー設定](../flutter/README.md#server-settings) · [English](../README.md)
+[ダウンロード](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [サーバー設定](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk の画面には Flutter を使用し、リリース版は GitHub Actions でビルドします。以下は旧 Sciter 版の参考例です。
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

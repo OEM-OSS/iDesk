@@ -6,13 +6,13 @@
 
 Dengan iDesk, Anda dapat mengakses desktop jarak jauh dan mentransfer berkas. Hubungkan hanya ke perangkat yang boleh Anda akses.
 
-[Rilis](https://github.com/OEM-OSS/iDesk/releases) · [Pengaturan server](../flutter/README.md#server-settings) · [English](../README.md)
+[Rilis](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Pengaturan server](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk menggunakan Flutter. Paket rilis dibuat melalui GitHub Actions. Contoh berikut mengacu pada antarmuka Sciter versi lama.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

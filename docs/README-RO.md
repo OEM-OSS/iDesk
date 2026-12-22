@@ -6,13 +6,13 @@
 
 Cu iDesk puteți accesa un desktop la distanță și transfera fișiere. Conectați-vă doar la dispozitivele pentru care aveți permisiune de acces.
 
-[Versiuni](https://github.com/OEM-OSS/iDesk/releases) · [Setările serverului](../flutter/README.md#server-settings) · [English](../README.md)
+[Versiuni](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Setările serverului](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk utilizează Flutter. Versiunile sunt compilate cu GitHub Actions. Exemplele de mai jos se referă la vechea interfață Sciter.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

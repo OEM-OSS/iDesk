@@ -6,13 +6,13 @@
 
 Med iDesk kan du bruke et eksternt skrivebord og overføre filer. Koble bare til enheter du har tillatelse til å bruke.
 
-[Utgivelser](https://github.com/OEM-OSS/iDesk/releases) · [Serverinnstillinger](../flutter/README.md#server-settings) · [English](../README.md)
+[Utgivelser](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Serverinnstillinger](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk bruker Flutter. Utgivelsene bygges med GitHub Actions. Eksemplene nedenfor gjelder det eldre Sciter-grensesnittet.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

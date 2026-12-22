@@ -6,13 +6,13 @@
 
 Per iDesk vi povas atingi foran labortablon kaj transdoni dosierojn. Konektu vin nur al aparatoj, kiujn vi rajtas uzi.
 
-[Eldonoj](https://github.com/OEM-OSS/iDesk/releases) · [Agordoj de la servilo](../flutter/README.md#server-settings) · [English](../README.md)
+[Eldonoj](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Agordoj de la servilo](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk uzas Flutter. Ni kreas la eldonojn per GitHub Actions. La sekvaj ekzemploj rilatas al la pli malnova interfaco Sciter.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>

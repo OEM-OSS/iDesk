@@ -6,13 +6,13 @@
 
 iDesk cho phép bạn truy cập máy tính từ xa và truyền tệp. Chỉ kết nối với những thiết bị bạn được phép truy cập.
 
-[Bản phát hành](https://github.com/OEM-OSS/iDesk/releases) · [Cài đặt máy chủ](../flutter/README.md#server-settings) · [English](../README.md)
+[Bản phát hành](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml) · [Cài đặt máy chủ](../flutter/README.md#server-settings) · [English](../README.md)
 
 [OEM-OSS/iDesk](https://github.com/OEM-OSS/iDesk) · [RustDesk (upstream)](https://github.com/rustdesk/rustdesk) · [GNU AGPL v3](../LICENCE)
 
 iDesk sử dụng Flutter. Các bản phát hành được biên dịch bằng GitHub Actions. Các ví dụ dưới đây dành cho giao diện Sciter cũ.
 
-[Quick Build](../.github/workflows/quick-win-android.yml) · [Flutter](../.github/workflows/flutter-build.yml)
+[Quick Build](../.github/workflows/quick-win-android.yml)
 
 <details>
 <summary>Sciter SDK · Linux · Docker</summary>
