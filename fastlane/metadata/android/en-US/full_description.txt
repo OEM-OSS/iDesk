@@ -1,7 +1,3 @@
 iDesk lets you connect to a computer from Android and share files between devices. You can also share your Android screen with someone you trust.
 
 To let another person control your Android device with a mouse or touch gestures, enable the iDesk accessibility service. iDesk uses the AccessibilityService API to perform these actions. Grant access only to people you trust. You can turn off the service in Android accessibility settings.
-
-Source code · https://github.com/OEM-OSS/iDesk
-Server settings · https://github.com/OEM-OSS/iDesk/blob/HEAD/flutter/README.md#server-settings
-Releases · https://github.com/OEM-OSS/iDesk/releases

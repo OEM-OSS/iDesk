@@ -1876,12 +1876,22 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         self.on_connected(self.lc.read().unwrap().conn_type);
         #[cfg(windows)]
         {
-            let mut path = std::env::temp_dir();
-            path.push(self.get_id());
-            let path = path.with_extension(crate::get_app_name().to_lowercase());
-            std::fs::File::create(&path).ok();
-            if let Some(path) = path.to_str() {
-                crate::platform::windows::add_recent_document(&path);
+            let id = self.get_id();
+            // A recent item is a marker, never a path or a place to store connection keys.
+            // Append the extension so dotted IDs and IPv4 addresses keep their last component.
+            if id.chars().next().is_some_and(char::is_alphanumeric)
+                && id.chars().all(|c| c.is_alphanumeric() || "-_.@".contains(c))
+            {
+                let ext = crate::get_app_name().to_lowercase();
+                let path = std::env::temp_dir().join(format!("{id}.{ext}"));
+                let created = std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+                if created.is_ok()
+                    || path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+                {
+                    if let Some(path) = path.to_str() {
+                        crate::platform::windows::add_recent_document(path);
+                    }
+                }
             }
         }
         if !pi.windows_sessions.sessions.is_empty() {

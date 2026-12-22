@@ -6,12 +6,8 @@ import 'package:get/get.dart';
 
 export 'common/widgets/keyboard_shortcuts/shortcut_constants.dart';
 
-const kIDeskProjectUrl = 'https://github.com/OEM-OSS/iDesk';
-const kIDeskReleasesUrl = '$kIDeskProjectUrl/releases';
-const kIDeskLicenseUrl = '$kIDeskProjectUrl/blob/HEAD/LICENCE';
-const kIDeskPrivacyUrl = '$kIDeskProjectUrl/blob/HEAD/PRIVACY.md';
-const kIDeskHelpUrl = '$kIDeskProjectUrl/blob/HEAD/flutter/README.md';
-const kIDeskLinuxHelpUrl = '$kIDeskHelpUrl#linux-screen-sharing';
+const kIDeskAttribution = 'iDesk · Based on RustDesk';
+const kIDeskCopyright = '© Purslane Tech Pte. Ltd. and RustDesk contributors';
 
 const int kMaxVirtualDisplayCount = 4;
 const int kAllVirtualDisplay = -1;

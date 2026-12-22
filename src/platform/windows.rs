@@ -102,6 +102,7 @@ use winreg::{enums::*, RegKey};
 mod acl;
 pub(crate) mod installer_files;
 mod installer_handoff;
+mod installer_manifest;
 mod installer_shell;
 pub(crate) mod keyboard;
 mod verified_update;
@@ -134,6 +135,7 @@ pub const REG_NAME_INSTALL_PRINTER: &str = "PRINTER";
 const REG_NAME_MSI_PRODUCT_CODE: &str = "MsiProductCode";
 const REG_NAME_UNINSTALL_STRING: &str = "UninstallString";
 const REG_NAME_WINDOWS_INSTALLER: &str = "WindowsInstaller";
+const TOAST_APP_ID: &str = "com.idesk.tunnel";
 const MSI_WINDOWS_INSTALLER_VALUE: u32 = 1;
 const MSI_EXIT_SUCCESS_REBOOT_INITIATED: u32 = 1641;
 const MSI_EXIT_SUCCESS_REBOOT_REQUIRED: u32 = 3010;
@@ -944,89 +946,88 @@ async fn send_close_async(postfix: &str) -> ResultType<()> {
     Ok(())
 }
 
-// https://docs.microsoft.com/en-us/windows/win32/api/sas/nf-sas-sendsas
-// https://www.cnblogs.com/doutu/p/4892726.html
+const SAS_POLICY: &str = "SoftwareSASGeneration";
+
+fn read_sas_policy(key: &RegKey) -> io::Result<Option<u32>> {
+    match key.get_raw_value(SAS_POLICY) {
+        Ok(value) if value.vtype == RegType::REG_DWORD && value.bytes.len() == 4 => {
+            Ok(Some(u32::from_le_bytes(value.bytes.try_into().unwrap())))
+        }
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, SAS_POLICY)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+// An explicit setting belongs to the administrator, including 0 (disabled)
+// and 2 (accessibility applications only). Never change or delete it.
+fn with_sas_policy(root: &RegKey, path: &str, send: impl FnOnce()) -> io::Result<()> {
+    let key = root.open_subkey_with_flags(path, KEY_QUERY_VALUE)?;
+    if let Some(value) = read_sas_policy(&key)? {
+        if matches!(value, 1 | 3) {
+            send();
+        } else {
+            log::warn!("Service SAS is disabled by policy ({value})");
+        }
+        return Ok(());
+    }
+
+    // Request write access only if unconfigured. Recheck after reopening
+    // and leave any intervening policy change in place.
+    let key = root.open_subkey_with_flags(path, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+    if read_sas_policy(&key)?.is_none() {
+        key.set_value(SAS_POLICY, &1u32)?;
+        if read_sas_policy(&key)? == Some(1) {
+            send();
+            if read_sas_policy(&key)? == Some(1) {
+                key.delete_value(SAS_POLICY)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// https://learn.microsoft.com/windows/win32/api/sas/nf-sas-sendsas
 pub fn send_sas() {
     #[link(name = "sas")]
     extern "system" {
         pub fn SendSAS(AsUser: BOOL);
     }
-    unsafe {
-        log::info!("SAS received");
-
-        // Check and temporarily set SoftwareSASGeneration if needed
-        let mut original_value: Option<u32> = None;
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-
-        if let Ok(policy_key) = hklm.open_subkey_with_flags(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-            KEY_READ | KEY_WRITE,
-        ) {
-            // Read current value
-            match policy_key.get_value::<u32, _>("SoftwareSASGeneration") {
-                Ok(value) => {
-                    /*
-                    - 0 = None (disabled)
-                    - 1 = Services
-                    - 2 = Ease of Access applications
-                    - 3 = Services and Ease of Access applications (Both)
-                                      */
-                    if value != 1 && value != 3 {
-                        original_value = Some(value);
-                        log::info!("SoftwareSASGeneration is {}, setting to 1", value);
-                        // Set to 1 for SendSAS to work
-                        if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &1u32) {
-                            log::error!("Failed to set SoftwareSASGeneration: {}", e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::info!(
-                        "SoftwareSASGeneration not found or error reading: {}, setting to 1",
-                        e
-                    );
-                    original_value = Some(0); // Mark that we need to restore (delete) it
-                                              // Create and set to 1
-                    if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &1u32) {
-                        log::error!("Failed to set SoftwareSASGeneration: {}", e);
-                    }
-                }
-            }
-        } else {
-            log::error!("Failed to open registry key for SoftwareSASGeneration");
-        }
-
-        // Send SAS
-        SendSAS(FALSE);
-
-        // Restore original value if we changed it
-        if let Some(original) = original_value {
-            if let Ok(policy_key) = hklm.open_subkey_with_flags(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-                KEY_WRITE,
-            ) {
-                if original == 0 {
-                    // It didn't exist before, delete it
-                    if let Err(e) = policy_key.delete_value("SoftwareSASGeneration") {
-                        log::error!("Failed to delete SoftwareSASGeneration: {}", e);
-                    } else {
-                        log::info!("Deleted SoftwareSASGeneration (restored to original state)");
-                    }
-                } else {
-                    // Restore the original value
-                    if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &original) {
-                        log::error!(
-                            "Failed to restore SoftwareSASGeneration to {}: {}",
-                            original,
-                            e
-                        );
-                    } else {
-                        log::info!("Restored SoftwareSASGeneration to {}", original);
-                    }
-                }
-            }
-        }
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    if let Err(err) = with_sas_policy(
+        &RegKey::predef(HKEY_LOCAL_MACHINE),
+        r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+        || unsafe { SendSAS(FALSE) },
+    ) {
+        log::error!("Failed to process SAS policy: {err}");
     }
+}
+
+#[test]
+fn sas_only_removes_its_unchanged_temporary_value() {
+    let root = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let path = format!(r"Software\iDesk-SAS-Test-{}", uuid::Uuid::new_v4());
+    let (key, _) = root.create_subkey(&path).unwrap();
+    for policy in [0u32, 1, 2, 3, 4] {
+        key.set_value(SAS_POLICY, &policy).unwrap();
+        let mut sent = false;
+        with_sas_policy(&root, &path, || sent = true).unwrap();
+        assert_eq!(sent, matches!(policy, 1 | 3));
+        assert_eq!(read_sas_policy(&key).unwrap(), Some(policy));
+    }
+    key.set_value(SAS_POLICY, &"invalid").unwrap();
+    assert!(with_sas_policy(&root, &path, || panic!()).is_err());
+    assert_eq!(key.get_value::<String, _>(SAS_POLICY).unwrap(), "invalid");
+    key.delete_value(SAS_POLICY).unwrap();
+    with_sas_policy(&root, &path, || {
+        assert_eq!(read_sas_policy(&key).unwrap(), Some(1));
+    })
+    .unwrap();
+    assert_eq!(read_sas_policy(&key).unwrap(), None);
+    with_sas_policy(&root, &path, || key.set_value(SAS_POLICY, &0u32).unwrap()).unwrap();
+    assert_eq!(read_sas_policy(&key).unwrap(), Some(0));
+    root.delete_subkey(&path).unwrap();
 }
 
 lazy_static::lazy_static! {
@@ -1493,6 +1494,45 @@ fn installed_exe_name() -> String {
     format!("{}.exe", crate::get_app_name().to_lowercase())
 }
 
+pub fn show_install_notification(text: &str) {
+    use tauri_winrt_notification::{Duration, Sound, Toast};
+
+    let app = crate::get_app_name();
+    let path = format!(r"Software\Classes\AppUserModelId\{TOAST_APP_ID}");
+    let user = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    // An interrupted first installation may fail before the machine-wide
+    // registration exists. Give that notification a temporary per-user name.
+    let temporary = if RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(&path).is_err() {
+        user.create_subkey(&path).ok().and_then(|(key, state)| {
+            if matches!(state, RegDisposition::REG_CREATED_NEW_KEY) {
+                let _ = key.set_value("DisplayName", &app);
+                Some(key)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Err(err) = Toast::new(TOAST_APP_ID)
+        .title(&app)
+        .text1(text)
+        .sound(Some(Sound::Default))
+        .duration(Duration::Short)
+        .show()
+    {
+        log::warn!("Failed to show installer notification: {err:?}");
+    }
+    if let Some(key) = temporary {
+        if key.get_value::<String, _>("DisplayName").ok().as_ref() == Some(&app) {
+            let _ = key.delete_value("DisplayName");
+        }
+        if key.enum_values().next().is_none() {
+            let _ = user.delete_subkey(&path);
+        }
+    }
+}
+
 fn get_install_info_with_subkey(subkey: String) -> (String, String, String, String) {
     let mut path = get_reg_of(&subkey, "InstallLocation");
     if path.is_empty() {
@@ -1505,50 +1545,6 @@ fn get_install_info_with_subkey(subkey: String) -> (String, String, String, Stri
     );
     let exe = format!("{}\\{}", path, installed_exe_name());
     (subkey, path, start_menu, exe)
-}
-
-pub fn copy_raw_cmd(src_raw: &str, _raw: &str, _path: &str) -> ResultType<String> {
-    let main_raw = format!(
-        "XCOPY \"{}\" \"{}\" /Y /E /H /C /I /K /R /Z",
-        PathBuf::from(src_raw)
-            .parent()
-            .ok_or(anyhow!("Can't get parent directory of {src_raw}"))?
-            .to_string_lossy()
-            .to_string(),
-        _path
-    );
-    return Ok(main_raw);
-}
-
-pub fn copy_exe_cmd(src_exe: &str, exe: &str, path: &str) -> ResultType<String> {
-    let main_exe = copy_raw_cmd(src_exe, exe, path)?;
-    Ok(format!(
-        "
-        {main_exe}
-        copy /Y \"{ORIGIN_PROCESS_EXE}\" \"{path}\\{broker_exe}\"
-        ",
-        ORIGIN_PROCESS_EXE = win_topmost_window::ORIGIN_PROCESS_EXE,
-        broker_exe = win_topmost_window::INJECTED_PROCESS_EXE,
-    ))
-}
-
-#[inline]
-pub fn rename_exe_cmd(src_exe: &str, path: &str) -> ResultType<String> {
-    let src_exe_filename = PathBuf::from(src_exe)
-        .file_name()
-        .ok_or(anyhow!("Can't get file name of {src_exe}"))?
-        .to_string_lossy()
-        .to_string();
-    let app_exe = installed_exe_name();
-    if src_exe_filename == app_exe {
-        Ok("".to_owned())
-    } else {
-        Ok(format!(
-            "
-        move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_exe}\"
-        ",
-        ))
-    }
 }
 
 fn resolve_firewall_rules(
@@ -1644,25 +1640,51 @@ fn get_after_install(
     netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=in action=allow program=\"{exe}\" enable=yes
     )
     {create_service}
-    reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1
     ", create_service=get_create_service(&exe))
 }
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
     // MSI and EXE installations use different registry layouts, so MSI-to-EXE upgrades are not supported.
-    let (installed_subkey, _, _, _) = get_install_info();
-    if get_windows_installer_state(&installed_subkey)? == Some(true) {
-        bail!("Cannot install the EXE package over an existing MSI installation");
-    }
-    let uninstall_str = get_uninstall(false, false)?;
-    let mut path = path.trim_end_matches('\\').to_owned();
-    let (subkey, _path, start_menu, exe) = get_default_install_info();
-    let mut exe = exe;
-    if path.is_empty() {
-        path = _path;
+    let (installed_subkey, installed_path, _, _) = get_install_info();
+    let mut previous = match get_windows_installer_state(&installed_subkey)? {
+        Some(true) => bail!("Cannot install the EXE package over an existing MSI installation"),
+        Some(false) => Some(installer_manifest::load(&installed_subkey, &installed_path)?),
+        None => {
+            if get_msi_product_code(&installed_subkey, None)?.is_some() {
+                bail!("Cannot install the EXE package over an existing MSI installation");
+            }
+            None
+        }
+    };
+    let (mut subkey, _, start_menu, _) = get_default_install_info();
+    let path = if path.is_empty() {
+        if previous.is_some() {
+            installed_path.clone()
+        } else {
+            get_default_install_path()
+        }
     } else {
-        exe = exe.replace(&_path, &path);
-    }
+        path.trim_end_matches('\\').to_owned()
+    };
+    // Keep the original registration and owned files during an in-place
+    // reinstall, so the same package can safely resume an interrupted copy.
+    let same_path = installed_path.eq_ignore_ascii_case(&path);
+    let uninstall_str = match &mut previous {
+        Some(_) if same_path => {
+            subkey = installed_subkey.clone();
+            format!(
+                "{}\n{}",
+                get_before_uninstall(false)?,
+                installer_manifest::remove_shortcuts(&start_menu)
+            )
+        }
+        Some(files) => {
+            files.retain_policy();
+            get_exe_uninstall(false, false, &installed_subkey, &installed_path, files)?
+        }
+        None => String::new(),
+    };
+    let exe = format!("{}\\{}", path, installed_exe_name());
     let mut version_major = "0";
     let mut version_minor = "0";
     let mut version_build = "0";
@@ -1686,6 +1708,13 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     for value in [&path, &exe, &cur_exe] {
         validate_install_value(value)?;
     }
+    let mut payload = installer_manifest::prepare(
+        &current_exe,
+        &path,
+        &subkey,
+        previous.as_ref().filter(|_| same_path),
+        false,
+    )?;
     let config_path = Config::file();
     validate_install_value(
         config_path
@@ -1808,14 +1837,15 @@ reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{app_name}\"
 reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
-reg add {subkey} /f /v InstallLocation /t REG_SZ /d \"{path}\"
+reg add {subkey} /f /v InstallLocation /t REG_SZ /d \"{path}\" || exit /b 1
 reg add {subkey} /f /v Publisher /t REG_SZ /d \"{app_name}\"
 reg add {subkey} /f /v VersionMajor /t REG_DWORD /d {version_major}
 reg add {subkey} /f /v VersionMinor /t REG_DWORD /d {version_minor}
 reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {version_build}
-reg add {subkey} /f /v UninstallString /t REG_SZ /d \"\\\"{nested_exe}\\\" --uninstall\"
+reg add {subkey} /f /v UninstallString /t REG_SZ /d \"\\\"{nested_exe}\\\" --uninstall\" || exit /b 1
 reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
-reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
+reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0 || exit /b 1
+reg delete {subkey} /v {pending} /f
 {mk_shortcut_commands}
 {uninstall_shortcut_commands}
 {tray_shortcuts}
@@ -1832,17 +1862,17 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
         build_date = crate::BUILD_DATE,
         sleep = if debug { "timeout 300" } else { "" },
         dels = if debug { "" } else { &dels },
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
+        copy_exe = payload.script,
+        pending = installer_manifest::PENDING,
         import_config = get_import_config(&exe),
     );
-    run_cmds(
-        InstallCommands {
-            script: cmds,
-            files: vec![mk_shortcut_file, uninstall_shortcut_file, tray_shortcut_file],
-        },
-        debug,
-        "install",
-    )?;
+    payload.script = cmds;
+    payload.files.extend([
+        mk_shortcut_file,
+        uninstall_shortcut_file,
+        tray_shortcut_file,
+    ]);
+    run_cmds(payload, debug, "install")?;
     run_after_run_cmds(silent);
     Ok(())
 }
@@ -1878,6 +1908,7 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
     taskkill /F /IM {app_exe}{filter}
     reg delete HKEY_CLASSES_ROOT\\.{ext} /f
     reg delete HKEY_CLASSES_ROOT\\{ext} /f
+    reg delete HKEY_LOCAL_MACHINE\\Software\\Classes\\AppUserModelId\\{TOAST_APP_ID} /f
     netsh advfirewall firewall delete rule name=\"{app_name} Service\"
     ",
         app_exe = installed_exe_name(),
@@ -1898,14 +1929,26 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
 /// is included in the generated uninstall script. If `uninstall_printer` is `false`, the printer
 /// related command is omitted from the script.
 fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String> {
-    let (subkey, path, start_menu, _) = get_install_info();
+    let (subkey, path, _, _) = get_install_info();
     let installer_state = get_windows_installer_state(&subkey)?;
     if let Some(product_code) = get_msi_product_code(&subkey, installer_state)? {
         return Ok(build_msi_uninstall_command(&product_code));
     }
-    if installer_state == Some(true) {
-        bail!("MSI product code was not found in {subkey}");
+    if installer_state != Some(false) {
+        bail!("No confirmed EXE or MSI installation in {subkey}");
     }
+    let files = installer_manifest::load(&subkey, &path)?;
+    get_exe_uninstall(kill_self, uninstall_printer, &subkey, &path, &files)
+}
+
+fn get_exe_uninstall(
+    kill_self: bool,
+    uninstall_printer: bool,
+    subkey: &str,
+    path: &str,
+    files: &installer_manifest::InstalledFiles,
+) -> ResultType<String> {
+    let (_, _, start_menu, _) = get_install_info_with_subkey(subkey.to_owned());
 
     // Driver packages and certificates may be shared with another installation.
     let mut uninstall_printer_cmd = "".to_string();
@@ -1921,17 +1964,17 @@ fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String>
     {before_uninstall}
     {uninstall_printer_cmd}
     reg delete {subkey} /f
-    if exist \"{path}\" rd /s /q \"{path}\"
-    if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
-    if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
-    if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
+    {cleanup}
+    {shortcuts}
     ",
-        before_uninstall=get_before_uninstall(kill_self)?,
-        app_name = crate::get_app_name(),
+        before_uninstall = get_before_uninstall(kill_self)?,
+        cleanup = files.cleanup(path, None)?,
+        shortcuts = installer_manifest::remove_shortcuts(&start_menu),
     ))
 }
 
 pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
+    let cmds = get_uninstall(kill_self, true)?;
     if is_self_service_running() {
         // This CLI entry is synchronous. Portable builds reuse the retained user configuration.
         let result = tokio::runtime::Builder::new_current_thread()
@@ -1950,7 +1993,7 @@ pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
             }
         }
     }
-    run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
+    run_cmds(cmds, true, "uninstall")
 }
 
 fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {
@@ -3484,6 +3527,14 @@ pub fn update_me(debug: bool) -> ResultType<()> {
     if get_windows_installer_state(&subkey)? != Some(false) {
         bail!("EXE update requires a confirmed EXE installation");
     }
+    let previous = installer_manifest::load(&subkey, &path)?;
+    let mut payload = installer_manifest::prepare(
+        Path::new(&src_exe),
+        &path,
+        &subkey,
+        Some(&previous),
+        true,
+    )?;
 
     let app_exe_name = installed_exe_name();
     // NOTE: The pids below are matched by command line, which can silently come
@@ -3588,12 +3639,6 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
         ("".to_owned(), "".to_owned())
     };
 
-    // We do not try to remove all files in the old version.
-    // Because I don't know whether additional files will be installed here after installation, such as drivers.
-    // Just copy files to the installation directory works fine.
-    //if exist \"{path}\" rd /s /q \"{path}\"
-    // md \"{path}\"
-    //
     // We need `taskkill` because:
     // 1. There may be some other processes like `idesk --connect` are running.
     // 2. Sometimes, the main window and the tray icon are showing
@@ -3605,17 +3650,22 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
 chcp 65001
 sc stop {SERVICE_NAME}
 taskkill /F /IM {app_exe}{filter}
-{reg_cmd}
+taskkill /F /IM {WIN_TOPMOST_INJECTED_PROCESS_EXE}
 {copy_exe}
-{rename_exe}
+{reg_cmd}
+reg delete {subkey} /v {pending} /f
 {restore_service_cmd}
 {uninstall_printer_cmd}
 {install_printer_cmd}
 {sleep}
+exit /b 0
+:idesk_update_failed
+{restore_service_cmd}
+exit /b 1
     ",
         app_exe = app_exe_name,
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
-        rename_exe = rename_exe_cmd(&src_exe, &path)?,
+        copy_exe = payload.script,
+        pending = installer_manifest::PENDING,
         sleep = if debug { "timeout 300" } else { "" },
     );
 
@@ -3676,7 +3726,8 @@ taskkill /F /IM {app_exe}{filter}
         }),
     };
 
-    run_cmds(cmds, debug, "update")?;
+    payload.script = cmds;
+    run_cmds(payload, debug, "update")?;
 
     std::thread::sleep(std::time::Duration::from_millis(2000));
     log::info!("Update completed.");
@@ -3727,7 +3778,9 @@ fn get_windows_installer_state(subkey: &str) -> ResultType<Option<bool>> {
         Err(err) => bail!("Failed to open registry key {subkey}: {err}"),
     };
     match key.get_value::<u32, _>(REG_NAME_WINDOWS_INSTALLER) {
-        Ok(value) => Ok(Some(value == MSI_WINDOWS_INSTALLER_VALUE)),
+        Ok(0) => Ok(Some(false)),
+        Ok(MSI_WINDOWS_INSTALLER_VALUE) => Ok(Some(true)),
+        Ok(value) => bail!("Invalid {REG_NAME_WINDOWS_INSTALLER} in {subkey}: {value}"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => bail!("Failed to read {REG_NAME_WINDOWS_INSTALLER} from {subkey}: {err}"),
     }

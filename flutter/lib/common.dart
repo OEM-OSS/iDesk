@@ -2266,7 +2266,19 @@ setEnvTerminalAdmin() {
   bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: 'Y');
 }
 
-// uri link handler
+// A Windows file association supplies a full path. A warm start supplies the
+// same basename through a URI. Never strip a suffix from ordinary --connect IDs.
+String? recentConnectionId(String value, String application) {
+  final suffix = '.$application'.toLowerCase();
+  if (!value.toLowerCase().endsWith(suffix)) {
+    return value.contains('\\') ? null : value;
+  }
+  final filename = value.split(RegExp(r'[/\\]')).last;
+  final id = filename.substring(0, filename.length - suffix.length);
+  if (id.isEmpty || id == '.' || id == '..' || id.startsWith('--')) return null;
+  return id;
+}
+
 bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   List<String>? args;
   if (cmdArgs != null && cmdArgs.isNotEmpty) {
@@ -2312,7 +2324,9 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         return false;
       }
       type = connectionType;
-      id = args[++i];
+      final target = args[++i];
+      id = arg == '--play' ? recentConnectionId(target, appName) : target;
+      if (id == null) return false;
       terminalAdmin = arg == '--terminal-admin';
       continue;
     }
@@ -2454,6 +2468,13 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     command = '--${uri.authority}';
     if (uri.path.length > 1) {
       id = uri.path.substring(1);
+      if (command == '--play') {
+        try {
+          id = Uri.decodeComponent(id);
+        } on FormatException {
+          return null;
+        }
+      }
     }
   } else if (uri.authority.length > 2 &&
       (uri.path.length <= 1 ||
@@ -3761,22 +3782,12 @@ Widget loadPowered(BuildContext context) {
   if (bind.mainGetBuildinOption(key: "hide-powered-by-me") == 'Y') {
     return SizedBox.shrink();
   }
-  return MouseRegion(
-    cursor: SystemMouseCursors.click,
-    child: GestureDetector(
-      onTap: () {
-        launchUrl(Uri.parse(kIDeskProjectUrl));
-      },
-      child: Opacity(
-          opacity: 0.5,
-          child: Text(
-            translate("powered_by_me"),
-            overflow: TextOverflow.clip,
-            style: Theme.of(context)
-                .textTheme
-                .bodySmall
-                ?.copyWith(fontSize: 9, decoration: TextDecoration.underline),
-          )),
+  return Opacity(
+    opacity: 0.5,
+    child: Text(
+      translate("powered_by_me"),
+      overflow: TextOverflow.clip,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 9),
     ),
   ).marginOnly(top: 6);
 }

@@ -455,13 +455,14 @@ mod test {
 
         // The ID field parses `<id>@<server>?key=<key>` and `<id>@public` literally.
         let query = hbb_common::regex::Regex::new(r"\?(\w+)=").unwrap();
-        for table in [&*ca::T, &*da::T, &*es::T, &*hr::T] {
+        for table in [&*ca::T, &*da::T, &*es::T, &*hr::T, &*cn::T, &*en::T] {
             for key in ["id_input_tip", "web_id_input_tip"] {
                 let value = table[key];
                 if value.is_empty() {
                     continue;
                 }
-                assert!(value.contains("?key="), "{key:?} => {value:?}");
+                assert!(value.contains(":21116?key="), "{key:?} => {value:?}");
+                assert!(!value.contains(":21117"), "{key:?} => {value:?}");
                 assert!(value.contains("<id>@public"), "{key:?} => {value:?}");
                 for found in query.captures_iter(value) {
                     assert_eq!(&found[1], "key", "{key:?} => {value:?}");

@@ -1,7 +1,3 @@
 Avec iDesk, accédez à un ordinateur depuis Android, transférez des fichiers entre appareils et partagez votre écran Android avec une personne de confiance.
 
 Pour autoriser le contrôle à distance de votre appareil Android à la souris ou par gestes tactiles, activez le service d’accessibilité d’iDesk. L’application utilise l’API AccessibilityService pour exécuter ces actions. N’accordez cet accès qu’à une personne de confiance. Vous pouvez désactiver le service dans les paramètres d’accessibilité d’Android.
-
-Code source · https://github.com/OEM-OSS/iDesk
-Configuration du serveur · https://github.com/OEM-OSS/iDesk/blob/HEAD/flutter/README.md#server-settings
-Versions · https://github.com/OEM-OSS/iDesk/releases

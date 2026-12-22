@@ -1,7 +1,3 @@
 Met iDesk kunt u vanaf Android verbinding maken met een computer, bestanden uitwisselen en uw Android-scherm delen met iemand die u vertrouwt.
 
 Schakel de toegankelijkheidsservice van iDesk in om iemand uw Android-apparaat op afstand met een muis of aanraakgebaren te laten bedienen. iDesk gebruikt hiervoor de AccessibilityService-API. Geef alleen toegang aan mensen die u vertrouwt. U kunt de service uitschakelen via de toegankelijkheidsinstellingen van Android.
-
-Broncode · https://github.com/OEM-OSS/iDesk
-Serverinstellingen · https://github.com/OEM-OSS/iDesk/blob/HEAD/flutter/README.md#server-settings
-Versies · https://github.com/OEM-OSS/iDesk/releases

@@ -8,8 +8,6 @@ use base::config::keys;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use base::platform::register_breakdown_handler;
 use hbb_common::{config, log};
-#[cfg(windows)]
-use tauri_winrt_notification::{Duration, Sound, Toast};
 
 #[macro_export]
 macro_rules! my_println{
@@ -306,13 +304,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                         }
                     },
                 };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&translate(text))
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
+                platform::show_install_notification(&translate(text));
                 return None;
             } else if args[0] == "--after-install" {
                 if let Err(err) = platform::run_after_install() {
@@ -338,13 +330,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                         translate("Installation failed!".to_string())
                     }
                 };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&text)
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
+                platform::show_install_notification(&text);
                 return None;
             } else if args[0] == "--install-idd" {
                 #[cfg(windows)]
@@ -806,22 +792,26 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
     }
     let mut uni_links = Default::default();
     if let Some(authority) = authority {
-        if let Some(mut id) = id {
-            let app_name = crate::get_app_name();
-            let ext = format!(".{}", app_name.to_lowercase());
-            if id.ends_with(&ext) {
-                id = id.replace(&ext, "");
-            }
+        if let Some(id) = id {
             let params = param_array.join("&");
             let params_flag = if params.is_empty() { "" } else { "?" };
-            uni_links = format!(
-                "{}{}/{}{}{}",
-                crate::get_uri_prefix(),
-                authority,
-                id,
-                params_flag,
-                params
-            );
+            let prefix = crate::get_uri_prefix();
+            let path = std::path::Path::new(&id);
+            if authority == "play"
+                && path.extension().and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&crate::get_app_name()))
+            {
+                // Send only the final component. Flutter strips exactly one suffix
+                // in both the cold-start argv path and the running-instance path.
+                let mut link = url::Url::parse(&format!("{prefix}play/")).ok()?;
+                link.path_segments_mut()
+                    .ok()?
+                    .pop_if_empty()
+                    .push(path.file_name()?.to_str()?);
+                uni_links = format!("{link}{params_flag}{params}");
+            } else {
+                uni_links = format!("{prefix}{authority}/{id}{params_flag}{params}");
+            }
         }
     }
     if uni_links.is_empty() {

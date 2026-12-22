@@ -9,6 +9,11 @@
 				<File Id="App.exe" Name="$(var.Executable)" KeyPath="yes" Checksum="yes">
 					<!--<fire:FirewallException Id="AppEx" Name="$(var.Product) Service" Scope="any" IgnoreFailure="yes" />-->
 				</File>
+				<File Id="App.ToastIcon" Name="idesk-notification.png" Source="..\..\128x128.png" />
+				<RegistryKey Root="HKLM" Key="Software\Classes\AppUserModelId\com.idesk.tunnel" ForceDeleteOnUninstall="yes">
+					<RegistryValue Name="DisplayName" Type="expandable" Value="$(var.Product)" />
+					<RegistryValue Name="IconUri" Type="expandable" Value="[#App.ToastIcon]" />
+				</RegistryKey>
 			</Component>
 		</DirectoryRef>
 
@@ -81,7 +86,6 @@
 			<Custom Action="AddFirewallRules" Before="InstallFinalize" Condition="FIREWALLRULES = 1 AND NOT (Installed AND REMOVE AND NOT UPGRADINGPRODUCTCODE)"/>
 			<Custom Action="AddFirewallRules.SetParam" Before="AddFirewallRules" Condition="FIREWALLRULES = 1 AND NOT (Installed AND REMOVE AND NOT UPGRADINGPRODUCTCODE)"/>
 
-			<Custom Action="AddRegSoftwareSASGeneration" Before="InstallFinalize" Condition="NOT (Installed AND REMOVE AND NOT UPGRADINGPRODUCTCODE) AND (NOT CC_CONNECTION_TYPE=&quot;outgoing&quot;)"/>
 
 			<Custom Action="RemoveRuntimeGeneratedFiles" Before="RemoveFiles" Condition="Installed AND (REMOVE=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE)"/>
 			<Custom Action="RemoveRuntimeGeneratedFiles.SetParam" Before="RemoveRuntimeGeneratedFiles" Condition="Installed AND (REMOVE=&quot;ALL&quot; OR UPGRADINGPRODUCTCODE)"/>

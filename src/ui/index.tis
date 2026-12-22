@@ -34,7 +34,6 @@ var connect_status = tmp[0];
 var service_stopped = handler.get_option("stop-service") == "Y";
 var disable_udp = handler.get_option("disable-udp") == "Y";
 var using_public_server = handler.using_public_server();
-var software_update_url = "";
 var key_confirmed = tmp[1];
 var system_error = "";
 
@@ -85,7 +84,7 @@ class ConnectStatus: Reactor.Component {
         } else if (connect_status == 0) {
             return translate('connecting_status');
         }
-        if (!handler.using_public_server()) return translate('Ready');
+        if (disable_settings || hide_server_settings || !handler.using_public_server()) return translate('Ready');
         return <span>{translate("Ready")}, <span .link #setup-server>{translate("setup_server_tip")}</span></span>;
     }
 
@@ -94,7 +93,7 @@ class ConnectStatus: Reactor.Component {
     }
 
     event click $(#setup-server) () {
-        handler.open_url("https://github.com/OEM-OSS/iDesk/blob/HEAD/flutter/README.md#server-settings");
+        if (!disable_settings && !hide_server_settings) open_custom_server_dialog();
     }
 }
 
@@ -601,16 +600,16 @@ class MyIdMenu: Reactor.Component {
         msgbox("custom-nocancel-nook-hasclose", translate("About") + " " + name, "<div style='line-height: 2em'> \
             <div>Version: " + handler.get_version() + " \
             <div>Fingerprint: " + handler.get_fingerprint() + " \
-            <div .link .custom-event url='https://github.com/OEM-OSS/iDesk/blob/HEAD/PRIVACY.md'>" + translate("Privacy Statement") + "</div> \
-            <div .link .custom-event url='https://github.com/OEM-OSS/iDesk'>" + translate("Website") + "</div> \
-	    <div style='background: #2c8cff; color: white; padding: 1em; margin-top: 1em;'>Copyright &copy; 2026 Purslane Tech Pte. Ltd.\
-            <br />" + handler.get_license() + " \
-            <p style='font-weight: bold'>" + translate("Slogan_tip") + "</p>\
+            <div .link .custom-event id='privacy'>" + translate("Privacy Statement") + "</div> \
+            <div style='background: #2c8cff; color: white; padding: 1em; margin-top: 1em;'>iDesk · Based on RustDesk\
+            <br />Original software &copy; 2026 Purslane Tech Pte. Ltd. and RustDesk contributors.\
+            <br />GNU AGPL v3 " + handler.get_license() + " \
             </div>\
         </div>", "", function(el) {
-            if (el && el.attributes) {
-                handler.open_url(el.attributes['url']);
-            };
+            if (el && el.attributes && el.attributes["id"] == "privacy") {
+                msgbox("custom-nocancel", translate("Privacy Statement"),
+                    "Only share access with people you trust. The configured servers receive device identifiers and network information. Depending on your permissions, the other person may see your screen, control input, transfer files or record your session. Disconnect and revoke permissions to end access.");
+            }
         }, 400, get_msgbox_width());
     }
 
@@ -691,7 +690,7 @@ class App: Reactor.Component
             <div .app>
                     <div .left-pane style={incoming_only ? "width:*" : ""}>
                     <div>
-                        {is_custom_client && handler.get_builtin_option("hide-powered-by-me") != "Y" ? <div .link #powered-by style="opacity:0.5;font-size:0.8em;text-decoration:underline">{translate('powered_by_me')}</div> : ""}
+                        {is_custom_client && handler.get_builtin_option("hide-powered-by-me") != "Y" ? <div style="opacity:0.5;font-size:0.8em">{translate('powered_by_me')}</div> : ""}
                         <div .title style="flow:horizontal; position:relative; height:1.6em; line-height:1.6em">
                             <span>{translate('Your Desktop')}</span>
                             {outgoing_only ? <span .link #open-settings style="position:absolute; right:0; bottom:0; transform:scale(0.6); transform-origin:right bottom; opacity:0.85">{svg_menu}</span> : ""}
@@ -705,8 +704,7 @@ class App: Reactor.Component
                         {!outgoing_only && <PasswordArea />}
                     </div>
                     {(!is_win || handler.is_installed() || disable_installation) ? "" : <InstallMe />}
-                    {software_update_url && !disable_installation && !show_install_daemon ? <UpdateMe /> : ""}
-                    {!show_install_daemon && is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
+                    {!show_install_daemon && is_win && handler.is_installed() && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
                     {is_can_screen_recording ? "": <CanScreenRecording />}
                     {is_can_screen_recording && !handler.is_process_trusted(false) ? <TrustMe /> : ""}
                     {(is_win ? show_install_daemon : !service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false)) ? <InstallDaemon /> : ""}
@@ -797,47 +795,6 @@ class UpgradeMe: Reactor.Component {
     }
 }
 
-class UpdateMe: Reactor.Component {
-    function render() {
-        var update_or_download = "download"; // !is_win ? "download" : "update";
-        return <div .install-me>
-            <div>{translate('Status')}</div>
-            <div>There is a newer version of {handler.get_app_name()} ({handler.get_new_version()}) available.</div>
-            <div #install-me.link>{translate('Click to ' + update_or_download)}</div>
-            <div #download-percent style="display:hidden; padding-top: 1em;" />
-        </div>;
-    }
-
-    event click $(#install-me) {
-        handler.open_url("https://github.com/OEM-OSS/iDesk/releases");
-        return;
-        if (!is_win) {
-            handler.open_url("https://github.com/OEM-OSS/iDesk");
-            return;
-        }
-        var url = software_update_url + '.' + handler.get_software_ext();
-        var path = handler.get_software_store_path();
-        var onsuccess = function(md5) {
-            $(#download-percent).content(translate("Installing ..."));
-            handler.update_me(path);
-        };
-        var onerror = function(err) {
-            msgbox("custom-error", "Download Error", "Failed to download"); 
-        };
-        var onprogress = function(loaded, total) {
-            if (!total) total = 5 * 1024 * 1024;
-            var el = $(#download-percent);
-            el.style.set{display: "block"};
-            el.content("Downloading %" + (loaded * 100 / total));
-        };
-        stdout.println("Downloading " + url + " to " + path);
-        download(
-            url,
-            self.url(path),
-            onsuccess, onerror, onprogress);
-    }
-}
-
 class SystemError: Reactor.Component {
     function render() {
         return <div .install-me>
@@ -862,7 +819,7 @@ class TrustMe: Reactor.Component {
     }
     
     event click $(#help-me) {
-        handler.open_url(translate("doc_mac_permission"));
+        msgbox("custom-nocancel", translate("Permissions"), translate("config_acc") + "<br />" + translate("config_screen") + "<br />" + translate("config_input"));
     }
 }
 
@@ -882,7 +839,7 @@ class CanScreenRecording: Reactor.Component {
     }
     
     event click $(#help-me) {
-        handler.open_url(translate("doc_mac_permission"));
+        msgbox("custom-nocancel", translate("Permissions"), translate("config_acc") + "<br />" + translate("config_screen") + "<br />" + translate("config_input"));
     }
 }
 
@@ -914,7 +871,7 @@ class FixWayland: Reactor.Component {
     }
 
     event click $(#help-me) {
-        handler.open_url(translate("doc_fix_wayland"));
+        msgbox("custom-nocancel", translate("Help"), translate("wayland_experiment_tip"));
     }
 }
 
@@ -928,7 +885,7 @@ class ModifyDefaultLogin: Reactor.Component {
     }
 
     event click $(#help-me) {
-        handler.open_url(translate("doc_fix_wayland"));
+        msgbox("custom-nocancel", translate("Help"), translate("wayland_experiment_tip"));
     }
 }
 
@@ -1321,10 +1278,6 @@ event change $(#msgbox input[name='confirmation']) {
 
 $(body).content(<div style="size:*"><App /><div #msgbox /></div>);
 
-event click $(#powered-by) {
-    handler.open_url("https://github.com/OEM-OSS/iDesk");
-}
-
 event click $(#open-settings) (_, me) {
     showSettings();
 }
@@ -1423,11 +1376,6 @@ function checkConnectStatus() {
         tmp = handler.get_error();
         if (system_error != tmp) {
             system_error = tmp;
-            app.update();
-        }
-        tmp = online_updates_enabled ? handler.get_software_update_url() : "";
-        if (tmp != software_update_url) {
-            software_update_url = tmp;
             app.update();
         }
         if (handler.recent_sessions_updated()) {
@@ -1637,7 +1585,7 @@ function refreshCurrentUser() {
             return;
         }
 	if (!handler.verify_login(data.verifier, token)) {
-          handleAbError("Please update your self-hosting server Pro to latest version");
+          handleAbError(translate("Login Error"));
           return;
         }
         set_local_user_info(data);

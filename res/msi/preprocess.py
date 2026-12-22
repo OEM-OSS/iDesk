@@ -25,18 +25,7 @@ g_arpsystemcomponent = {
         "t": "string",
         "v": "!(loc.AR_Comment)",
     },
-    "Contact": {
-        "msi": "ARPCONTACT",
-        "v": "https://github.com/OEM-OSS/iDesk",
-    },
-    "HelpLink": {
-        "msi": "ARPHELPLINK",
-        "v": "https://github.com/OEM-OSS/iDesk/issues/",
-    },
-    "ReadMe": {
-        "msi": "ARPREADME",
-        "v": "https://github.com/OEM-OSS/iDesk",
-    },
+
 }
 
 def default_revision_version():

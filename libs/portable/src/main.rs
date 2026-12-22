@@ -5,7 +5,9 @@ use std::{
     process::{Command, Stdio},
 };
 
-use bin_reader::{normalize_path, BinaryReader};
+#[cfg(not(windows))]
+use bin_reader::normalize_path;
+use bin_reader::BinaryReader;
 
 pub mod bin_reader;
 #[cfg(windows)]
@@ -65,16 +67,17 @@ fn is_timestamp_matches(dir: &Path, ts: &mut u64) -> bool {
     false
 }
 
-fn write_meta(dir: &Path, ts: u64, package_paths: &[String]) {
+fn write_meta(dir: &Path, ts: u64, package_paths: &[String], payload: &str) -> std::io::Result<()> {
     let meta_file = dir.join(APP_METADATA_CONFIG);
     let mut content = format!("{}{}\n", META_LINE_PREFIX_TIMESTAMP, ts);
     for path in package_paths {
         content.push_str(&format!("{}{}\n", META_LINE_PREFIX_FILE, path));
     }
-    // Ignore is ok here
-    let _ = std::fs::write(meta_file, content);
+    content.push_str(payload);
+    std::fs::write(meta_file, content)
 }
 
+#[cfg(not(windows))]
 fn previous_package_files(dir: &Path) -> Vec<String> {
     let Ok(content) = std::fs::read_to_string(dir.join(APP_METADATA_CONFIG)) else {
         return Vec::new();
@@ -100,7 +103,8 @@ fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
                 // A drive-relative name like "C:x" parses as Normal, and only a
                 // Windows host would classify "C:/..." as a Prefix, so the colon is
                 // rejected outright rather than relying on the host's parser.
-                if part.to_string_lossy().contains(':') {
+                let name = part.to_string_lossy();
+                if name.contains([':', '*', '?']) || name.ends_with([' ', '.']) {
                     return None;
                 }
                 path.push(part);
@@ -121,6 +125,7 @@ fn resolve_within(dir: &Path, relative: &str) -> Option<PathBuf> {
 // would otherwise linger in an existing extraction and keep being used. The wipe
 // cannot cover this: it is keyed on the packer's build timestamp, which is now the
 // same for every customer of a release.
+#[cfg(not(windows))]
 fn remove_dropped_package_files_with<F>(
     dir: &Path,
     current: &[String],
@@ -150,8 +155,81 @@ where
     failed
 }
 
+#[cfg(not(windows))]
 fn remove_dropped_package_files(dir: &Path, current: &[String]) -> Vec<String> {
     remove_dropped_package_files_with(dir, current, |path| std::fs::remove_file(path))
+}
+
+// A different payload (including a changed custom package) must not load
+// DLLs left by a previous version. Never adopt a pre-index cache directory.
+#[cfg(windows)]
+fn payload_index(reader: &BinaryReader) -> Option<String> {
+    let mut index = String::new();
+    for file in &reader.files {
+        let hash = std::str::from_utf8(file.md5_code).ok()?;
+        if file.path.contains(['\r', '\n']) {
+            return None;
+        }
+        index.push_str(&format!("payload = {hash} {}\n", file.path));
+    }
+    Some(index)
+}
+
+#[cfg(windows)]
+fn cache_name(index: &str) -> String {
+    format!("payload-{:x}", md5::compute(index.as_bytes()))
+}
+
+#[cfg(windows)]
+fn cache_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    use std::os::windows::fs::MetadataExt;
+    let path = resolve_within(dir, name)?;
+    for part in path.ancestors() {
+        match std::fs::symlink_metadata(part) {
+            Ok(meta) if meta.file_attributes() & 0x400 != 0 => return None, // reparse point
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(path)
+}
+
+#[cfg(windows)]
+fn retire_cache(dir: &Path) -> Option<()> {
+    use std::{collections::BTreeSet, fs};
+    let meta = cache_file(dir, APP_METADATA_CONFIG)?;
+    let content = fs::read_to_string(&meta).ok()?;
+    let (_, index) = content.split_once("payload = ")?;
+    let index = format!("payload = {index}");
+    if dir.file_name()?.to_str()? != cache_name(&index) {
+        return None;
+    }
+    let mut parents = BTreeSet::new();
+    for line in index.lines() {
+        let (hash, name) = line.strip_prefix("payload = ")?.split_once(' ')?;
+        let file = cache_file(dir, name)?;
+        if let Ok(data) = fs::read(&file) {
+            if format!("{:x}", md5::compute(&data)) == hash {
+                fs::remove_file(&file).ok()?;
+            }
+        }
+        for parent in file.ancestors().skip(1).take_while(|path| *path != dir) {
+            parents.insert(parent.to_owned());
+        }
+    }
+    let broker = cache_file(dir, win::WIN_TOPMOST_INJECTED_PROCESS_EXE)?;
+    if let (Ok(old), Some(system)) = (fs::read(&broker), win::runtime_broker()) {
+        if fs::read(system).is_ok_and(|bytes| bytes == old) {
+            let _ = fs::remove_file(broker);
+        }
+    }
+    for parent in parents.iter().rev() {
+        let _ = fs::remove_dir(parent);
+    }
+    let _ = fs::remove_file(meta);
+    let _ = fs::remove_dir(dir);
+    Some(())
 }
 
 fn setup(
@@ -160,7 +238,7 @@ fn setup(
     clear: bool,
     _args: &Vec<String>,
     _ui: &mut bool,
-) -> Option<PathBuf> {
+) -> Result<PathBuf, String> {
     let dir = if let Some(dir) = dir {
         dir
     } else {
@@ -168,31 +246,69 @@ fn setup(
         if let Some(dir) = dirs::data_local_dir() {
             dir.join(app_dir_name(&reader.exe))
         } else {
-            eprintln!("not found data local dir");
-            return None;
+            return Err("Cannot locate the local application data directory".into());
         }
     };
 
+    #[cfg(windows)]
+    let (dir, index, retire_from) = {
+        let index = payload_index(&reader).ok_or("Invalid portable payload index")?;
+        let current = cache_file(&dir, &cache_name(&index)).ok_or("Unsafe extraction directory")?;
+        let checked = |name: &str| {
+            cache_file(&current, name).ok_or_else(|| format!("Unsafe extraction path: {name}"))
+        };
+        checked(APP_METADATA_CONFIG)?;
+        checked(win::WIN_TOPMOST_INJECTED_PROCESS_EXE)?;
+        let runner = checked(&reader.exe)?;
+        let mut has_runner = false;
+        for file in &reader.files {
+            has_runner |= checked(&file.path)? == runner;
+        }
+        if !has_runner {
+            return Err("Portable package has no matching executable".into());
+        }
+        let retire_from = (clear || !current.join(APP_METADATA_CONFIG).exists()).then_some(dir);
+        (current, index, retire_from)
+    };
     let mut ts = 0;
-    if clear || !is_timestamp_matches(&dir, &mut ts) {
+    if !is_timestamp_matches(&dir, &mut ts) || clear {
         #[cfg(windows)]
         if _args.is_empty() {
             *_ui = true;
             ui::setup();
         }
+        #[cfg(not(windows))]
         std::fs::remove_dir_all(&dir).ok();
     }
-    let mut metadata_paths = reader.package_paths.clone();
-    metadata_paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
+    #[cfg(not(windows))]
+    let (metadata_paths, index) = {
+        let mut paths = reader.package_paths.clone();
+        paths.extend(remove_dropped_package_files(&dir, &reader.package_paths));
+        (paths, String::new())
+    };
     for file in reader.files.iter() {
-        file.write_to_file(&dir);
+        file.write_to_file(&dir)
+            .map_err(|err| format!("Failed to extract {}: {err}", file.path))?;
     }
-    write_meta(&dir, ts, &metadata_paths);
     #[cfg(windows)]
-    win::copy_runtime_broker(&dir);
+    {
+        write_meta(&dir, ts, &reader.package_paths, &index)
+            .map_err(|err| format!("Failed to write package index: {err}"))?;
+        win::copy_runtime_broker(&dir);
+        // Keep the last working cache until its replacement has been verified.
+        if let Some(entries) = retire_from.and_then(|root| std::fs::read_dir(root).ok()) {
+            for entry in entries.flatten() {
+                if entry.path() != dir && entry.file_name().to_string_lossy().starts_with("payload-") {
+                    let _ = retire_cache(&entry.path());
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = write_meta(&dir, ts, &metadata_paths, &index);
     #[cfg(linux)]
     reader.configure_permission(&dir);
-    Some(dir.join(&reader.exe))
+    Ok(dir.join(&reader.exe))
 }
 
 fn use_null_stdio() -> bool {
@@ -229,7 +345,7 @@ fn is_windows_7() -> bool {
     false
 }
 
-fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
+fn execute(path: PathBuf, args: Vec<String>, _ui: bool) -> Result<(), String> {
     println!("executing {}", path.display());
     // setup env
     let exe = std::env::current_exe().unwrap_or_default();
@@ -256,19 +372,15 @@ fn execute(path: PathBuf, args: Vec<String>, _ui: bool) {
             .stdout(Stdio::inherit())
             .stderr(Stdio::inherit());
     }
-    let _child = cmd.spawn();
+    let _child = cmd.spawn().map_err(|err| format!("Failed to launch iDesk: {err}"))?;
 
     #[cfg(windows)]
     if _ui {
-        match _child {
-            Ok(child) => unsafe {
-                winapi::um::winuser::AllowSetForegroundWindow(child.id() as u32);
-            },
-            Err(e) => {
-                eprintln!("{:?}", e);
-            }
+        unsafe {
+            winapi::um::winuser::AllowSetForegroundWindow(_child.id() as u32);
         }
     }
+    Ok(())
 }
 
 fn main() -> Result<(), String> {
@@ -298,21 +410,19 @@ fn main() -> Result<(), String> {
 
     let mut ui = false;
     let reader = BinaryReader::new()?;
-    if let Some(exe) = setup(
+    let exe = setup(
         reader,
         None,
         click_setup || args.contains(&"--silent-install".to_owned()),
         &args,
         &mut ui,
-    ) {
-        if click_setup {
-            args = vec!["--install".to_owned()];
-        } else if quick_support {
-            args = vec!["--quick_support".to_owned()];
-        }
-        execute(exe, args, ui);
+    )?;
+    if click_setup {
+        args = vec!["--install".to_owned()];
+    } else if quick_support {
+        args = vec!["--quick_support".to_owned()];
     }
-    Ok(())
+    execute(exe, args, ui)
 }
 
 #[cfg(windows)]
@@ -320,8 +430,19 @@ mod win {
     use std::{fs, os::windows::process::CommandExt, path::Path, process::Command};
 
     // Used for privacy mode(magnifier impl).
-    pub const RUNTIME_BROKER_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
     pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_idesk.exe";
+
+    pub(super) fn runtime_broker() -> Option<std::path::PathBuf> {
+        use windows::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buffer = [0u16; 260];
+        let len = unsafe { GetSystemDirectoryW(Some(&mut buffer)) } as usize;
+        if len == 0 || len >= buffer.len() {
+            return None;
+        }
+        let dir = String::from_utf16(&buffer[..len]).ok()?;
+        let path = Path::new(&dir).join("RuntimeBroker.exe");
+        path.is_file().then_some(path)
+    }
 
     pub(super) fn schedule_verified_update_cleanup() -> std::io::Result<()> {
         use windows::{
@@ -351,11 +472,13 @@ mod win {
     }
 
     pub(super) fn copy_runtime_broker(dir: &Path) {
-        let src = RUNTIME_BROKER_EXE;
+        let Some(src) = runtime_broker() else {
+            return;
+        };
         let tgt = WIN_TOPMOST_INJECTED_PROCESS_EXE;
         let target_file = dir.join(tgt);
         if target_file.exists() {
-            if let (Ok(src_file), Ok(tgt_file)) = (fs::read(src), fs::read(&target_file)) {
+            if let (Ok(src_file), Ok(tgt_file)) = (fs::read(&src), fs::read(&target_file)) {
                 let src_md5 = format!("{:x}", md5::compute(&src_file));
                 let tgt_md5 = format!("{:x}", md5::compute(&tgt_file));
                 if src_md5 == tgt_md5 {
@@ -367,7 +490,7 @@ mod win {
             .args(&["/F", "/IM", "RuntimeBroker_idesk.exe"])
             .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
             .output();
-        let _allow_err = std::fs::copy(src, &format!("{}\\{}", dir.to_string_lossy(), tgt));
+        let _allow_err = std::fs::copy(src, &target_file);
     }
 
     /// Check if the executable is a Quick Support version.
@@ -382,6 +505,34 @@ mod win {
 #[cfg(test)]
 mod meta_tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn stale_cache_cleanup_preserves_user_files_and_rejects_edited_metadata() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("idesk-cache-test-{}", std::process::id()));
+        let hash = format!("{:x}", md5::compute(b"shipped"));
+        let index = format!("payload = {hash} app.dll\npayload = {hash} changed.txt\n");
+        let dir = root.join(cache_name(&index));
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&dir).unwrap();
+        let extra = dir.join("notes.txt");
+        let changed = dir.join("changed.txt");
+        let installed = dir.join("app.dll");
+        fs::write(&extra, b"shipped").unwrap();
+        fs::write(&changed, b"changed").unwrap();
+        fs::write(&installed, b"shipped").unwrap();
+        write_meta(&dir, 1, &[], &format!("{index}payload = {hash} notes.txt\n")).unwrap();
+        assert!(retire_cache(&dir).is_none());
+        assert!(extra.exists() && installed.exists());
+        write_meta(&dir, 1, &[], &index).unwrap();
+        retire_cache(&dir).unwrap();
+        assert!(!installed.exists() && extra.exists() && changed.exists());
+        fs::remove_file(extra).unwrap();
+        fs::remove_file(changed).unwrap();
+        fs::remove_dir(dir).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
 
     #[test]
     fn resolve_within_rejects_paths_that_escape() {

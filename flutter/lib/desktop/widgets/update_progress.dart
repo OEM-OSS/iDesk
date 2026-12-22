@@ -5,15 +5,13 @@ import 'package:flutter/material.dart';
 import 'package:idesk/common.dart';
 import 'package:idesk/models/platform_model.dart';
 import 'package:get/get.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 const _eventKeyUpdateMe = 'update-me';
 
-Future<void> _handleUpdateMe(
-    String releasePageUrl, Map<String, dynamic> evt) async {
+Future<void> _handleUpdateMe(Map<String, dynamic> evt) async {
   platformFFI.unregisterEventHandler(_eventKeyUpdateMe, _eventKeyUpdateMe);
   if (evt.containsKey('error')) {
-    _showUpdateError(releasePageUrl, evt['error'] as String);
+    _showUpdateError(evt['error'] as String);
   }
 }
 
@@ -26,7 +24,7 @@ Future<void> handleUpdate(String releasePageUrl) async {
       dialogClosed,
     );
   } catch (error) {
-    _showUpdateError(releasePageUrl, error.toString());
+    _showUpdateError(error.toString());
     return;
   }
   if (downloadUrl == null) {
@@ -34,7 +32,7 @@ Future<void> handleUpdate(String releasePageUrl) async {
   }
   final verifiedDownloadUrl = downloadUrl;
   if (downloadUrl.startsWith('error:')) {
-    _showUpdateError(releasePageUrl, downloadUrl.replaceFirst('error:', ''));
+    _showUpdateError(downloadUrl.replaceFirst('error:', ''));
     return;
   }
 
@@ -96,11 +94,11 @@ Future<void> _showVerifyingUpdate() async {
   );
 }
 
-void _showUpdateError(String releasePageUrl, String error) {
+void _showUpdateError(String error) {
   debugPrint('Update error: $error');
   gFFI.dialogManager.dismissAll();
-  msgBox(gFFI.sessionId, 'custom-nocancel-nook-hasclose', 'Error', error,
-      releasePageUrl, gFFI.dialogManager);
+  msgBox(gFFI.sessionId, 'custom-nocancel-nook-hasclose', 'Error', error, '',
+      gFFI.dialogManager);
 }
 
 class UpdateProgress extends StatefulWidget {
@@ -172,17 +170,12 @@ class UpdateProgressState extends State<UpdateProgress> {
 
     debugPrint('Download new version error: $error');
     final msgBoxType = 'custom-nocancel-nook-hasclose';
-    final msgBoxTitle = 'Error';
-    final msgBoxText = 'download-new-version-failed-tip';
+    final msgBoxTitle = 'Download new version';
+    final msgBoxText = 'Failed';
     final dialogManager = gFFI.dialogManager;
     final releasePageUrl = widget.releasePageUrl;
 
     close() {
-      dialogManager.dismissAll();
-    }
-
-    jumplink() {
-      launchUrl(Uri.parse(releasePageUrl));
       dialogManager.dismissAll();
     }
 
@@ -192,7 +185,6 @@ class UpdateProgressState extends State<UpdateProgress> {
     }
 
     final List<Widget> buttons = [
-      dialogButton('Download', onPressed: jumplink),
       dialogButton('Retry', onPressed: retry),
       dialogButton('Close', onPressed: close),
     ];
@@ -262,7 +254,6 @@ class UpdateProgressState extends State<UpdateProgress> {
   }
 
   void updateMsgBox() {
-    final releasePageUrl = widget.releasePageUrl;
     final downloadUrl = widget.downloadUrl;
     msgBox(
       gFFI.sessionId,
@@ -273,15 +264,15 @@ class UpdateProgressState extends State<UpdateProgress> {
       gFFI.dialogManager,
       onSubmit: () async {
         debugPrint('Downloaded, update to new version now');
-        platformFFI.registerEventHandler(_eventKeyUpdateMe, _eventKeyUpdateMe,
-            (evt) => _handleUpdateMe(releasePageUrl, evt),
+        platformFFI.registerEventHandler(
+            _eventKeyUpdateMe, _eventKeyUpdateMe, _handleUpdateMe,
             replace: true);
         try {
           await bind.mainSetCommon(key: 'update-me', value: downloadUrl);
         } catch (error) {
           platformFFI.unregisterEventHandler(
               _eventKeyUpdateMe, _eventKeyUpdateMe);
-          _showUpdateError(releasePageUrl, error.toString());
+          _showUpdateError(error.toString());
         }
       },
       submitTimeout: 5,

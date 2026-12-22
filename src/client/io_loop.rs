@@ -2553,15 +2553,9 @@ impl<T: InvokeUiSession> Remote<T> {
                     _ => {}
                 },
                 Some(message::Union::MessageBox(msgbox)) => {
-                    let mut link = msgbox.link;
-                    if let Some(v) = config::HELPER_URL.get(&link as &str) {
-                        link = v.to_string();
-                    } else {
-                        log::warn!("Message box ignore link {} for security", &link);
-                        link = "".to_string();
-                    }
+                    // Help is local. A peer-provided string must never become a clickable URL.
                     self.handler
-                        .msgbox(&msgbox.msgtype, &msgbox.title, &msgbox.text, &link);
+                        .msgbox(&msgbox.msgtype, &msgbox.title, &msgbox.text, "");
                 }
                 Some(message::Union::VoiceCallRequest(request)) => {
                     if request.is_connect {

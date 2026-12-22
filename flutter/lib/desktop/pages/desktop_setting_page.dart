@@ -8,6 +8,7 @@ import 'package:flutter/services.dart';
 import 'package:idesk/common.dart';
 import 'package:idesk/common/widgets/audio_input.dart';
 import 'package:idesk/common/widgets/setting_widgets.dart';
+import 'package:idesk/common/widgets/local_documents.dart';
 import 'package:idesk/consts.dart';
 import 'package:idesk/desktop/pages/desktop_home_page.dart';
 import 'package:idesk/common/widgets/keyboard_shortcuts/page_body.dart';
@@ -23,7 +24,6 @@ import 'package:idesk/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common/widgets/dialog.dart';
 import '../../common/widgets/login.dart';
@@ -1942,7 +1942,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                 switchWidget(
                     Icons.web_asset_outlined,
                     'Use WebSocket',
-                    '${translate('websocket_tip')}\n\n${translate('server-oss-not-support-tip')}',
+                    'websocket_tip',
                     kOptionAllowWebSocket),
               if (!isWeb)
                 futureBuilder(
@@ -1966,8 +1966,7 @@ class _NetworkState extends State<_Network> with AutomaticKeepAliveClientMixin {
                               icon: Icons.lan_outlined,
                               title: 'Disable UDP',
                               showTooltip: true,
-                              tooltipMessage:
-                                  '${translate('disable-udp-tip')}\n\n${translate('server-oss-not-support-tip')}',
+                              tooltipMessage: 'disable-udp-tip',
                               trailing: Switch(
                                 value: bind.mainGetOptionSync(
                                         key: kOptionDisableUdp) ==
@@ -2653,27 +2652,15 @@ class _AboutState extends State<_About> {
                   child: Text('${translate('ID')}: $myId')
                       .marginSymmetric(vertical: 4.0)),
               InkWell(
-                  onTap: () {
-                    launchUrlString(kIDeskPrivacyUrl);
-                  },
+                  onTap: () => IDeskDocument.privacy.show(),
                   child: Text(
                     translate('Privacy Statement'),
                     style: linkStyle,
                   ).marginSymmetric(vertical: 4.0)),
               InkWell(
-                  onTap: () {
-                    launchUrlString(kIDeskProjectUrl);
-                  },
-                  child: Text(
-                    translate('Website'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () => launchUrlString(kIDeskReleasesUrl),
-                  child: Text(
-                    translate('Changelog'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
+                  onTap: () => IDeskDocument.license.show(),
+                  child: const Text('GNU AGPL v3', style: linkStyle)
+                      .marginSymmetric(vertical: 4.0)),
               Container(
                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
                 padding:
@@ -2685,16 +2672,17 @@ class _AboutState extends State<_About> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            'Copyright © ${DateTime.now().toString().substring(0, 4)} Purslane Tech Pte. Ltd.\n$license',
-                            style: const TextStyle(color: Colors.white),
-                          ),
-                          Text(
-                            translate('Slogan_tip'),
+                          const Text(
+                            kIDeskAttribution,
                             style: TextStyle(
                                 fontWeight: FontWeight.w800,
                                 color: Colors.white),
-                          )
+                          ),
+                          const Text(kIDeskCopyright,
+                              style: TextStyle(color: Colors.white)),
+                          if (license.isNotEmpty)
+                            Text(license,
+                                style: const TextStyle(color: Colors.white)),
                         ],
                       ),
                     ),

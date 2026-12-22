@@ -3,14 +3,13 @@ import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:idesk/common.dart';
-import 'package:idesk/consts.dart';
+import 'package:idesk/common/widgets/local_documents.dart';
 import 'package:idesk/desktop/widgets/install_directory_confirmation.dart';
 import 'package:idesk/desktop/widgets/tabbar_widget.dart';
 import 'package:idesk/models/platform_model.dart';
 import 'package:idesk/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 import 'package:window_manager/window_manager.dart';
 
 class InstallPage extends StatefulWidget {
@@ -233,19 +232,16 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                               .marginOnly(bottom: em),
                           InkWell(
                             hoverColor: Colors.transparent,
-                            onTap: () => launchUrlString(kIDeskLicenseUrl),
-                            child: Tooltip(
-                              message: kIDeskLicenseUrl,
-                              child: Row(children: [
-                                Icon(Icons.launch_outlined, size: 16)
-                                    .marginOnly(right: 5),
-                                Text(
-                                  translate('End-user license agreement'),
-                                  style: const TextStyle(
-                                      decoration: TextDecoration.underline),
-                                )
-                              ]),
-                            ),
+                            onTap: () => IDeskDocument.license.show(),
+                            child: Row(children: [
+                              Icon(Icons.description_outlined, size: 16)
+                                  .marginOnly(right: 5),
+                              Text(
+                                translate('End-user license agreement'),
+                                style: const TextStyle(
+                                    decoration: TextDecoration.underline),
+                              )
+                            ]),
                           ),
                         ],
                       )

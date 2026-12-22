@@ -3,13 +3,12 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
+import 'package:idesk/common/widgets/local_documents.dart';
 import 'package:idesk/common/widgets/setting_widgets.dart';
 import 'package:idesk/desktop/pages/desktop_setting_page.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:settings_ui/settings_ui.dart';
-import 'package:url_launcher/url_launcher.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 
 import '../../common.dart';
 import '../../common/widgets/dialog.dart';
@@ -1058,17 +1057,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
           title: Text(translate("About")),
           tiles: [
             SettingsTile(
-                onPressed: (context) async {
-                  await launchUrl(Uri.parse(kIDeskReleasesUrl));
-                },
                 title: Text('${translate('Version')}: $version'),
-                value: Padding(
-                  padding: EdgeInsets.symmetric(vertical: 8),
-                  child: Text(translate('Changelog'),
-                      style: TextStyle(
-                        decoration: TextDecoration.underline,
-                      )),
-                ),
                 leading: Icon(Icons.info)),
             SettingsTile(
                 title: Text(translate("Build Date")),
@@ -1096,9 +1085,19 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                 leading: Icon(Icons.perm_identity)),
             SettingsTile(
               title: Text(translate("Privacy Statement")),
-              onPressed: (context) => launchUrlString(kIDeskPrivacyUrl),
+              onPressed: (context) => IDeskDocument.privacy.show(),
               leading: Icon(Icons.privacy_tip),
-            )
+            ),
+            SettingsTile(
+              title: const Text('GNU AGPL v3'),
+              onPressed: (context) => IDeskDocument.license.show(),
+              leading: const Icon(Icons.description_outlined),
+            ),
+            SettingsTile(
+              title: const Text(kIDeskAttribution),
+              description: const Text(kIDeskCopyright),
+              leading: const Icon(Icons.copyright),
+            ),
           ],
         ),
       ],
@@ -1205,21 +1204,18 @@ void showAbout(OverlayDialogManager dialogManager) {
   dialogManager.show((setState, close, context) {
     return CustomAlertDialog(
       title: Text(translate('About iDesk')),
-      content: Wrap(direction: Axis.vertical, spacing: 12, children: [
-        Text('Version: $version'),
-        InkWell(
-            onTap: () async {
-              await launchUrl(Uri.parse(kIDeskProjectUrl));
-            },
-            child: Padding(
-              padding: EdgeInsets.symmetric(vertical: 8),
-              child: Text('OEM-OSS/iDesk',
-                  style: TextStyle(
-                    decoration: TextDecoration.underline,
-                  )),
-            )),
-      ]),
-      actions: [],
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Text('${translate('Version')}: $version'),
+          const SizedBox(height: 12),
+          const Text(kIDeskAttribution),
+          const Text(kIDeskCopyright),
+        ],
+      ),
+      actions: [dialogButton('Close', onPressed: close)],
+      onCancel: close,
     );
   }, clickMaskDismiss: true, backDismiss: true);
 }

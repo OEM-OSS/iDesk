@@ -182,14 +182,15 @@ class GroupModel {
         Map<String, dynamic> json =
             _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
         if (json.containsKey('error')) {
-          if (json['error'] == 'Admin required!' ||
-              json['error']
-                  .toString()
-                  .contains('ambiguous column name: status')) {
-            throw translate('upgrade_idesk_server_pro_to_{1.1.10}_tip');
-          } else {
-            throw json['error'];
+          if (json['error'] == 'Admin required!') {
+            throw translate('The user is not an administrator.');
           }
+          if (json['error']
+              .toString()
+              .contains('ambiguous column name: status')) {
+            throw translate('Unsupported');
+          }
+          throw json['error'];
         }
         if (resp.statusCode != 200) {
           throw 'HTTP ${resp.statusCode}';

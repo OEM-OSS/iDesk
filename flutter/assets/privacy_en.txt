@@ -1,0 +1,17 @@
+Before you connect
+
+Use iDesk only with permission. Check who is requesting access and why. A person controlling your desktop can see your screen and act with the permissions you grant. Disconnect if you are unsure.
+
+Server and device data
+
+iDesk contacts the configured ID service to register and locate devices. The service can receive device identifiers, public keys, network addresses and connection times. A relay carries session traffic when a direct connection is unavailable. Signing in, syncing an address book or using administrative features also sends relevant account and device data to the configured API.
+
+Check the server settings before connecting. Ask the operator of your service who can access server logs, how long the operator keeps them and how to request deletion.
+
+Session permissions
+
+Screen sharing can reveal everything on the screen, including notifications. Depending on which features and permissions you enable, the other device may receive audio, clipboard contents or files and may control the keyboard and pointer. On Android, the accessibility service allows remote input. Review system prompts before granting access. A participant may record what they see.
+
+On your device
+
+Settings, identity keys, recent connections and logs may remain on the device. Keep your access password and identity files private. To stop future unattended access, disable it and change any password you shared. Close active sessions, review background services and revoke unneeded permissions in system settings. Removing iDesk does not delete server records.

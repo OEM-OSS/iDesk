@@ -1,9 +1,20 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart' hide isLinux;
 import 'package:idesk/common.dart'
-    show handleUriLink, isLinux, isWeb, listenUniLinks, urlLinkToCmdArgs;
+    show handleUriLink, isLinux, isWeb, listenUniLinks, recentConnectionId, urlLinkToCmdArgs;
 
 void main() {
+  test('recent connections keep dots and case on cold and warm starts', () {
+    expect(recentConnectionId(r'C:\Users\Test User\192.168.0.25.iDesk', 'iDesk'),
+        '192.168.0.25');
+    expect(recentConnectionId('My.Peer.idesk.idesk', 'iDesk'), 'My.Peer.idesk');
+    expect(recentConnectionId('PeerName', 'iDesk'), 'PeerName');
+    expect(recentConnectionId('.idesk', 'iDesk'), isNull);
+    expect(recentConnectionId(r'C:\temp\--password.idesk', 'iDesk'), isNull);
+    final args = urlLinkToCmdArgs(Uri.parse('idesk://play/Desk%C3%A9.idesk'));
+    expect(recentConnectionId(args![1], 'iDesk'), 'Deské');
+  });
+
   test('a malformed incoming link stays out of the error log', () async {
     const link = 'idesk://demo:invalid/connect?label=review-sample';
     const channel = EventChannel('uni_links/events');

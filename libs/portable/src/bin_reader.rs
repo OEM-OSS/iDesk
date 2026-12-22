@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs::{self},
-    io::{Cursor, Read},
+    io::{self, Cursor, Read},
     path::Path,
 };
 
@@ -201,36 +201,34 @@ fn read_resource(name: &str) -> Option<&'static [u8]> {
 }
 
 impl BinaryData {
-    fn decompress(&self) -> Vec<u8> {
+    fn matches(&self, data: &[u8]) -> bool {
+        format!("{:x}", md5::compute(data)).as_bytes() == self.md5_code
+    }
+
+    fn decompress(&self) -> io::Result<Vec<u8>> {
         let cursor = Cursor::new(self.raw);
         let mut decoder = brotli::Decompressor::new(cursor, BUF_SIZE);
         let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf).ok();
-        buf
+        decoder.read_to_end(&mut buf)?;
+        if !self.matches(&buf) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Payload checksum mismatch"));
+        }
+        Ok(buf)
     }
 
-    pub fn write_to_file(&self, prefix: &Path) {
+    pub fn write_to_file(&self, prefix: &Path) -> io::Result<()> {
         let p = prefix.join(&self.path);
+        if p.try_exists()? && self.matches(&fs::read(&p)?) {
+            return Ok(());
+        }
         if let Some(parent) = p.parent() {
-            if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
-            }
+            fs::create_dir_all(parent)?;
         }
-        if p.exists() {
-            // check md5
-            let f = fs::read(p.clone()).unwrap_or_default();
-            let digest = format!("{:x}", md5::compute(&f));
-            let md5_record = String::from_utf8_lossy(self.md5_code);
-            if digest == md5_record {
-                // same, skip this file
-                println!("skip {}", &self.path);
-                return;
-            } else {
-                println!("writing {}", p.display());
-                println!("{} -> {}", md5_record, digest)
-            }
+        fs::write(&p, self.decompress()?)?;
+        if !self.matches(&fs::read(&p)?) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Extracted file checksum mismatch"));
         }
-        let _ = fs::write(p, self.decompress());
+        Ok(())
     }
 }
 
@@ -284,6 +282,17 @@ mod tests {
         assert!(parse_package_blob(None).unwrap().0.is_empty());
         assert!(parse_package_blob(Some(b"damaged")).is_err());
         assert!(parse_package_blob(Some(blob(&[("./custom.txt", b"cfg")], ""))).is_err());
+    }
+
+    #[test]
+    fn extraction_rejects_invalid_payloads() {
+        let file = BinaryData {
+            path: "invalid.dll".into(),
+            md5_code: b"00000000000000000000000000000000",
+            raw: b"not a valid package",
+        };
+        assert!(!file.matches(b"wrong file"));
+        assert!(file.decompress().is_err());
     }
 
     #[test]

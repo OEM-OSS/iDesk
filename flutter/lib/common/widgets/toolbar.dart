@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:idesk/common.dart';
 import 'package:idesk/common/shared_state.dart';
 import 'package:idesk/common/widgets/dialog.dart';
+import 'package:idesk/common/widgets/local_documents.dart';
 import 'package:idesk/common/widgets/login.dart';
 import 'package:idesk/consts.dart';
 import 'package:idesk/desktop/widgets/remote_toolbar.dart';
@@ -14,19 +15,10 @@ import 'package:idesk/models/platform_model.dart';
 import 'package:idesk/models/shortcut_model.dart';
 import 'package:idesk/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
-import 'package:url_launcher/url_launcher.dart';
 
 bool isEditOsPassword = false;
 const String kPeerOptionAllowWaylandKeyboard = 'allow-wayland-keyboard';
-const String kWaylandKeyboardIssueUrl = kIDeskLinuxHelpUrl;
 final Set<String> _waylandKeyboardPromptSuppressedConnectionIds = <String>{};
-
-Future<bool> openWaylandKeyboardIssueUrl() {
-  return launchUrl(
-    Uri.parse(kWaylandKeyboardIssueUrl),
-    mode: LaunchMode.externalApplication,
-  );
-}
 
 bool isWaylandKeyboardPromptSuppressedForConnection(String connectionId) {
   return _waylandKeyboardPromptSuppressedConnectionIds.contains(connectionId);
@@ -385,20 +377,8 @@ void showWaylandKeyboardInputWarningDialog(
           TextButton(
             onPressed: consentInProgress
                 ? null
-                : () async {
-                    try {
-                      final opened = await openWaylandKeyboardIssueUrl();
-                      if (!opened) {
-                        // Opening this optional help link almost never fails in
-                        // normal desktop environments. Keep the result handled
-                        // for review hygiene, but avoid a low-value user toast.
-                        debugPrint('Failed to open Wayland keyboard issue URL');
-                      }
-                    } catch (e) {
-                      debugPrint(
-                          'Failed to open Wayland keyboard issue URL: $e');
-                    }
-                  },
+                : () =>
+                    IDeskDocument.linux.show(dialogManager: ffi.dialogManager),
             style: TextButton.styleFrom(
               foregroundColor: Colors.blue,
               padding: EdgeInsets.zero,

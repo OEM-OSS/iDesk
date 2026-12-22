@@ -4995,7 +4995,7 @@ impl Connection<'_> {
                 }
             }
         } else {
-            if let Err(e) = virtual_display_manager::plug_out_monitor(t.display, false, true) {
+            if let Err(e) = virtual_display_manager::plug_out_monitor(t.display, false) {
                 log::error!("Failed to plug out virtual display {}: {}", t.display, e);
                 self.send(make_msg(format!(
                     "Failed to plug out virtual displays: {}",

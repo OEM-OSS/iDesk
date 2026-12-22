@@ -4,7 +4,6 @@ pkgrel=0
 epoch=
 pkgdesc="iDesk remote desktop client"
 arch=('x86_64')
-url="https://github.com/OEM-OSS/iDesk"
 license=('AGPL-3.0')
 groups=()
 depends=('gtk3' 'xdotool' 'libxcb' 'libxfixes' 'alsa-lib' 'libva' 'libappindicator-gtk3' 'gst-plugins-base' 'gst-plugin-pipewire')

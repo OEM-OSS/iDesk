@@ -3,8 +3,7 @@ Version:    1.5.5
 Release:    0
 Summary:    iDesk remote desktop client
 License:    GPL-3.0
-URL:        https://github.com/OEM-OSS/iDesk
-Vendor:     OEM-OSS
+Vendor:     iDesk contributors
 Requires:   gtk3 libxcb libXfixes alsa-lib libva2 gstreamer1-plugins-base
 Recommends: libayatana-appindicator-gtk3 libxdo
 

@@ -6,11 +6,11 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:idesk/common/widgets/connection_page_title.dart';
+import 'package:idesk/common/widgets/local_documents.dart';
 import 'package:idesk/consts.dart';
 import 'package:idesk/desktop/widgets/popup_menu.dart';
 import 'package:idesk/models/state_model.dart';
 import 'package:get/get.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:idesk/models/peer_model.dart';
 
@@ -39,15 +39,6 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
 
   double get em => 14.0;
   double? get height => bind.isIncomingOnly() ? null : em * 3;
-
-  void onUsePublicServerGuide() {
-    const url = '$kIDeskHelpUrl#server-settings';
-    canLaunchUrlString(url).then((can) {
-      if (can) {
-        launchUrlString(url);
-      }
-    });
-  }
 
   @override
   void initState() {
@@ -89,7 +80,7 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
                 Text(', ', style: TextStyle(fontSize: em)),
                 Flexible(
                   child: InkWell(
-                    onTap: onUsePublicServerGuide,
+                    onTap: () => IDeskDocument.server.show(),
                     child: Row(
                       children: [
                         Flexible(
