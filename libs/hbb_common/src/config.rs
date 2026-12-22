@@ -800,31 +800,20 @@ impl Config {
             config.id = id;
             id_valid = true;
             store |= store2;
-        } else if
-        // Comment out for forward compatible
-        // crate::get_modified_time(&Self::file_(""))
-        // .checked_sub(std::time::Duration::from_secs(30)) // allow modification during installation
-        // .unwrap_or_else(crate::get_exe_time)
-        // < crate::get_exe_time()
-        // &&
-        !config.id.is_empty()
+        } else if !config.id.is_empty()
             && config.enc_id.is_empty()
+            && !config.key_pair.0.is_empty()
             && !decrypt_str_or_original(&config.id, PASSWORD_ENC_VERSION).1
         {
+            // Preserve an existing legacy installation but never provision a
+            // fresh profile from a bare plaintext id in a config template.
             id_valid = true;
             store = true;
         }
         if !id_valid {
             log::warn!("ID is invalid, generating new one");
-            for _ in 0..3 {
-                if let Some(id) = Config::gen_id() {
-                    config.id = id;
-                    store = true;
-                    break;
-                } else {
-                    log::error!("Failed to generate new id");
-                }
-            }
+            config.generate_new_id();
+            store = true;
         }
         if store {
             config.store();
@@ -1164,11 +1153,18 @@ impl Config {
         }
     }
 
-    pub fn set_id(id: &str) {
+    /// Mirror the ID read from the running service, including an automatic
+    /// reassignment after a collision. This is not an IPC write handler.
+    pub fn sync_id_from_service(id: &str) {
+        if id.is_empty() {
+            return;
+        }
         let mut config = CONFIG.write().unwrap();
         if id == config.id {
             return;
         }
+        config.key_confirmed = false;
+        config.keys_confirmed.clear();
         config.id = id.into();
         config.store();
     }
@@ -1199,35 +1195,18 @@ impl Config {
         std::cmp::max(CONFIG2.read().unwrap().serial, SERIAL)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    fn gen_id() -> Option<String> {
-        Self::get_auto_id()
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn gen_id() -> Option<String> {
-        let hostname_as_id = BUILTIN_SETTINGS
-            .read()
-            .unwrap()
-            .get(keys::OPTION_ALLOW_HOSTNAME_AS_ID)
-            .map(|v| option2bool(keys::OPTION_ALLOW_HOSTNAME_AS_ID, v))
-            .unwrap_or(false);
-        if hostname_as_id {
-            match whoami::fallible::hostname() {
-                Ok(h) => Some(h.replace(" ", "-")),
-                Err(e) => {
-                    log::warn!("Failed to get hostname, \"{}\", fallback to auto id", e);
-                    Self::get_auto_id()
-                }
+    fn generate_new_id(&mut self) {
+        // Device names and signed client settings never select a local ID.
+        let mut rng = rand::thread_rng();
+        loop {
+            let next = rng.gen_range(1_000_000_000..2_000_000_000).to_string();
+            if next != self.id {
+                self.id = next;
+                self.key_confirmed = false;
+                self.keys_confirmed.clear();
+                break;
             }
-        } else {
-            Self::get_auto_id()
         }
-    }
-
-    fn get_auto_id() -> Option<String> {
-        // Use a persistent installation ID independent of other clients on this host.
-        Some(rand::thread_rng().gen_range(1_000_000_000..2_000_000_000).to_string())
     }
 
     pub fn get_auto_password(length: usize) -> String {
@@ -1340,15 +1319,6 @@ impl Config {
             .unwrap_or(false)
     }
 
-    pub fn is_disable_change_id() -> bool {
-        BUILTIN_SETTINGS
-            .read()
-            .unwrap()
-            .get(keys::OPTION_DISABLE_CHANGE_ID)
-            .map(|v| v == "Y")
-            .unwrap_or(false)
-    }
-
     pub fn is_disable_unlock_pin() -> bool {
         BUILTIN_SETTINGS
             .read()
@@ -1359,14 +1329,16 @@ impl Config {
     }
 
     pub fn get_id() -> String {
-        let mut id = CONFIG.read().unwrap().id.clone();
-        if id.is_empty() {
-            if let Some(tmp) = Config::gen_id() {
-                id = tmp;
-                Config::set_id(&id);
-            }
+        let id = CONFIG.read().unwrap().id.clone();
+        if !id.is_empty() {
+            return id;
         }
-        id
+        let mut config = CONFIG.write().unwrap();
+        if config.id.is_empty() {
+            config.generate_new_id();
+            config.store();
+        }
+        config.id.clone()
     }
 
     pub fn get_id_or(b: String) -> String {
@@ -1449,12 +1421,10 @@ impl Config {
     }
 
     pub fn update_id() {
-        // to-do: how about if one ip register a lot of ids?
-        let id = Self::get_id();
-        let mut rng = rand::thread_rng();
-        let new_id = rng.gen_range(1_000_000_000..2_000_000_000).to_string();
-        Config::set_id(&new_id);
-        log::info!("id updated from {} to {}", id, new_id);
+        let mut config = CONFIG.write().unwrap();
+        config.generate_new_id();
+        config.store();
+        log::info!("Generated a new device ID after a registration conflict");
     }
 
     /// Sets the local permanent password.
@@ -1764,6 +1734,45 @@ impl Config {
 
     pub fn get() -> Config {
         return CONFIG.read().unwrap().clone();
+    }
+
+    fn preserve_identity(&mut self, current: &Self) {
+        self.id.clone_from(&current.id);
+        self.enc_id.clone_from(&current.enc_id);
+        self.key_pair.clone_from(&current.key_pair);
+        self.key_confirmed = current.key_confirmed;
+        self.keys_confirmed.clone_from(&current.keys_confirmed);
+    }
+
+    /// An installer may carry a saved portable identity into a new service
+    /// profile. Later imports must keep the service's existing registration.
+    pub fn for_install_import(mut self, current: &Self) -> Option<Self> {
+        // An auto-generated ID can already exist before the first key pair.
+        if !current.id.is_empty() || !current.enc_id.is_empty() {
+            self.preserve_identity(current);
+        } else {
+            let (id, saved, _) = decrypt_str_or_original(&self.enc_id, PASSWORD_ENC_VERSION);
+            if !self.id.is_empty() || !saved || id.is_empty() || self.is_empty() {
+                return None;
+            }
+        }
+        Some(self)
+    }
+
+    /// A GUI can sync settings but cannot replace the host's ID or its keys.
+    /// Check under the write lock so a stale sync cannot undo collision recovery.
+    pub fn set_from_ipc(mut incoming: Self) -> Result<bool> {
+        let mut current = CONFIG.write().unwrap();
+        if incoming.id != current.id {
+            return Err(anyhow!("Cannot replace the local device ID over IPC"));
+        }
+        incoming.preserve_identity(&current);
+        if *current == incoming {
+            return Ok(false);
+        }
+        *current = incoming;
+        current.store();
+        Ok(true)
     }
 
     pub fn set(cfg: Config) -> bool {
@@ -3153,6 +3162,53 @@ mod tests {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let _state_guard = ConfigStateTestGuard::new(config, hard_settings);
         test()
+    }
+
+    #[test]
+    fn automatic_ids_are_stable_until_a_collision() {
+        with_config_and_hard_settings(Config::default(), HashMap::new(), || {
+            let _restore = ConfigFileRestoreGuard::new(Config::file());
+            let initial = Config::get_id();
+            assert_eq!(initial.len(), 10);
+            assert!(initial.bytes().all(|b| b.is_ascii_digit()));
+            assert_eq!(Config::get_id(), initial);
+            Config::set_key_confirmed(true);
+            Config::set_host_key_confirmed("test", true);
+            let stale = Config::get();
+            Config::update_id();
+            let next = Config::get_id();
+            assert_ne!(next, initial);
+            assert_eq!(next.len(), 10);
+            assert!(next.bytes().all(|b| b.is_ascii_digit()));
+            assert!(!Config::get_key_confirmed());
+            assert!(!Config::get_host_key_confirmed("test"));
+            assert!(Config::set_from_ipc(stale).is_err());
+            assert_eq!(Config::get_id(), next);
+        });
+    }
+
+    #[test]
+    fn installation_carries_a_saved_identity_only_into_a_new_profile() {
+        let mut source = Config::default();
+        source.key_pair = (vec![1], vec![2]);
+        source.id = "workstation".into();
+        assert!(source.clone().for_install_import(&Config::default()).is_none());
+        source.id.clear();
+        source.enc_id =
+            encrypt_str_or_original("1234567890", PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
+        assert_eq!(
+            source.clone().for_install_import(&Config::default()).unwrap(),
+            source
+        );
+        let mut installed = Config::default();
+        installed.enc_id = "existing".into();
+        assert_eq!(source.clone().for_install_import(&installed).unwrap(), installed);
+        installed.enc_id.clear();
+        installed.id = "legacy-name".into();
+        installed.key_pair = (vec![3], vec![4]);
+        installed.key_confirmed = true;
+        let imported = source.for_install_import(&installed).unwrap();
+        assert_eq!(imported, installed);
     }
 
     #[test]

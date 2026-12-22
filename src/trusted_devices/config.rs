@@ -48,6 +48,18 @@ pub async fn update_auth<T: Send + 'static>(
 pub fn sync_config(value: Config, options: Config2) -> ResultType<()> {
     let _storage = super::storage()?;
     Config::set(value);
+    sync_options(options)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn sync_client_config(value: Config, options: Config2) -> ResultType<()> {
+    let _storage = super::storage()?;
+    Config::set_from_ipc(value)?;
+    sync_options(options)
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
+fn sync_options(options: Config2) -> ResultType<()> {
     if uses_windows_host_profile() {
         Config2::set_preserving_keys(options.clone(), keys::IPC_PRESERVED_KEYS);
     } else {
@@ -270,7 +282,7 @@ pub fn set_salt(salt: &str) -> ResultType<()> {
 pub fn set_config(value: Config) -> ResultType<bool> {
     let affected =
         normalize(password(&Config::get())?, false) != normalize(password(&value)?, false);
-    change(affected, || Ok(Config::set(value)))
+    change(affected, || Config::set_from_ipc(value))
 }
 
 pub fn set_config2(value: Config2) -> ResultType<bool> {

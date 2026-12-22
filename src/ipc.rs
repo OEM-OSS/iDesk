@@ -687,7 +687,7 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                                 ipc_auth::log_rejected_sync_client(err);
                                                 break;
                                             }
-                                            handle(data, &mut stream).await;
+                                            handle(data, &mut stream, &postfix).await;
                                         } else {
                                             log::warn!(
                                                 "Rejected non-sync data on protected _service IPC channel: postfix={}, data_kind={:?}, peer_uid={:?}",
@@ -701,7 +701,7 @@ pub(crate) async fn start_with_listener(postfix: &str, mut incoming: Incoming) {
                                         }
                                         continue;
                                     }
-                                    handle(data, &mut stream).await;
+                                    handle(data, &mut stream, &postfix).await;
                                 }
                                 Ok(None) => {
                                     // `Ok(None)` means a complete frame arrived but did not
@@ -873,7 +873,7 @@ impl Drop for CheckIfRestart {
     }
 }
 
-async fn handle(data: Data, stream: &mut Connection) {
+async fn handle(data: Data, stream: &mut Connection, postfix: &str) {
     match data {
         Data::SystemInfo(_) => {
             let info = format!(
@@ -1038,14 +1038,9 @@ async fn handle(data: Data, stream: &mut Connection) {
             Some(value) => {
                 let mut updated = true;
                 if name == "id" {
-                    // An empty id would wipe the local id and unconfirm the key (cf. #15626).
-                    if value.is_empty() {
-                        log::warn!("Ignoring empty id write over IPC");
-                        updated = false;
-                    } else {
-                        Config::set_key_confirmed(false);
-                        Config::set_id(&value);
-                    }
+                    let error = crate::ui_interface::ID_CHANGE_DISABLED.to_owned();
+                    allow_err!(stream.send(&Data::SecurityConfigError(error)).await);
+                    return;
                 } else if name == "temporary-password" {
                     password::update_temporary_password();
                 } else if name == "permanent-password" {
@@ -1143,11 +1138,24 @@ async fn handle(data: Data, stream: &mut Connection) {
         }
         Data::SyncConfig(Some(configs)) => {
             let (config, config2) = *configs;
+            let service_sync = cfg!(any(target_os = "linux", target_os = "macos"))
+                && postfix == crate::POSTFIX_SERVICE;
+            if !service_sync && config.id != Config::get_id() {
+                let error = crate::ui_interface::ID_CHANGE_DISABLED.to_owned();
+                allow_err!(stream.send(&Data::SecurityConfigError(error)).await);
+                return;
+            }
             let _chk = CheckIfRestart::new();
             if let Err(error) = crate::trusted_devices::config::update(move || {
                 #[cfg(any(target_os = "linux", target_os = "macos"))]
                 {
-                    crate::trusted_devices::config::sync_config(config, config2)
+                    // Only the authenticated service channel mirrors identities
+                    // between the active user and the root service.
+                    if service_sync {
+                        crate::trusted_devices::config::sync_config(config, config2)
+                    } else {
+                        crate::trusted_devices::config::sync_client_config(config, config2)
+                    }
                 }
                 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
                 {
@@ -1845,6 +1853,9 @@ async fn get_config_async(name: &str, ms_timeout: u64) -> ResultType<Option<Stri
 }
 
 pub async fn set_config_async(name: &str, value: String) -> ResultType<()> {
+    if name == "id" {
+        bail!("{}", crate::ui_interface::ID_CHANGE_DISABLED);
+    }
     set_data_async(&Data::Config((name.to_owned(), Some(value)))).await
 }
 
@@ -2069,10 +2080,7 @@ pub fn get_id() -> String {
             if let Ok(Some(v2)) = get_config("salt") {
                 Config::set_salt(&v2);
             }
-            if v != Config::get_id() {
-                Config::set_key_confirmed(false);
-                Config::set_id(&v);
-            }
+            Config::sync_id_from_service(&v);
             return v;
         }
     }

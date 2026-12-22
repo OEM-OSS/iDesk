@@ -36,6 +36,34 @@ fn finish_macos_update(result: hbb_common::ResultType<()>) -> Option<CoreMainAct
     }
 }
 
+// Only restrict commands that select this device's own ID. Remote peers may
+// still have custom IDs, including during a cross-server connection.
+fn requests_custom_device_id(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("--deploy") => args
+            .iter()
+            .skip(1)
+            .any(|arg| arg == "--id" || arg.starts_with("--id=")),
+        Some(command) => command == "--set-id" || command.starts_with("--set-id="),
+        None => false,
+    }
+}
+
+#[test]
+fn reject_local_id_overrides_without_restricting_peers() {
+    let rejected = |args: &[&str]| {
+        requests_custom_device_id(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    assert!(rejected(&["--set-id", "workstation"]));
+    assert!(rejected(&["--set-id=1234567890"]));
+    assert!(rejected(&["--deploy", "--id", "workstation", "--token", "test"]));
+    assert!(rejected(&["--deploy", "--token", "test", "--id"]));
+    assert!(rejected(&["--deploy", "--id=1234567890"]));
+    assert!(!rejected(&["--deploy", "--token", "test"]));
+    assert!(!rejected(&["--get-id"]));
+    assert!(!rejected(&["--connect", "workstation"]));
+}
+
 /// shared by flutter and sciter main function
 ///
 /// [Note]
@@ -104,6 +132,10 @@ pub fn core_main() -> Option<CoreMainAction> {
             }
         }
         i += 1;
+    }
+    if requests_custom_device_id(&args) {
+        eprintln!("{}", crate::ui_interface::ID_CHANGE_DISABLED);
+        std::process::exit(5);
     }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
@@ -471,28 +503,6 @@ pub fn core_main() -> Option<CoreMainAction> {
         } else if args[0] == "--get-id" {
             println!("{}", crate::ipc::get_id());
             return None;
-        } else if args[0] == "--set-id" {
-            if is_cli_setting_change_disabled() {
-                println!("Settings are disabled!");
-                return None;
-            }
-            if config::Config::is_disable_change_id() {
-                println!("Changing ID is disabled!");
-                return None;
-            }
-            if args.len() == 2 {
-                if crate::platform::is_installed() && is_root() {
-                    let old_id = crate::ipc::get_id();
-                    let mut res = crate::ui_interface::change_id_shared(args[1].to_owned(), old_id);
-                    if res.is_empty() {
-                        res = "Done!".to_owned();
-                    }
-                    println!("{}", res);
-                } else {
-                    println!("Installation and administrative privileges required!");
-                }
-            }
-            return None;
         } else if args[0] == "--config" {
             if args.len() == 2 && !args[0].contains("host=") {
                 if crate::platform::is_installed() && is_root() {
@@ -656,17 +666,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                     return None;
                 }
                 let token = args[pos + 1].to_owned();
-                let get_value = |c: &str| {
-                    let pos = args.iter().position(|x| x == c).unwrap_or(max);
-                    if pos < max {
-                        Some(args[pos + 1].to_owned())
-                    } else {
-                        None
-                    }
-                };
-                // An empty --id (e.g. an unset var) would deploy a blank id; the Android flow guards this too (#15146).
-                let new_id = get_value("--id").filter(|s| !s.is_empty());
-                match crate::ui_interface::deploy_device(token, new_id) {
+                match crate::ui_interface::deploy_device(token, None) {
                     crate::ui_interface::DeployResult::Ok => {
                         println!("Device deployed.");
                     }
@@ -749,8 +749,13 @@ fn import_config(path: &str) {
     if get_modified_time(&path) > get_modified_time(&Config::file())
         && get_modified_time(&path) < get_exe_time()
     {
-        if store_path(Config::file(), config).is_err() {
-            log::info!("config written");
+        let current: Config = load_path(Config::file());
+        if let Some(config) = config.for_install_import(&current) {
+            if let Err(err) = store_path(Config::file(), config) {
+                log::error!("Failed to import installed configuration: {err}");
+            }
+        } else {
+            log::warn!("Skipping import without a saved device identity");
         }
     }
     let config2: Config2 = load_path(path2.into());
@@ -882,7 +887,6 @@ fn is_user_main_ipc_scope_cli_command(args: &[String]) -> bool {
         Some("--password")
             | Some("--set-unlock-pin")
             | Some("--get-id")
-            | Some("--set-id")
             | Some("--config")
             | Some("--option")
             | Some("--assign")

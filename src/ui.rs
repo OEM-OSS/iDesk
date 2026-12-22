@@ -605,22 +605,12 @@ impl UI {
         allow_err!(std::process::Command::new(p).arg(url).spawn());
     }
 
-    fn change_id(&self, id: String) {
-        reset_async_job_status();
-        let old_id = self.get_id();
-        change_id_shared(id, old_id);
-    }
-
     fn http_request(&self, url: String, method: String, body: Option<String>, header: String) {
         http_request(url, method, body, header)
     }
 
     fn post_request(&self, url: String, body: String, header: String) {
         post_request(url, body, header)
-    }
-
-    fn is_ok_change_id(&self) -> bool {
-        !hbb_common::get_uuid().is_empty()
     }
 
     fn get_async_job_status(&self) -> String {
@@ -798,10 +788,8 @@ impl sciter::EventHandler for UI {
         fn get_software_store_path();
         fn get_software_ext();
         fn open_url(String);
-        fn change_id(String);
         fn get_async_job_status();
         fn post_request(String, String, String);
-        fn is_ok_change_id();
         fn create_shortcut(String);
         fn discover();
         fn get_lan_peers();

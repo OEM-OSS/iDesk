@@ -2729,6 +2729,13 @@ pub fn get_hwid() -> Bytes {
 
 #[inline]
 pub fn get_builtin_option(key: &str) -> String {
+    // Keep older frontends in sync with the native policy even if a signed
+    // custom configuration asks to enable manual IDs or hostname-based IDs.
+    match key {
+        config::keys::OPTION_DISABLE_CHANGE_ID => return "Y".to_owned(),
+        config::keys::OPTION_ALLOW_HOSTNAME_AS_ID => return "N".to_owned(),
+        _ => {}
+    }
     // Share the native policy with both UIs. A config file cannot enable a feed.
     if key == "idesk-online-updates" {
         return if crate::update_metadata::online_updates_enabled() {
@@ -3149,6 +3156,12 @@ mod tests {
         self,
         time::{interval, interval_at, sleep, Duration, Instant, Interval},
     };
+
+    #[test]
+    fn custom_settings_cannot_enable_local_id_selection() {
+        assert_eq!(get_builtin_option(config::keys::OPTION_DISABLE_CHANGE_ID), "Y");
+        assert_eq!(get_builtin_option(config::keys::OPTION_ALLOW_HOSTNAME_AS_ID), "N");
+    }
 
     #[test]
     fn unsigned_settings_cannot_enable_custom_mode() {

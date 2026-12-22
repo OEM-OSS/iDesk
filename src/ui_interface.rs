@@ -3,11 +3,9 @@ use base::config::keys::{self, *};
 use hbb_common::password_security;
 use hbb_common::{
     allow_err,
-    config::{self, Config, LocalConfig, PeerConfig, CONNECT_TIMEOUT, RENDEZVOUS_PORT},
+    config::{self, Config, LocalConfig, PeerConfig},
     directories_next,
-    futures::future::join_all,
     log,
-    rendezvous_proto::*,
     tokio,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -28,8 +26,6 @@ use crate::common::SOFTWARE_UPDATE_URL;
 use crate::hbbs_http::account;
 #[cfg(not(any(target_os = "ios")))]
 use crate::ipc;
-
-type Message = RendezvousMessage;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub type Children = Arc<Mutex<(bool, HashMap<(String, String), Child>)>>;
@@ -85,7 +81,7 @@ lazy_static::lazy_static! {
     pub static ref IS_FILE_TRANSFER_ENABLED: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
 }
 
-const INIT_ASYNC_JOB_STATUS: &str = " ";
+pub const ID_CHANGE_DISABLED: &str = "Changing the local device ID is disabled.";
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
@@ -894,24 +890,11 @@ pub fn get_uuid() -> String {
     crate::encode64(hbb_common::get_uuid())
 }
 
-#[inline]
-pub fn get_init_async_job_status() -> String {
-    INIT_ASYNC_JOB_STATUS.to_string()
-}
-
-#[inline]
-pub fn reset_async_job_status() {
-    *ASYNC_JOB_STATUS.lock().unwrap() = get_init_async_job_status();
-}
-
+// Older Flutter frontends may still call this ABI and poll the job result.
+// Fail immediately without touching the identity or the rendezvous server.
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
-#[inline]
-pub fn change_id(id: String) {
-    reset_async_job_status();
-    let old_id = get_id();
-    std::thread::spawn(move || {
-        change_id_shared(id, old_id);
-    });
+pub fn change_id(_id: String) {
+    *ASYNC_JOB_STATUS.lock().unwrap() = ID_CHANGE_DISABLED.to_owned();
 }
 
 #[inline]
@@ -1140,6 +1123,9 @@ impl DeployResult {
 }
 
 pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
+    if new_id.is_some() {
+        return DeployResult::Error(ID_CHANGE_DISABLED.to_owned());
+    }
     if Config::no_register_device() {
         return DeployResult::Error("Cannot deploy an unregistrable device!".to_owned());
     }
@@ -1151,11 +1137,13 @@ pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
     let local_id = Config::get_id();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let local_id = ipc::get_id();
-    let id_to_deploy = new_id.clone().unwrap_or_else(|| local_id.clone());
+    if local_id.is_empty() {
+        return DeployResult::InvalidInput;
+    }
     let uuid = crate::encode64(hbb_common::get_uuid());
     let pk = crate::encode64(Config::get_key_pair().1);
     let body = serde_json::json!({
-        "id": id_to_deploy,
+        "id": local_id,
         "uuid": uuid,
         "pk": pk,
     });
@@ -1168,22 +1156,6 @@ pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
     let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     match parsed["result"].as_str().unwrap_or("") {
         "OK" => {
-            if let Some(new_id) = new_id {
-                if new_id != local_id {
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    {
-                        Config::set_key_confirmed(false);
-                        Config::set_id(&new_id);
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if let Err(err) = ipc::set_config("id", new_id) {
-                        return DeployResult::Error(format!(
-                            "Failed to persist deployed id locally: {}",
-                            err
-                        ));
-                    }
-                }
-            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Err(err) = ipc::notify_deployed() {
                 log::warn!("Failed to notify deployed state: {}", err);
@@ -1199,7 +1171,7 @@ pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
         }
         "NOT_ENABLED" => DeployResult::NotEnabled,
         "INVALID_INPUT" => DeployResult::InvalidInput,
-        "ID_TAKEN" => DeployResult::IdTaken(id_to_deploy),
+        "ID_TAKEN" => DeployResult::IdTaken(local_id),
         _ => {
             if text.is_empty() {
                 DeployResult::Error("Unknown response.".to_owned())
@@ -1547,123 +1519,6 @@ pub(crate) async fn send_to_cm(data: &ipc::Data) {
     }
 }
 
-const INVALID_FORMAT: &'static str = "Invalid format";
-const UNKNOWN_ERROR: &'static str = "Unknown error";
-
-#[inline]
-#[tokio::main(flavor = "current_thread")]
-pub async fn change_id_shared(id: String, old_id: String) -> String {
-    let res = change_id_shared_(id, old_id).await.to_owned();
-    *ASYNC_JOB_STATUS.lock().unwrap() = res.clone();
-    res
-}
-
-pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
-    if !hbb_common::is_valid_custom_id(&id) {
-        return INVALID_FORMAT;
-    }
-
-    let request = change_id_request(id.clone(), old_id);
-    if request.uuid.is_empty() || request.old_id.is_empty() {
-        return UNKNOWN_ERROR;
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let rendezvous_servers = crate::ipc::get_rendezvous_servers(1_000).await;
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let rendezvous_servers = Config::get_rendezvous_servers();
-
-    if rendezvous_servers.is_empty() || rendezvous_servers.iter().any(|s| s.trim().is_empty()) {
-        return "Failed to connect to rendezvous server";
-    }
-    let key = crate::get_key(cfg!(any(target_os = "android", target_os = "ios"))).await;
-    let checks = rendezvous_servers
-        .into_iter()
-        .map(|server| check_id(server, &key, request.clone()));
-    if let Some(err) = join_all(checks).await.into_iter().find(|e| !e.is_empty()) {
-        return err;
-    }
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if crate::ipc::set_config_async("id", id).await.is_err() {
-        return UNKNOWN_ERROR;
-    }
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    {
-        Config::set_key_confirmed(false);
-        Config::set_id(&id);
-    }
-    ""
-}
-
-fn change_id_request(id: String, old_id: String) -> RegisterPk {
-    // Use the same scoped identity as normal registration. Keep pk empty:
-    // a server without rename support must not register a second device.
-    RegisterPk {
-        old_id,
-        id,
-        uuid: hbb_common::get_uuid().into(),
-        ..Default::default()
-    }
-}
-
-async fn check_id(rendezvous_server: String, key: &str, request: RegisterPk) -> &'static str {
-    let addr = crate::check_port(rendezvous_server, RENDEZVOUS_PORT);
-    let endpoint = hbb_common::websocket::check_ws(&addr);
-    if let Ok(mut socket) =
-        hbb_common::socket_client::connect_tcp(endpoint.as_str(), CONNECT_TIMEOUT).await
-    {
-        // A rename binds both IDs to the registration UUID. Authenticate the
-        // TCP server before sending it, and allow only TLS on the WS path.
-        if (matches!(socket, hbb_common::Stream::WebSocket(_)) && !endpoint.starts_with("wss://"))
-            || crate::secure_tcp_required(&mut socket, key).await.is_err()
-        {
-            return "Insecure Connection";
-        }
-        let mut msg_out = Message::new();
-        msg_out.set_register_pk(request);
-        let mut ok = false;
-        if socket.send(&msg_out).await.is_ok() {
-            if let Some(msg_in) =
-                crate::common::get_next_nonkeyexchange_msg(&mut socket, None).await
-            {
-                match msg_in.union {
-                    Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
-                        match rpr.result.enum_value() {
-                            Ok(register_pk_response::Result::OK) => {
-                                ok = true;
-                            }
-                            Ok(register_pk_response::Result::ID_EXISTS)
-                            | Ok(register_pk_response::Result::UUID_MISMATCH) => {
-                                return "Not available";
-                            }
-                            Ok(register_pk_response::Result::TOO_FREQUENT) => {
-                                return "Too frequent";
-                            }
-                            Ok(register_pk_response::Result::NOT_SUPPORT) => {
-                                return "server_not_support";
-                            }
-                            Ok(register_pk_response::Result::SERVER_ERROR) => {
-                                return "Server error";
-                            }
-                            Ok(register_pk_response::Result::INVALID_ID_FORMAT) => {
-                                return INVALID_FORMAT;
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !ok {
-            return UNKNOWN_ERROR;
-        }
-    } else {
-        return "Failed to connect to rendezvous server";
-    }
-    ""
-}
-
 // if it's relay id, return id processed, otherwise return original id
 pub fn handle_relay_id(id: &str) -> &str {
     if id.ends_with(r"\r") || id.ends_with(r"/r") {
@@ -1764,12 +1619,18 @@ mod tests {
     use super::validate_windows_service_video_save_directory;
 
     #[test]
-    fn id_change_uses_registration_identity_without_registering_a_new_device() {
-        let request = super::change_id_request("new-id".into(), "old-id".into());
-        assert_eq!(request.uuid.as_ref(), hbb_common::get_uuid().as_slice());
-        assert_eq!(request.old_id, "old-id");
-        assert_eq!(request.id, "new-id");
-        assert!(request.pk.is_empty());
+    fn deployment_rejects_a_requested_id_before_authentication() {
+        for id in ["", "1234567890", "workstation"] {
+            let result = super::deploy_device(String::new(), Some(id.to_owned()));
+            assert_eq!(result.message(), super::ID_CHANGE_DISABLED);
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+    #[test]
+    fn legacy_change_id_call_finishes_with_an_error() {
+        super::change_id("workstation".to_owned());
+        assert_eq!(super::get_async_job_status(), super::ID_CHANGE_DISABLED);
     }
 
     #[test]
