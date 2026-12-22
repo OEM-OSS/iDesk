@@ -106,7 +106,7 @@ jobs:
         if: ${{ steps.cache-bridge-outputs.outputs.cache-hit != 'true' }}
         with:
           prefix-key: bridge-ubuntu-22.04
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test' || startsWith(github.ref, 'refs/tags/') }}
 
       - name: Cache bridge codegen binaries
         id: cache-codegen-bins
@@ -381,7 +381,7 @@ jobs:
           fi
 
       - name: Save vcpkg binary cache
-        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: x86_64-pc-windows-msvc
@@ -396,7 +396,7 @@ jobs:
         with:
           prefix-key: quick-rust-win-x64-thinlto-${{ env.VCPKG_COMMIT_ID }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test' || startsWith(github.ref, 'refs/tags/') }}
 
       - name: Build Windows x86-x64 application & drivers
         shell: pwsh
@@ -660,7 +660,7 @@ jobs:
           fi
 
       - name: Save vcpkg binary cache
-        if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
+        if: ${{ always() && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test' || startsWith(github.ref, 'refs/tags/')) }}
         uses: ./.github/actions/vcpkg-cache-save
         with:
           name: aarch64-linux-android
@@ -688,7 +688,7 @@ jobs:
         with:
           prefix-key: quick-rust-android-arm64-thinlto-${{ env.NDK_VERSION }}-${{ env.VCPKG_COMMIT_ID }}
           cache-on-failure: true
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/test' || startsWith(github.ref, 'refs/tags/') }}
 
       - name: Cache cargo-ndk binary
         id: cache-cargo-ndk
