@@ -1,7 +1,7 @@
 {
   "id": "com.idesk.tunnel",
   "runtime": "org.freedesktop.Platform",
-  "runtime-version": "24.08",
+  "runtime-version": "25.08",
   "sdk": "org.freedesktop.Sdk",
   "command": "idesk",
   "cleanup": ["/include", "/lib/pkgconfig", "/share/gtk-doc"],

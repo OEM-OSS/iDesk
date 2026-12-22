@@ -39,16 +39,27 @@ arm_apt=(apt-get -o Acquire::Retries=5 -o APT::Architecture=armhf
 "${arm_apt[@]}" install -y --download-only --no-install-recommends \
     libc6-dev libayatana-appindicator3-dev libasound2-dev libdbus-1-dev \
     libglib2.0-dev libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
-    libgtk-3-dev liblzma-dev libpulse-dev libssl-dev libva-dev \
+    libgtk-3-dev liblzma-dev libpulse-dev libva-dev \
     libxcb-randr0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxdo-dev libxfixes-dev
 for deb in /tmp/armhf-debs/*.deb; do
+    # Cargo builds vendored OpenSSL 3. Do not let Bionic's 1.1 headers or
+    # archives shadow it, even if a future -dev package pulls them in.
+    case "${deb##*/}" in libssl-dev_*) continue ;; esac
     dpkg-deb -x "$deb" "$sysroot"
 done
 # Some shared objects and linker scripts use absolute multiarch paths.
 cp -a "$sysroot/lib/arm-linux-gnueabihf" /lib/
 cp -a "$sysroot/usr/lib/arm-linux-gnueabihf" /usr/lib/
 pc="$sysroot/usr/lib/arm-linux-gnueabihf/pkgconfig:$sysroot/usr/share/pkgconfig"
-PKG_CONFIG_LIBDIR="$pc" PKG_CONFIG_SYSROOT_DIR="$sysroot" pkg-config --print-errors --exists gtk+-3.0 alsa dbus-1 openssl
+PKG_CONFIG_LIBDIR="$pc" PKG_CONFIG_SYSROOT_DIR="$sysroot" pkg-config --print-errors --exists gtk+-3.0 alsa dbus-1
+for dir in /usr/lib/arm-linux-gnueabihf "$sysroot/usr/lib/arm-linux-gnueabihf"; do
+    for archive in libssl.a libcrypto.a; do
+        if [[ -f "$dir/$archive" ]]; then
+            echo "::error::Unexpected system OpenSSL archive $dir/$archive"
+            exit 1
+        fi
+    done
+done
 echo "::endgroup::"
 
 echo "::group::Build ARMv7 static codecs using native vcpkg"
@@ -86,7 +97,8 @@ export PKG_CONFIG_ALLOW_CROSS=1
 export PKG_CONFIG_LIBDIR_armv7_unknown_linux_gnueabihf="$pc"
 export PKG_CONFIG_SYSROOT_DIR_armv7_unknown_linux_gnueabihf="$sysroot"
 export BINDGEN_EXTRA_CLANG_ARGS_armv7_unknown_linux_gnueabihf="--target=arm-linux-gnueabihf --sysroot=$sysroot -I$sysroot/usr/include/arm-linux-gnueabihf"
-export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-L native=/usr/lib/arm-linux-gnueabihf -C link-arg=-Wl,-rpath-link,/usr/lib/arm-linux-gnueabihf -C link-arg=-Wl,-rpath-link,/lib/arm-linux-gnueabihf"
+# Let Cargo order its native search paths. rpath-link only resolves indirect shared dependencies.
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_RUSTFLAGS="-C link-arg=-Wl,-rpath-link,/usr/lib/arm-linux-gnueabihf -C link-arg=-Wl,-rpath-link,/lib/arm-linux-gnueabihf"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
 python3.7 ./res/inline-sciter.py
 cargo build --locked --release --target "$target" --bin idesk --features inline,unix-file-copy-paste
