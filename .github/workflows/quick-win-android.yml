@@ -162,15 +162,47 @@ jobs:
             ./flutter/ios/Runner/bridge_generated.h
 
   build-topmost-window:
-    name: Build-Topmost-Window
+    name: Build iDesk Privacy Window
     if: ${{ inputs.build_windows }}
-    uses: ./.github/workflows/third-party-RustDeskTempTopMostWindow.yml
-    with:
-      upload-artifact: true
-      target: windows-2022
-      configuration: Release
-      platform: x64
-      target_version: Windows10
+    runs-on: windows-2022
+    env:
+      # This job needs no signing credentials or service configuration.
+      ANDROID_SIGNING_KEY: ""
+      SIGN_BASE_URL: ""
+      RENDEZVOUS_SERVER: ""
+      API_SERVER: ""
+      RS_PUB_KEY: ""
+    steps:
+      - name: Checkout iDesk privacy window and application icon
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            /libs/idesk_privacy_window/
+            /res/icon.ico
+
+      - name: Add MSBuild to PATH
+        uses: microsoft/setup-msbuild@6fb02220983dee41ce7ae257b6f4d8f9bf5ed4ce # v2
+
+      - name: Build iDesk privacy window (x64)
+        shell: pwsh
+        working-directory: libs/idesk_privacy_window
+        run: |
+          msbuild IDeskPrivacyWindow.vcxproj -p:Configuration=Release -p:Platform=x64 -p:TargetVersion=Windows10 "-p:IDeskVersion=$env:VERSION"
+          if ($LASTEXITCODE -ne 0) { throw "iDesk privacy window build failed" }
+          $dll = Get-Item -LiteralPath ./x64/Release/idesk_privacy_window.dll -ErrorAction Stop
+          $info = $dll.VersionInfo
+          if ($info.OriginalFilename -cne $dll.Name -or $info.ProductName -cne 'iDesk' -or $info.ProductVersion -ne $env:VERSION) {
+            throw "Unexpected iDesk privacy window identity or version"
+          }
+
+      - name: Upload iDesk privacy window
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: idesk-privacy-window-x64
+          path: libs/idesk_privacy_window/x64/Release/idesk_privacy_window.dll
+          if-no-files-found: error
 
   windows-x86-x64:
     name: Windows x86-x64 EXE
@@ -415,11 +447,15 @@ jobs:
             cp "$runner_res" ./libs/portable/Runner.res
           fi
 
-      - name: Download RustDeskTempTopMostWindow artifact
+      - name: Download iDesk privacy window
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
-          name: topmostwindow-artifacts-x64
+          name: idesk-privacy-window-x64
           path: "./rustdesk"
+
+      - name: Verify bundled iDesk privacy window
+        shell: bash
+        run: test -s ./rustdesk/idesk_privacy_window.dll
 
       - name: Sign payload files (optional)
         if: env.SIGN_BASE_URL != '-2'

@@ -32,8 +32,10 @@ pub(super) const PRIVACY_MODE_IMPL: &str = "privacy_mode_impl_mag";
 pub const ORIGIN_PROCESS_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
 pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_idesk.exe";
 pub const INJECTED_PROCESS_EXE: &'static str = WIN_TOPMOST_INJECTED_PROCESS_EXE;
-pub(super) const PRIVACY_WINDOW_CLASS: &'static str = "RustDeskPrivacyWindowClass";
-pub(super) const PRIVACY_WINDOW_NAME: &'static str = "RustDeskPrivacyWindow";
+// Keep these names in sync with libs/idesk_privacy_window.
+pub(super) const PRIVACY_WINDOW_CLASS: &'static str = "IDeskPrivacyWindowClass";
+pub(super) const PRIVACY_WINDOW_NAME: &'static str = "IDeskPrivacyWindow";
+const PRIVACY_WINDOW_DLL: &str = "idesk_privacy_window.dll";
 const PRIVACY_WINDOW_WAIT_MILLIS: u128 = 1_000;
 const PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS: u128 = 500;
 const PRIVACY_WINDOW_POLL_INTERVAL_MILLIS: u64 = 100;
@@ -99,7 +101,7 @@ impl PrivacyMode for PrivacyModeImpl {
 
         let exe_file = std::env::current_exe()?;
         if let Some(cur_dir) = exe_file.parent() {
-            if !cur_dir.join("WindowInjection.dll").exists() {
+            if !cur_dir.join(PRIVACY_WINDOW_DLL).exists() {
                 return Ok(false);
             }
         } else {
@@ -206,7 +208,7 @@ impl PrivacyModeImpl {
             bail!("Cannot get parent of current exe file");
         };
 
-        let dll_file = cur_dir.join("WindowInjection.dll");
+        let dll_file = cur_dir.join(PRIVACY_WINDOW_DLL);
         if !dll_file.exists() {
             bail!(
                 "Failed to find required file {}",

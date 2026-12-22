@@ -1,0 +1,2 @@
+#define IDI_IDESK 101
+#define IDR_IDESK_LICENSE 102
