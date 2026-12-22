@@ -44,7 +44,6 @@ env:
   VCPKG_COMMIT_ID: "9e593bb18ea69cc5095e012465dcd675a822ed0d"
   VERSION: "1.5.5"
   NDK_VERSION: "r28c"
-  ANDROID_SIGNING_KEY: "${{ secrets.ANDROID_SIGNING_KEY }}"
   SIGN_BASE_URL: "${{ secrets.SIGN_BASE_URL }}-2"
   RENDEZVOUS_SERVER: "${{ inputs.rendezvous_server || vars.IDESK_RENDEZVOUS_SERVER || '' }}"
   API_SERVER: "${{ inputs.api_server || vars.IDESK_API_SERVER || '' }}"
@@ -730,14 +729,18 @@ jobs:
         run: |
           export PATH=/usr/lib/jvm/java-17-openjdk-amd64/bin:$PATH
           sed -i "s/org.gradle.jvmargs=-Xmx1024M/org.gradle.jvmargs=-Xmx2g/g" ./flutter/android/gradle.properties
-          sed -i "s/signingConfigs.release/signingConfigs.debug/g" ./flutter/android/app/build.gradle
+          # Build unsigned. Only the signing step receives the iDesk keystore.
+          sed -i 's/signingConfig signingConfigs\.release/signingConfig null/' ./flutter/android/app/build.gradle
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           cp "${ANDROID_NDK_HOME}/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/lib/aarch64-linux-android/libc++_shared.so" ./flutter/android/app/src/main/jniLibs/arm64-v8a/
           cp ./target/aarch64-linux-android/release/libidesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/libidesk.so
           pushd flutter
+          # Quick run numbers span main and test. Keep 73 as the original versionCode base.
+          build_number=$((73 + GITHUB_RUN_NUMBER))
           apk_ok=0
           for attempt in 1 2 3; do
-            if flutter build apk --release --target-platform android-arm64 --split-per-abi; then
+            if flutter build apk --release --target-platform android-arm64 --split-per-abi \
+                --build-name "$VERSION" --build-number "$build_number"; then
               apk_ok=1
               break
             fi
@@ -748,43 +751,51 @@ jobs:
           [ "$apk_ok" -eq 1 ] || exit 1
           popd
           mkdir -p ./signed-apk
-          mv ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk "./signed-apk/idesk-${VERSION}-arm64-v8a.apk"
+          set -o pipefail
+          tools=$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d |
+            grep -E '/[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+          echo "ANDROID_SIGN_TOOLS=$tools" >> "$GITHUB_ENV"
+          "$tools/zipalign" -P 16 -f 4 ./flutter/build/app/outputs/flutter-apk/app-arm64-v8a-release.apk ./signed-apk/aligned.apk
 
-      - name: Setup Android build-tools version for release signing
-        if: env.ANDROID_SIGNING_KEY != ''
+      - name: Sign Android APK
         shell: bash
-        run: |
-          BUILD_TOOL_VERSION=$(ls /usr/local/lib/android/sdk/build-tools/ | tail -n 1)
-          echo "ANDROID_SIGN_TOOL_VERSION=$BUILD_TOOL_VERSION" >> "$GITHUB_ENV"
-
-      - uses: r0adkll/sign-android-release@349ebdef58775b1e0d8099458af0816dc79b6407 # v1
-        name: Sign Android APK (optional)
-        if: env.ANDROID_SIGNING_KEY != ''
-        id: sign-apk
-        with:
-          releaseDirectory: ./signed-apk
-          signingKeyBase64: ${{ secrets.ANDROID_SIGNING_KEY }}
-          alias: ${{ secrets.ANDROID_ALIAS }}
-          keyStorePassword: ${{ secrets.ANDROID_KEY_STORE_PASSWORD }}
-          keyPassword: ${{ secrets.ANDROID_KEY_PASSWORD }}
         env:
-          BUILD_TOOLS_VERSION: ${{ env.ANDROID_SIGN_TOOL_VERSION }}
+          IDESK_KEYSTORE: ${{ secrets.IDESK_ANDROID_KEYSTORE }}
+          IDESK_STORE_PASSWORD: ${{ secrets.IDESK_ANDROID_STORE_PASSWORD }}
+        run: |
+          set -euo pipefail
+          : "${IDESK_KEYSTORE:?Missing IDESK_ANDROID_KEYSTORE}"
+          : "${IDESK_STORE_PASSWORD:?Missing IDESK_ANDROID_STORE_PASSWORD}"
+          umask 077
+          keystore=$(mktemp "$RUNNER_TEMP/idesk-signing.XXXXXXXX")
+          trap 'rm -f -- "$keystore"' EXIT
+          printf '%s' "$IDESK_KEYSTORE" | base64 --decode > "$keystore"
+          unset IDESK_KEYSTORE
+          "$ANDROID_SIGN_TOOLS/apksigner" sign --ks "$keystore" --ks-type PKCS12 --ks-key-alias iDesk \
+            --ks-pass env:IDESK_STORE_PASSWORD --key-pass env:IDESK_STORE_PASSWORD \
+            --out ./signed-apk/idesk.apk ./signed-apk/aligned.apk
 
       - name: Prepare Android APK metadata
         id: prepare_apk
         shell: bash
-        env:
-          SIGNED_FILE: ${{ steps.sign-apk.outputs.signedReleaseFile }}
         run: |
+          set -euo pipefail
           mkdir -p ./apk-out
           FINAL_APK="./apk-out/idesk-${VERSION}-arm64-v8a.apk"
-          if [[ -n "${SIGNED_FILE}" && -f "${SIGNED_FILE}" ]]; then
-            cp "${SIGNED_FILE}" "${FINAL_APK}"
-            SIGN_MODE="正式签名"
-          else
-            cp "./signed-apk/idesk-${VERSION}-arm64-v8a.apk" "${FINAL_APK}"
-            SIGN_MODE="测试签名"
-          fi
+          mv ./signed-apk/idesk.apk "$FINAL_APK"
+          verification=$("$ANDROID_SIGN_TOOLS/apksigner" verify --print-certs "$FINAL_APK")
+          fingerprint=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print toupper($NF)}' <<< "$verification")
+          [[ "$fingerprint" == "DA016D56BC67D7B219F46AD1A309750BE52EF9332EF9AD6FD82A9B2769B9E2E9" ]] ||
+            { echo "::error::Unexpected Android signing certificate"; exit 1; }
+          # Flutter 3.24.5 adds 2000 for the arm64 split APK.
+          expected_code=$((2000 + 73 + GITHUB_RUN_NUMBER))
+          badging=$("$ANDROID_SIGN_TOOLS/aapt" dump badging "$FINAL_APK")
+          package=$(grep '^package:' <<< "$badging")
+          [[ "$package" == "package: name='com.idesk.tunnel' versionCode='$expected_code' versionName='$VERSION'"* ]] ||
+            { echo "::error::Unexpected APK identity or version: $package"; exit 1; }
+          echo "Verified APK $package"
+          echo "Signing certificate SHA-256: $fingerprint"
+          SIGN_MODE="正式签名"
           FILE_SIZE=$(du -h "${FINAL_APK}" | cut -f1)
           FILE_SHA256=$(sha256sum "${FINAL_APK}" | awk '{print $1}')
           {
