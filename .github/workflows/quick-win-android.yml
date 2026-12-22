@@ -783,8 +783,12 @@ jobs:
           mkdir -p ./apk-out
           FINAL_APK="./apk-out/idesk-${VERSION}-arm64-v8a.apk"
           mv ./signed-apk/idesk.apk "$FINAL_APK"
-          verification=$("$ANDROID_SIGN_TOOLS/apksigner" verify --print-certs "$FINAL_APK")
-          fingerprint=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print toupper($NF)}' <<< "$verification")
+          # Hash the verified certificate itself, independent of the SDK's signer labels.
+          verification=$("$ANDROID_SIGN_TOOLS/apksigner" verify --print-certs-pem "$FINAL_APK")
+          [[ $(grep -c '^-----BEGIN CERTIFICATE-----' <<< "$verification") == 1 ]] ||
+            { echo "::error::Expected exactly one Android signing certificate"; exit 1; }
+          fingerprint=$(openssl x509 -outform DER <<< "$verification" | sha256sum | awk '{print toupper($1)}')
+          echo "Signing certificate SHA-256: $fingerprint"
           [[ "$fingerprint" == "DA016D56BC67D7B219F46AD1A309750BE52EF9332EF9AD6FD82A9B2769B9E2E9" ]] ||
             { echo "::error::Unexpected Android signing certificate"; exit 1; }
           # Flutter 3.24.5 adds 2000 for the arm64 split APK.
@@ -794,7 +798,6 @@ jobs:
           [[ "$package" == "package: name='com.idesk.tunnel' versionCode='$expected_code' versionName='$VERSION'"* ]] ||
             { echo "::error::Unexpected APK identity or version: $package"; exit 1; }
           echo "Verified APK $package"
-          echo "Signing certificate SHA-256: $fingerprint"
           SIGN_MODE="正式签名"
           FILE_SIZE=$(du -h "${FINAL_APK}" | cut -f1)
           FILE_SHA256=$(sha256sum "${FINAL_APK}" | awk '{print $1}')
