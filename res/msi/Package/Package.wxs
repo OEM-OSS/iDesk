@@ -20,7 +20,6 @@
 		     msi is built without template mode and keeps a single cabinet. -->
 		<!--$Media2End$-->
 		<Icon Id="AppIcon" SourceFile="Resources\icon.ico" />
-		<Icon Id="AppShortcutIcon" SourceFile="..\..\idesk-shortcut.ico" />
 		<CustomAction Id="BlockSelfInstalledApp" Error="!(loc.AnotherAppDialogDescription)" />
 
 		<!-- User Interface -->
