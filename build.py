@@ -829,18 +829,32 @@ def build_deb_from_folder(version, binary_folder):
 
 
 def build_flutter_dmg(version, features):
+    native_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64'
+    mac_arch = os.environ.get('IDESK_MACOS_ARCH', native_arch)
+    if mac_arch not in ('arm64', 'x86_64'):
+        raise ValueError(f'Unsupported macOS architecture: {mac_arch}')
+    cross = mac_arch != native_arch
+    target = 'aarch64-apple-darwin' if mac_arch == 'arm64' else 'x86_64-apple-darwin'
+    release = Path('target/release')
+    output = Path('target') / target / 'release' if cross else release
     if not skip_cargo:
-        # set minimum osx build target, now is 10.14, which is the same as the flutter xcode project
+        # For a targeted test archive, skip linking the two unused CLI binaries.
+        artifacts = ' --lib --bin service' if 'IDESK_MACOS_ARCH' in os.environ else ''
+        target_arg = f' --target {target}' if cross else ''
+        minimum = '12.3' if mac_arch == 'arm64' else '10.14'
         system2(
-            f'MACOSX_DEPLOYMENT_TARGET=10.14 cargo build --locked --features {features} --release')
+            f'MACOSX_DEPLOYMENT_TARGET={minimum} cargo build --locked --features {features} --release'
+            f'{artifacts}{target_arg}')
+    if cross:
+        # Runner.xcodeproj links and embeds this fixed path, even with an explicit Rust target.
+        release.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(output / 'libidesk.dylib', release / 'libidesk.dylib')
+    service = (output / 'service').resolve()
     os.chdir('flutter')
-    # cargo builds a single-arch dylib for the host; restrict Xcode to the same arch
-    # so the universal-by-default ARCHS_STANDARD doesn't try to link a missing slice.
-    # FLUTTER_XCODE_* env vars are forwarded to xcodebuild as build settings.
-    mac_arch = 'arm64' if platform.machine().lower() in ('arm64', 'aarch64') else 'x86_64'
+    active = 'NO' if cross else 'YES'
     system2(
-        f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH=YES flutter build macos --release')
-    system2('cp -rf ../target/release/service ./build/macos/Build/Products/Release/iDesk.app/Contents/MacOS/')
+        f'FLUTTER_XCODE_ARCHS={mac_arch} FLUTTER_XCODE_ONLY_ACTIVE_ARCH={active} flutter build macos --release')
+    shutil.copy2(service, 'build/macos/Build/Products/Release/iDesk.app/Contents/MacOS/service')
     '''
     system2(
         "create-dmg --volname \"iDesk Installer\" --window-pos 200 120 --window-size 800 400 --icon-size 100 --app-drop-link 600 185 --icon iDesk.app 200 190 --hide-extension iDesk.app idesk.dmg ./build/macos/Build/Products/Release/iDesk.app")

@@ -99,7 +99,16 @@ jobs:
     runs-on: ubuntu-22.04
     permissions:
       contents: read
+    outputs:
+      apple-test: ${{ steps.apple.outputs.enabled }}
     steps:
+      - name: Select unsigned Apple test builds
+        id: apple
+        if: >-
+          ${{ github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/test' &&
+              inputs.upload-artifact && !inputs.publish-update-metadata && env.MACOS_P12_BASE64 == '' }}
+        run: echo 'enabled=true' >> "$GITHUB_OUTPUT"
+
       - name: Checkout source code
         if: ${{ inputs.publish-update-metadata }}
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -935,7 +944,7 @@ jobs:
     if: ${{ inputs.upload-artifact }}
     name: build idesk ios ipa
     runs-on: ${{ matrix.job.os }}
-    needs: [generate-bridge]
+    needs: [generate-bridge, validate-update-metadata-keys]
     strategy:
       fail-fast: false
       matrix:
@@ -943,7 +952,7 @@ jobs:
           - {
               arch: aarch64,
               target: aarch64-apple-ios,
-              # Cross-compile for the device SDK. Reserve hosted Apple Silicon for macOS.
+              # Build against the device SDK, independent of ARM runner availability.
               os: macos-26-intel,
               vcpkg-triplet: arm64-ios,
             }
@@ -989,6 +998,10 @@ jobs:
             git apply ${{ github.workspace }}/.github/patches/flutter_3.24.4_dropdown_menu_enableFilter.diff
           fi
 
+      - name: Get Flutter packages (lockfile enforced)
+        working-directory: flutter
+        run: flutter pub get --enforce-lockfile
+
       - name: Setup vcpkg with Github Actions binary cache
         uses: lukka/run-vcpkg@b1a0dd252f06b9e25b3c022a9a03bd7a427fb6a2 # v11
         with:
@@ -1004,31 +1017,47 @@ jobs:
       - name: Install vcpkg dependencies
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
-        run: |
-          vcpkg_ok=0
+        shell: bash
+        run: &apple-vcpkg |
+          set -eo pipefail
+          triplet="${{ matrix.job.vcpkg-triplet }}"
+          args=(--triplet "$triplet" --x-install-root="$VCPKG_ROOT/installed")
+          if [[ "${{ needs.validate-update-metadata-keys.outputs.apple-test }}" == true ]]; then
+            # Only Release libraries go into an archive. Keep the pinned toolchain and
+            # native host tools, without building a second set of Intel media libraries.
+            stage="$RUNNER_TEMP/idesk-apple"
+            mkdir -p "$stage/triplets"
+            for t in "$triplet" x64-osx; do
+              src="$VCPKG_ROOT/triplets/$t.cmake"
+              if [[ ! -f "$src" ]]; then src="$VCPKG_ROOT/triplets/community/$t.cmake"; fi
+              cp "$src" "$stage/triplets/$t.cmake"
+              printf '\nset(VCPKG_BUILD_TYPE release)\n' >> "$stage/triplets/$t.cmake"
+            done
+            # The shared manifest selects host FFmpeg on macOS. The app needs the
+            # target library even when the build host and the target differ.
+            ln -s "$GITHUB_WORKSPACE/res" "$stage/res"
+            jq -e '
+              .dependencies |= map(select(.host != true) |
+                if .name == "ffmpeg" then .platform = "(ios | osx) & static" else . end)
+              | select([.dependencies[] | select(.name == "ffmpeg")] | length == 1)
+            ' vcpkg.json > "$stage/vcpkg.json"
+            args+=(--host-triplet x64-osx --overlay-triplets="$stage/triplets" --x-manifest-root="$stage")
+          fi
           for attempt in 1 2 3; do
-            if "$VCPKG_ROOT/vcpkg" \
-              install \
-              --triplet ${{ matrix.job.vcpkg-triplet }} \
-              --x-install-root="$VCPKG_ROOT/installed"; then
-              vcpkg_ok=1
+            if "$VCPKG_ROOT/vcpkg" install "${args[@]}"; then
               break
             fi
-            echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
+            if [[ "$attempt" == 3 ]]; then
+              find "$VCPKG_ROOT/buildtrees" -name '*.log' -exec tail -n 80 {} +
+              exit 1
+            fi
             sleep 5
           done
-          if [ "$vcpkg_ok" -ne 1 ]; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
-          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
-        shell: bash
+          arch=arm64
+          if [[ "$triplet" == x64-osx ]]; then arch=x86_64; fi
+          for lib in avcodec avformat avutil; do
+            xcrun lipo "$VCPKG_ROOT/installed/$triplet/lib/lib$lib.a" -verify_arch "$arch"
+          done
 
       - name: Save vcpkg binary cache
         if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
@@ -1052,6 +1081,10 @@ jobs:
       - name: Build idesk lib
         run: |
           rustup target add ${{ matrix.job.target }}
+          if [[ "${{ needs.validate-update-metadata-keys.outputs.apple-test }}" == true ]]; then
+            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
           cargo build --locked --features flutter,hwcodec --release --target aarch64-apple-ios --lib
           xcrun lipo target/aarch64-apple-ios/release/libidesk.a -verify_arch arm64
 
@@ -1061,10 +1094,6 @@ jobs:
           name: libidesk.a
           path: target/aarch64-apple-ios/release/libidesk.a
           if-no-files-found: error
-
-      - name: Get Flutter packages (lockfile enforced)
-        working-directory: flutter
-        run: flutter pub get --enforce-lockfile
 
       - name: Build idesk
         shell: bash
@@ -1101,9 +1130,9 @@ jobs:
 
   build-for-macOS:
     name: ${{ matrix.job.target }}
-    # Use a different hosted ARM image on retries after runner capacity failures.
-    runs-on: ${{ matrix.job.arch == 'aarch64' && github.run_attempt != '1' && 'macos-15' || matrix.job.os }}
-    needs: [generate-bridge]
+    # Unsigned test archives can cross-compile. Signing, version checks and Rust tests stay native.
+    runs-on: ${{ needs.validate-update-metadata-keys.outputs.apple-test == 'true' && 'macos-26-intel' || matrix.job.os }}
+    needs: [generate-bridge, validate-update-metadata-keys]
     strategy:
       fail-fast: false
       matrix:
@@ -1266,29 +1295,8 @@ jobs:
       - name: Install vcpkg dependencies
         env:
           VCPKG_BINARY_SOURCES: ${{ steps.vcpkg-cache.outputs.binary-sources || 'clear' }}
-        run: |
-          vcpkg_ok=0
-          for attempt in 1 2 3; do
-            if "$VCPKG_ROOT/vcpkg" \
-              install \
-              --x-install-root="$VCPKG_ROOT/installed"; then
-              vcpkg_ok=1
-              break
-            fi
-            echo "::warning::vcpkg install attempt ${attempt}/3 failed; retrying in 5s..."
-            sleep 5
-          done
-          if [ "$vcpkg_ok" -ne 1 ]; then
-            find "${VCPKG_ROOT}/" -name "*.log" | while read -r _1; do
-              echo "$_1:"
-              echo "======"
-              cat "$_1"
-              echo "======"
-              echo ""
-            done
-            exit 1
-          fi
-          head -n 100 "${VCPKG_ROOT}/buildtrees/ffmpeg/build-${{ matrix.job.vcpkg-triplet }}-rel-out.log" || true
+        shell: bash
+        run: *apple-vcpkg
 
       - name: Save vcpkg binary cache
         if: ${{ always() && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/')) }}
@@ -1309,14 +1317,14 @@ jobs:
       - name: Build idesk
         run: |
           # Keep signed and tagged releases on the normal release profile.
-          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch && "$GITHUB_REF" == refs/heads/test &&
-                -z "$MACOS_P12_BASE64" && "$PUBLISH_UPDATE_METADATA" != true ]]; then
+          if [[ "${{ needs.validate-update-metadata-keys.outputs.apple-test }}" == true ]]; then
             export CARGO_PROFILE_RELEASE_LTO=thin
             export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+            export IDESK_MACOS_ARCH="${{ matrix.job.arch == 'aarch64' && 'arm64' || 'x86_64' }}"
           fi
           if [ "${{ matrix.job.target }}" = "aarch64-apple-darwin" ]; then
             MIN_MACOS_VERSION="12.3"
-            sed -i -e "s/MACOSX_DEPLOYMENT_TARGET\=[0-9]*.[0-9]*/MACOSX_DEPLOYMENT_TARGET=${MIN_MACOS_VERSION}/" build.py
+            export MACOSX_DEPLOYMENT_TARGET="${MIN_MACOS_VERSION}"
             sed -i -e "s/platform :osx, '.*'/platform :osx, '${MIN_MACOS_VERSION}'/" flutter/macos/Podfile
             sed -i -e "s/osx_minimum_system_version = \"[0-9]*.[0-9]*\"/osx_minimum_system_version = \"${MIN_MACOS_VERSION}\"/" Cargo.toml
             sed -i -e "s/MACOSX_DEPLOYMENT_TARGET = [0-9]*.[0-9]*;/MACOSX_DEPLOYMENT_TARGET = ${MIN_MACOS_VERSION};/" flutter/macos/Runner.xcodeproj/project.pbxproj
@@ -1349,7 +1357,7 @@ jobs:
           arch="${{ matrix.job.arch }}"
           if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
           app=flutter/build/macos/Build/Products/Release/iDesk.app/Contents
-          for binary in MacOS/iDesk MacOS/service Frameworks/libidesk.dylib; do
+          for binary in MacOS/iDesk MacOS/service Frameworks/libidesk.dylib Frameworks/App.framework/App; do
             xcrun lipo "$app/$binary" -verify_arch "$arch"
           done
 
@@ -3316,22 +3324,60 @@ jobs:
         shell: bash
         run: |
           sudo apt-get -o Acquire::Retries=5 update
-          sudo apt-get -o Acquire::Retries=5 install -y --no-install-recommends \
-            flatpak flatpak-builder appstream appstream-compose dbus-daemon
+          # Like the upstream packaging image, install recommended host tools as well.
+          # In particular eu-strip is invoked on the host, outside the Flatpak SDK.
+          sudo apt-get -o Acquire::Retries=5 install -y \
+            flatpak flatpak-builder appstream appstream-compose dbus-daemon \
+            desktop-file-utils elfutils jq
+          for tool in eu-strip eu-elfcompress desktop-file-validate dbus-run-session jq; do
+            command -v "$tool"
+          done
           dpkg --compare-versions "$(dpkg-query -W -f='${Version}' flatpak-builder)" ge 1.4.0
           appstreamcli compose --help
           test "$(flatpak --default-arch)" = "${{ matrix.job.arch }}"
+
+      - name: Fetch pinned Flatpak modules and verified sources
+        working-directory: flatpak
+        shell: bash
+        run: |
+          set -euo pipefail
+          retry_fetch() {
+            local attempt
+            for attempt in 1 2 3; do
+              if "$@"; then return 0; fi
+              if [[ "$attempt" == 3 ]]; then return 1; fi
+              echo "Fetch failed on attempt $attempt, retrying $1"
+              sleep "$((attempt * 5))"
+            done
+          }
+          retry_fetch flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
+          revision=34add58f536223b780a3c9f077980cdaa51fc81f
+          git init -q shared-modules
+          retry_fetch git -C shared-modules fetch --depth=1 https://github.com/flathub/shared-modules.git "$revision"
+          git -C shared-modules checkout --detach "$revision"
+
+          # Keep the module's original SHA-256 for every URL, including mirrors.
+          module=shared-modules/dbus-glib/dbus-glib.json
+          jq -e '
+            select(.sources[0].url == "https://dbus.freedesktop.org/releases/dbus-glib/dbus-glib-0.116.tar.gz")
+            | .sources[0]["mirror-urls"] = [
+                "https://distfiles.macports.org/dbus-glib/dbus-glib-0.116.tar.gz",
+                "https://distfiles.alpinelinux.org/distfiles/v3.25/dbus-glib-0.116.tar.gz"
+              ]
+          ' "$module" > "$module.tmp"
+          mv "$module.tmp" "$module"
+          retry_fetch dbus-run-session -- flatpak-builder --user --install-deps-from=flathub -y \
+            --download-only --disable-rofiles-fuse --force-clean ./build ./idesk.json
 
       - name: Build iDesk Flatpak for ${{ matrix.job.arch }}
         working-directory: flatpak
         shell: bash
         run: |
           set -euo pipefail
-          flatpak --user remote-add --if-not-exists flathub https://dl.flathub.org/repo/flathub.flatpakrepo
-          git clone https://github.com/flathub/shared-modules.git
-          git -C shared-modules checkout --detach 34add58f536223b780a3c9f077980cdaa51fc81f
-          dbus-run-session -- flatpak-builder --user --install-deps-from=flathub -y \
-            --disable-rofiles-fuse --force-clean --repo=repo ./build ./idesk.json
+          dbus-run-session -- flatpak-builder --user --disable-download --disable-rofiles-fuse \
+            --force-clean --repo=repo ./build ./idesk.json
+          test -s build/files/share/metainfo/com.idesk.tunnel.metainfo.xml
+          test -s build/files/share/applications/com.idesk.tunnel.desktop
           bundle="idesk-${VERSION}-${{ matrix.job.arch }}${{ matrix.job.suffix }}.flatpak"
           flatpak build-bundle ./repo "$bundle" com.idesk.tunnel
           test -s "$bundle"
