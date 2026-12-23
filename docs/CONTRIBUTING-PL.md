@@ -1,45 +1,9 @@
-# Współtworzenie RustDesk
+# Współtworzenie iDesk
 
-RustDesk z zadowoleniem przyjmuje wkład od każdego. Oto wytyczne, jeśli chcesz nam pomóc:
+Zanim zgłosisz błąd lub pomysł, przejrzyj [istniejące zgłoszenia](https://github.com/OEM-OSS/iDesk/issues). Jeśli temat już się pojawił, opisz swój plan w odpowiednim wątku, by uniknąć powielania pracy.
 
-## Współtwórcy
+Skorzystaj z [szablonu](../.github/pull_request_template.md) i przygotuj pull request dotyczący jednego problemu. Opisz problem i rozwiązanie, dodaj odnośniki do zgłoszeń oraz odpowiednie testy. Wymień platformy, których dotyczy zmiana, wyniki testów i elementy wymagające sprawdzenia. Poproś o przegląd w pull requeście.
 
-Contributions to RustDesk or its dependencies should be made in the form of GitHub
-pull requests. Each pull request will be reviewed by a core contributor
-(someone with permission to land patches) and either landed in the main tree or
-given feedback for changes that would be required. All contributions should
-follow this format, even those from core contributors.
+Zachowaj informacje o autorach. Użyj `git commit -s`, aby zgodnie z [DCO](https://developercertificate.org/) potwierdzić swoje prawo do przekazania zmian na zasadach [licencji projektu](../LICENCE).
 
-Should you wish to work on an issue, please claim it first by commenting on
-the GitHub issue that you want to work on it. This is to prevent duplicated
-efforts from contributors on the same issue.
-
-## Pull Request Checklist
-
-- Branch from the master branch and, if needed, rebase to the current master
-  branch before submitting your pull request. If it doesn't merge cleanly with
-  master you may be asked to rebase your changes.
-
-- Commits should be as small as possible, while ensuring that each commit is
-  correct independently (i.e., each commit should compile and pass tests).
-
-- Commits should be accompanied by a Developer Certificate of Origin
-  (https://developercertificate.org) sign-off, which indicates that you (and
-  your employer if applicable) agree to be bound by the terms of the
-  [project license](../LICENCE). In git, this is the `-s` option to `git commit`
-
-- If your patch is not getting reviewed or you need a specific person to review
-  it, you can @-reply a reviewer asking for a review in the pull request or a
-  comment, or you can ask for a review via [email](mailto:info@rustdesk.com).
-
-- Add tests relevant to the fixed bug or new feature.
-
-For specific git instructions, see [GitHub workflow 101](https://github.com/servo/servo/wiki/GitHub-workflow).
-
-## Kodeks postępowania
-
-[Kodeks postępowania](CODE_OF_CONDUCT-PL.md)
-
-## Komunikacja
-
-RustDesk contributors frequent the [Discord](https://discord.gg/nDceKgxnkV).
+Usuń poufne dane z dzienników i zrzutów ekranu. Zgłaszaj luki prywatnie zgodnie z [polityką bezpieczeństwa](./SECURITY-PL.md). Przestrzegaj [kodeksu postępowania](./CODE_OF_CONDUCT-PL.md).

@@ -1,1 +1,1 @@
-Une application de bureau à distance open source, l'alternative open source à TeamViewer.
+iDesk, bureau à distance et transfert de fichiers en open source

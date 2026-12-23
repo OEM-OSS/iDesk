@@ -45,20 +45,13 @@ pub(crate) fn current_update_arch() -> &'static str {
 }
 
 pub(crate) fn current_update_format(update_msi: bool) -> &'static str {
-    #[cfg(any(
-        not(target_os = "windows"),
-        all(target_os = "windows", not(feature = "flutter"))
-    ))]
+    #[cfg(not(target_os = "windows"))]
     let _ = update_msi;
-    #[cfg(all(target_os = "windows", feature = "flutter"))]
+    #[cfg(target_os = "windows")]
     {
         if update_msi {
             return "msi";
         }
-        "exe"
-    }
-    #[cfg(all(target_os = "windows", not(feature = "flutter")))]
-    {
         "exe"
     }
     #[cfg(target_os = "macos")]
@@ -104,11 +97,14 @@ pub(super) fn verified_update_artifact_from_release_page_url(
     update_url: &str,
     query: &UpdateArtifactQuery<'_>,
 ) -> ResultType<VerifiedUpdateArtifact> {
+    if !crate::update_metadata::online_updates_enabled() {
+        bail!("Online updates are disabled for this build");
+    }
     let release_id = release_id_from_update_url(update_url)?;
     let display_version = display_version_from_release_id(&release_id)?;
     let expected_artifact_url_prefix =
-        format!("https://github.com/rustdesk/rustdesk/releases/download/{release_id}/");
-    let metadata_url = format!("{expected_artifact_url_prefix}rustdesk-update.json");
+        format!("https://github.com/OEM-OSS/iDesk/releases/download/{release_id}/");
+    let metadata_url = format!("{expected_artifact_url_prefix}idesk-update.json");
     let signature_url = format!("{metadata_url}.sig");
     let metadata_bytes = fetch_update_sidecar_bytes(&metadata_url)?;
     let signature_bytes = fetch_update_sidecar_bytes(&signature_url)?;
@@ -177,8 +173,8 @@ pub fn get_update_download_file_from_url(url: &str) -> Option<PathBuf> {
     let tag = segments.next()?;
     let filename = segments.next()?;
 
-    if owner != "rustdesk"
-        || repo != "rustdesk"
+    if owner != "OEM-OSS"
+        || repo != "iDesk"
         || releases != "releases"
         || download != "download"
         || tag.is_empty()
@@ -211,32 +207,40 @@ fn is_plain_update_filename(filename: &str) -> bool {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn update_format_follows_installation_method() {
+        assert_eq!(current_update_format(true), "msi");
+        assert_eq!(current_update_format(false), "exe");
+    }
+
     #[test]
     fn update_download_file_accepts_expected_github_asset_urls() {
         let file = get_update_download_file_from_url(
-            "https://github.com/rustdesk/rustdesk/releases/download/1.4.0/rustdesk-1.4.0-x86_64.dmg",
+            "https://github.com/OEM-OSS/iDesk/releases/download/1.4.0/idesk-1.4.0-x86_64.dmg",
         )
         .expect("valid GitHub release asset URL");
 
         assert_eq!(
             file.file_name().and_then(|name| name.to_str()),
-            Some("rustdesk-1.4.0-x86_64.dmg")
+            Some("idesk-1.4.0-x86_64.dmg")
         );
     }
 
     #[test]
     fn update_download_file_rejects_untrusted_or_malformed_urls() {
         for url in [
-            "http://github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe",
-            "https://example.com/rustdesk.exe",
-            "https://github.com/other/project/releases/download/1/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/nested/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/C:rustdesk.exe",
-            "https://user@github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe",
-            "https://github.com:443/rustdesk/rustdesk/releases/download/1/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe?download=1",
-            "https://github.com/rustdesk/rustdesk/releases/download/1/rustdesk.exe#download",
+            "http://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe",
+            "https://example.com/idesk.exe",
+            "https://github.com/idesk/idesk/releases/download/1/idesk.exe",
+            "https://github.com/other/project/releases/download/1/idesk.exe",
+            "https://github.com/OEM-OSS/iDesk/releases/download/1/",
+            "https://github.com/OEM-OSS/iDesk/releases/download/1/nested/idesk.exe",
+            "https://github.com/OEM-OSS/iDesk/releases/download/1/C:idesk.exe",
+            "https://user@github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe",
+            "https://github.com:443/OEM-OSS/iDesk/releases/download/1/idesk.exe",
+            "https://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe?download=1",
+            "https://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe#download",
             "not a url",
         ] {
             assert!(get_update_download_file_from_url(url).is_none(), "{url}");

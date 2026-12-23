@@ -3,12 +3,9 @@ use base::config::keys::{self, *};
 use hbb_common::password_security;
 use hbb_common::{
     allow_err,
-    bytes::Bytes,
-    config::{self, Config, LocalConfig, PeerConfig, CONNECT_TIMEOUT, RENDEZVOUS_PORT},
+    config::{self, Config, LocalConfig, PeerConfig},
     directories_next,
-    futures::future::join_all,
     log,
-    rendezvous_proto::*,
     tokio,
 };
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -29,8 +26,6 @@ use crate::common::SOFTWARE_UPDATE_URL;
 use crate::hbbs_http::account;
 #[cfg(not(any(target_os = "ios")))]
 use crate::ipc;
-
-type Message = RendezvousMessage;
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 pub type Children = Arc<Mutex<(bool, HashMap<(String, String), Child>)>>;
@@ -86,7 +81,7 @@ lazy_static::lazy_static! {
     pub static ref IS_FILE_TRANSFER_ENABLED: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
 }
 
-const INIT_ASYNC_JOB_STATUS: &str = " ";
+pub const ID_CHANGE_DISABLED: &str = "Changing the local device ID is disabled.";
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 #[inline]
@@ -167,6 +162,8 @@ pub fn refresh_options() {
     {
         *OPTIONS.lock().unwrap() = Config::get_options();
     }
+    // --config and --option can exit immediately after this call.
+    reconcile_account_inner(true);
 }
 
 #[inline]
@@ -255,6 +252,29 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
+    match key.as_str() {
+        "account-session" | "account-profile" => {
+            if let Ok((scope, token, user)) = serde_json::from_str::<(String, String, String)>(&value)
+            {
+                if scope == account_scope() {
+                    if key == "account-profile" {
+                        LocalConfig::update_account_user(&scope, &token, user);
+                    } else {
+                        LocalConfig::save_account(scope, token, user);
+                    }
+                }
+            }
+            return;
+        }
+        "access_token" => {
+            if value.is_empty() {
+                let _ = LocalConfig::clear_other_account("");
+            }
+            return;
+        }
+        "account-scope" | "user_info" => return,
+        _ => {}
+    }
     #[cfg(windows)]
     if key == keys::OPTION_ALLOW_UNICODE_INPUT {
         crate::keyboard::client::set_unicode_input_enabled(value == "Y");
@@ -429,16 +449,18 @@ pub fn set_options(m: HashMap<String, String>) {
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        if !crate::trusted_devices::config::changes_authentication(&m) {
-            *OPTIONS.lock().unwrap() = m.clone();
-            hbb_common::allow_err!(ipc::set_options(m));
-            return Ok(());
-        }
-        ipc::set_options(m.clone())?;
+        let server_update = ipc::changes_server(&m);
+        ipc::set_options_with_ack(m.clone(), server_update)?;
         *OPTIONS.lock().unwrap() = m;
+        if server_update || option_synced() {
+            reconcile_account();
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    crate::trusted_devices::config::set_options(m)?;
+    {
+        crate::trusted_devices::config::set_options(m)?;
+        reconcile_account();
+    }
     Ok(())
 }
 
@@ -498,6 +520,12 @@ pub fn set_option(key: String, value: String) {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        if ipc::is_server_option(&key) {
+            if ipc::try_set_option(&key, &value).is_ok() {
+                refresh_options();
+            }
+            return;
+        }
         let mut options = OPTIONS.lock().unwrap();
         if value.is_empty() {
             options.remove(&key);
@@ -510,6 +538,7 @@ pub fn set_option(key: String, value: String) {
     {
         let _nat = crate::CheckTestNatType::new();
         Config::set_option(key, value);
+        reconcile_account();
     }
 }
 
@@ -609,15 +638,72 @@ pub fn set_share_rdp(_enable: bool) {
     crate::platform::windows::set_share_rdp(_enable);
 }
 
+// Quick packages can have identical version names. Use the build date only
+// to break ties. An older release repacked today is still an older release.
+#[cfg(any(windows, test))]
+fn compare_install_builds(
+    installed: (&str, &str),
+    package: (&str, &str),
+) -> Option<std::cmp::Ordering> {
+    fn version(value: &str) -> Option<[u32; 4]> {
+        // The EXE installer writes the optional "-N" patch as ".N".
+        let mut parts = value.split(['.', '-']);
+        let result = [
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next()?.parse().ok()?,
+            parts.next().unwrap_or("0").parse().ok()?,
+        ];
+        parts.next().is_none().then_some(result)
+    }
+
+    let order = version(installed.0)?.cmp(&version(package.0)?);
+    if !order.is_eq() {
+        return Some(order);
+    }
+    let date = |s: &str| chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").ok();
+    Some(date(installed.1)?.cmp(&date(package.1)?))
+}
+
+/// Installed EXE relative to this build. An unknown version is not an upgrade signal.
+#[cfg(windows)]
+pub(crate) fn installed_build_order() -> Option<std::cmp::Ordering> {
+    use crate::platform::windows::get_reg;
+    compare_install_builds(
+        (&get_reg("DisplayVersion"), &get_reg("BuildDate")),
+        (crate::VERSION, crate::BUILD_DATE),
+    )
+}
+
 #[inline]
 pub fn is_installed_lower_version() -> bool {
     #[cfg(not(windows))]
     return false;
     #[cfg(windows)]
     {
-        let b = crate::platform::windows::get_reg("BuildDate");
-        return crate::BUILD_DATE.cmp(&b).is_gt();
+        // Both the home card and portable launch open the EXE installer only.
+        matches!(crate::platform::windows::is_msi_installed(), Ok(false))
+            && installed_build_order() == Some(std::cmp::Ordering::Less)
     }
+}
+
+#[test]
+fn exe_upgrade_requires_a_newer_release_or_build() {
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    let old = ("1.5.5", "2026-12-22 12:00");
+    let new = ("1.5.5", "2026-12-22 12:01");
+    assert_eq!(compare_install_builds(old, new), Some(Less));
+    assert_eq!(compare_install_builds(new, old), Some(Greater));
+    assert_eq!(compare_install_builds(new, new), Some(Equal));
+    assert_eq!(compare_install_builds(("1.5.10", old.1), new), Some(Greater));
+    assert_eq!(compare_install_builds(new, ("1.5.6", old.1)), Some(Less));
+    assert_eq!(
+        compare_install_builds(("1.5.5.1", new.1), ("1.5.5-1", new.1)),
+        Some(Equal)
+    );
+    assert_eq!(compare_install_builds(("", ""), new), None);
+    assert_eq!(compare_install_builds(("1.5.5", ""), new), None);
+    assert_eq!(compare_install_builds(("1.5.5", "invalid"), new), None);
 }
 
 #[inline]
@@ -891,24 +977,11 @@ pub fn get_uuid() -> String {
     crate::encode64(hbb_common::get_uuid())
 }
 
-#[inline]
-pub fn get_init_async_job_status() -> String {
-    INIT_ASYNC_JOB_STATUS.to_string()
-}
-
-#[inline]
-pub fn reset_async_job_status() {
-    *ASYNC_JOB_STATUS.lock().unwrap() = get_init_async_job_status();
-}
-
+// Older Flutter frontends may still call this ABI and poll the job result.
+// Fail immediately without touching the identity or the rendezvous server.
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
-#[inline]
-pub fn change_id(id: String) {
-    reset_async_job_status();
-    let old_id = get_id();
-    std::thread::spawn(move || {
-        change_id_shared(id, old_id);
-    });
+pub fn change_id(_id: String) {
+    *ASYNC_JOB_STATUS.lock().unwrap() = ID_CHANGE_DISABLED.to_owned();
 }
 
 #[inline]
@@ -1103,12 +1176,154 @@ pub fn video_save_directory(root: bool) -> String {
     Default::default()
 }
 
-#[inline]
+// Read the two endpoints from one settings snapshot. A CLI or service
+// update may arrive between any two individual option reads.
+pub(crate) fn account_destination() -> (String, String) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let options = OPTIONS.lock().unwrap();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let options = Config::get_options();
+    let api = options.get(OPTION_API_SERVER).cloned().unwrap_or_default();
+    let custom = options
+        .get(OPTION_CUSTOM_RENDEZVOUS_SERVER)
+        .cloned()
+        .unwrap_or_default();
+    drop(options);
+    resolve_account_destination(api, custom)
+}
+
+fn resolve_account_destination(api: String, custom: String) -> (String, String) {
+    let api = crate::get_api_server(api, custom.clone());
+    let host = crate::get_custom_rendezvous_server(custom);
+    let host = if host.is_empty() {
+        config::RENDEZVOUS_SERVERS[0]
+    } else {
+        &host
+    };
+    let host = hbb_common::socket_client::check_port(host, config::RENDEZVOUS_PORT);
+    (api, host.to_ascii_lowercase())
+}
+
 pub fn get_api_server() -> String {
-    crate::get_api_server(
-        get_option("api-server"),
-        get_option("custom-rendezvous-server"),
-    )
+    account_destination().0
+}
+
+fn scope_for(api: &str, id: &str) -> String {
+    if api.is_empty() {
+        return String::new();
+    }
+    serde_json::json!([api, id]).to_string()
+}
+
+pub(crate) fn account_scope() -> String {
+    let (api, id) = account_destination();
+    scope_for(&api, &id)
+}
+
+// The rendezvous socket is chosen by the service, which can switch
+// destinations before the UI receives its next options notification.
+pub(crate) fn account_token_matches(server: &str, token: &str) -> bool {
+    let (api, id) = account_destination();
+    !token.is_empty()
+        && !api.is_empty()
+        && id.eq_ignore_ascii_case(&hbb_common::socket_client::check_port(
+            server,
+            config::RENDEZVOUS_PORT,
+        ))
+        && LocalConfig::account_option(&scope_for(&api, &id), "access_token") == token
+}
+
+pub(crate) fn reconcile_account() {
+    reconcile_account_inner(false);
+}
+
+fn reconcile_account_inner(wait_for_logout: bool) {
+    let Some((issuer, token)) = LocalConfig::clear_other_account(&account_scope()) else {
+        return;
+    };
+    #[cfg(feature = "flutter")]
+    {
+        let _ = crate::flutter::push_global_event(
+            crate::flutter::APP_TYPE_MAIN,
+            r#"{"name":"account_invalidated"}"#.to_owned(),
+        );
+    }
+    if token.is_empty() {
+        return;
+    }
+    let Some(url) = previous_logout_url(&issuer) else {
+        return;
+    };
+    // The status listener runs on Tokio. Keep blocking I/O off its executor.
+    if let Ok(worker) = std::thread::Builder::new().spawn(move || {
+        if logout_previous_account(url, token).is_err() {
+            log::warn!("Could not revoke the previous server session");
+        }
+    }) {
+        if wait_for_logout {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn previous_logout_url(issuer: &str) -> Option<url::Url> {
+    // Older, unscoped credentials cannot safely be sent to any server.
+    let (api, id) = serde_json::from_str::<(String, String)>(issuer).ok()?;
+    let mut url = url::Url::parse(&api).ok()?;
+    if id.is_empty()
+        || !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(["api", "logout"]);
+    Some(url)
+}
+
+fn logout_previous_account(url: url::Url, token: String) -> hbb_common::ResultType<()> {
+    // Never redirect credentials or fall back to the newly selected ID
+    // server's TCP proxy. Network failure cannot undo local invalidation.
+    let mut builder = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        builder = builder.use_preconfigured_tls(hbb_common::verifier::client_config(false)?);
+    }
+    if let Some(conf) = Config::get_socks() {
+        let address = if conf.proxy.contains("://") {
+            conf.proxy
+        } else {
+            format!("socks5://{}", conf.proxy)
+        };
+        let mut proxy = reqwest::Proxy::all(address)?;
+        if !conf.username.is_empty() && !conf.password.is_empty() {
+            proxy = proxy.basic_auth(&conf.username, &conf.password);
+        }
+        builder = builder.proxy(proxy);
+    }
+    let response = builder
+        .build()?
+        .post(url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "id": Config::get_id(),
+            "uuid": crate::encode64(hbb_common::get_uuid()),
+        }))
+        .send()?;
+    if !response.status().is_success() {
+        hbb_common::bail!("Logout was not confirmed");
+    }
+    Ok(())
 }
 
 pub enum DeployResult {
@@ -1137,6 +1352,9 @@ impl DeployResult {
 }
 
 pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
+    if new_id.is_some() {
+        return DeployResult::Error(ID_CHANGE_DISABLED.to_owned());
+    }
     if Config::no_register_device() {
         return DeployResult::Error("Cannot deploy an unregistrable device!".to_owned());
     }
@@ -1148,11 +1366,13 @@ pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
     let local_id = Config::get_id();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let local_id = ipc::get_id();
-    let id_to_deploy = new_id.clone().unwrap_or_else(|| local_id.clone());
+    if local_id.is_empty() {
+        return DeployResult::InvalidInput;
+    }
     let uuid = crate::encode64(hbb_common::get_uuid());
     let pk = crate::encode64(Config::get_key_pair().1);
     let body = serde_json::json!({
-        "id": id_to_deploy,
+        "id": local_id,
         "uuid": uuid,
         "pk": pk,
     });
@@ -1165,22 +1385,6 @@ pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
     let parsed: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     match parsed["result"].as_str().unwrap_or("") {
         "OK" => {
-            if let Some(new_id) = new_id {
-                if new_id != local_id {
-                    #[cfg(any(target_os = "android", target_os = "ios"))]
-                    {
-                        Config::set_key_confirmed(false);
-                        Config::set_id(&new_id);
-                    }
-                    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                    if let Err(err) = ipc::set_config("id", new_id) {
-                        return DeployResult::Error(format!(
-                            "Failed to persist deployed id locally: {}",
-                            err
-                        ));
-                    }
-                }
-            }
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             if let Err(err) = ipc::notify_deployed() {
                 log::warn!("Failed to notify deployed state: {}", err);
@@ -1196,7 +1400,7 @@ pub fn deploy_device(token: String, new_id: Option<String>) -> DeployResult {
         }
         "NOT_ENABLED" => DeployResult::NotEnabled,
         "INVALID_INPUT" => DeployResult::InvalidInput,
-        "ID_TAKEN" => DeployResult::IdTaken(id_to_deploy),
+        "ID_TAKEN" => DeployResult::IdTaken(local_id),
         _ => {
             if text.is_empty() {
                 DeployResult::Error("Unknown response.".to_owned())
@@ -1345,7 +1549,9 @@ fn check_connect_status(reconnect: bool) -> mpsc::UnboundedSender<ipc::Data> {
 
 #[cfg(feature = "flutter")]
 pub fn account_auth(op: String, id: String, uuid: String, remember_me: bool) {
-    account::OidcSession::account_auth(get_api_server(), op, id, uuid, remember_me);
+    let (api, host) = account_destination();
+    let scope = scope_for(&api, &host);
+    account::OidcSession::account_auth(api, scope, op, id, uuid, remember_me);
 }
 
 #[cfg(feature = "flutter")]
@@ -1413,7 +1619,7 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
 
     loop {
         if let Ok(mut c) = ipc::connect(1000, "").await {
-            let mut timer = crate::rustdesk_interval(time::interval(time::Duration::from_secs(1)));
+            let mut timer = crate::idesk_interval(time::interval(time::Duration::from_secs(1)));
             loop {
                 tokio::select! {
                     res = c.next() => {
@@ -1431,8 +1637,27 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                 UI_STATUS.lock().unwrap().mouse_time = v;
                             }
                             Ok(Some(ipc::Data::Options(Some(v)))) => {
-                                *OPTIONS.lock().unwrap() = v;
-                                *OPTION_SYNCED.lock().unwrap() = true;
+                                let first = !option_synced();
+                                let changed = {
+                                    let mut options = OPTIONS.lock().unwrap();
+                                    let changed = *options != v;
+                                    if (first || changed) && !crate::common::is_server_running() {
+                                        ipc::cache_ipc_options(v.clone());
+                                    }
+                                    *options = v;
+                                    changed
+                                };
+                                if changed || first {
+                                    reconcile_account();
+                                }
+                                if first {
+                                    *OPTION_SYNCED.lock().unwrap() = true;
+                                    #[cfg(feature = "flutter")]
+                                    let _ = crate::flutter::push_global_event(
+                                        crate::flutter::APP_TYPE_MAIN,
+                                        r#"{"name":"account_ready"}"#.to_owned(),
+                                    );
+                                }
                             }
                             Ok(Some(ipc::Data::Config((name, Some(value))))) => {
                                 if name == "id" {
@@ -1544,138 +1769,6 @@ pub(crate) async fn send_to_cm(data: &ipc::Data) {
     }
 }
 
-const INVALID_FORMAT: &'static str = "Invalid format";
-const UNKNOWN_ERROR: &'static str = "Unknown error";
-
-#[inline]
-#[tokio::main(flavor = "current_thread")]
-pub async fn change_id_shared(id: String, old_id: String) -> String {
-    let res = change_id_shared_(id, old_id).await.to_owned();
-    *ASYNC_JOB_STATUS.lock().unwrap() = res.clone();
-    res
-}
-
-pub async fn change_id_shared_(id: String, old_id: String) -> &'static str {
-    if !hbb_common::is_valid_custom_id(&id) {
-        log::debug!(
-            "debugging invalid id: \"{id}\", len: {}, base64: \"{}\"",
-            id.len(),
-            crate::encode64(&id)
-        );
-        let bom = id.trim_start_matches('\u{FEFF}');
-        log::debug!("bom: {}", hbb_common::is_valid_custom_id(&bom));
-        return INVALID_FORMAT;
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let uuid = Bytes::from(
-        hbb_common::machine_uid::get()
-            .unwrap_or("".to_owned())
-            .as_bytes()
-            .to_vec(),
-    );
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let uuid = Bytes::from(hbb_common::get_uuid());
-
-    if uuid.is_empty() {
-        log::error!("Failed to change id, uuid is_empty");
-        return UNKNOWN_ERROR;
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let rendezvous_servers = crate::ipc::get_rendezvous_servers(1_000).await;
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    let rendezvous_servers = Config::get_rendezvous_servers();
-
-    let mut futs = Vec::new();
-    let err: Arc<Mutex<&str>> = Default::default();
-    for rendezvous_server in rendezvous_servers {
-        let err = err.clone();
-        let id = id.to_owned();
-        let uuid = uuid.clone();
-        let old_id = old_id.clone();
-        futs.push(tokio::spawn(async move {
-            let tmp = check_id(rendezvous_server, old_id, id, uuid).await;
-            if !tmp.is_empty() {
-                *err.lock().unwrap() = tmp;
-            }
-        }));
-    }
-    join_all(futs).await;
-    let err = *err.lock().unwrap();
-    if err.is_empty() {
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        crate::ipc::set_config_async("id", id.to_owned()).await.ok();
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            Config::set_key_confirmed(false);
-            Config::set_id(&id);
-        }
-    }
-    err
-}
-
-async fn check_id(
-    rendezvous_server: String,
-    old_id: String,
-    id: String,
-    uuid: Bytes,
-) -> &'static str {
-    if let Ok(mut socket) = hbb_common::socket_client::connect_tcp(
-        crate::check_port(rendezvous_server, RENDEZVOUS_PORT),
-        CONNECT_TIMEOUT,
-    )
-    .await
-    {
-        let mut msg_out = Message::new();
-        msg_out.set_register_pk(RegisterPk {
-            old_id,
-            id,
-            uuid,
-            ..Default::default()
-        });
-        let mut ok = false;
-        if socket.send(&msg_out).await.is_ok() {
-            if let Some(msg_in) =
-                crate::common::get_next_nonkeyexchange_msg(&mut socket, None).await
-            {
-                match msg_in.union {
-                    Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
-                        match rpr.result.enum_value() {
-                            Ok(register_pk_response::Result::OK) => {
-                                ok = true;
-                            }
-                            Ok(register_pk_response::Result::ID_EXISTS) => {
-                                return "Not available";
-                            }
-                            Ok(register_pk_response::Result::TOO_FREQUENT) => {
-                                return "Too frequent";
-                            }
-                            Ok(register_pk_response::Result::NOT_SUPPORT) => {
-                                return "server_not_support";
-                            }
-                            Ok(register_pk_response::Result::SERVER_ERROR) => {
-                                return "Server error";
-                            }
-                            Ok(register_pk_response::Result::INVALID_ID_FORMAT) => {
-                                return INVALID_FORMAT;
-                            }
-                            _ => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        if !ok {
-            return UNKNOWN_ERROR;
-        }
-    } else {
-        return "Failed to connect to rendezvous server";
-    }
-    ""
-}
-
 // if it's relay id, return id processed, otherwise return original id
 pub fn handle_relay_id(id: &str) -> &str {
     if id.ends_with(r"\r") || id.ends_with(r"/r") {
@@ -1703,8 +1796,10 @@ pub fn generate2fa() -> String {
 
 pub fn verify2fa(code: String) -> bool {
     let res = crate::auth_2fa::verify2fa(code);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if res {
-        refresh_options();
+        // A 2FA refresh is not an authoritative server switch.
+        *OPTIONS.lock().unwrap() = Config::get_options();
     }
     res
 }
@@ -1774,6 +1869,49 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::validate_windows_service_video_save_directory;
+
+    #[test]
+    fn account_scope_follows_the_effective_api_and_id_server() {
+        let scope = |api: &str, custom: &str| {
+            let (api, id) = super::resolve_account_destination(api.into(), custom.into());
+            super::scope_for(&api, &id)
+        };
+        let original = scope("https://api.invalid", "id.invalid");
+        assert_eq!(original, scope("https://api.invalid/", "ID.INVALID:21116"));
+        assert_ne!(original, scope("https://other.invalid", "id.invalid"));
+        assert_ne!(original, scope("https://api.invalid", "id.invalid:31116"));
+        assert_ne!(original, scope("https://api.invalid", "other.invalid"));
+        assert_ne!(scope("", "first.invalid"), scope("", "second.invalid"));
+        assert!(super::scope_for("", "id.invalid").is_empty());
+    }
+
+    #[test]
+    fn logout_uses_only_the_saved_issuer() {
+        let issuer = super::scope_for("https://old.invalid:4443/prefix/", "id.invalid");
+        assert_eq!(
+            super::previous_logout_url(&issuer).unwrap().as_str(),
+            "https://old.invalid:4443/prefix/api/logout"
+        );
+        for api in ["", "file:///x", "https://u:p@old.invalid", "https://old.invalid/?x=y"] {
+            assert!(super::previous_logout_url(&super::scope_for(api, "id.invalid")).is_none());
+        }
+        assert!(super::previous_logout_url("unscoped").is_none());
+    }
+
+    #[test]
+    fn deployment_rejects_a_requested_id_before_authentication() {
+        for id in ["", "1234567890", "workstation"] {
+            let result = super::deploy_device(String::new(), Some(id.to_owned()));
+            assert_eq!(result.message(), super::ID_CHANGE_DISABLED);
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
+    #[test]
+    fn legacy_change_id_call_finishes_with_an_error() {
+        super::change_id("workstation".to_owned());
+        assert_eq!(super::get_async_job_status(), super::ID_CHANGE_DISABLED);
+    }
 
     #[test]
     fn validate_service_video_save_directory() {

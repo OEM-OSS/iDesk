@@ -12,13 +12,13 @@ const disable_installation = handler.is_disable_installation();
 const disable_account = handler.is_disable_account();
 const disable_settings = handler.is_disable_settings();
 const is_custom_client = handler.is_custom_client();
+const online_updates_enabled = handler.get_builtin_option("idesk-online-updates") == "Y";
 const disable_ab = handler.is_disable_ab();
 const hide_server_settings = handler.get_builtin_option("hide-server-settings") == "Y";
 const hide_proxy_settings = handler.get_builtin_option("hide-proxy-settings") == "Y";
 const hide_websocket_settings = handler.get_builtin_option("hide-websocket-settings") == "Y";
 const hide_stop_service = handler.get_builtin_option("hide-stop-service") == "Y";
 const disable_change_permanent_password = handler.get_builtin_option("disable-change-permanent-password") == "Y";
-const disable_change_id = handler.get_builtin_option("disable-change-id") == "Y";
 
 // html min-width, min-height not working on mac, below works for all
 // Sciter applies Windows DPI scaling to these minimum dimensions.
@@ -34,7 +34,6 @@ var connect_status = tmp[0];
 var service_stopped = handler.get_option("stop-service") == "Y";
 var disable_udp = handler.get_option("disable-udp") == "Y";
 var using_public_server = handler.using_public_server();
-var software_update_url = "";
 var key_confirmed = tmp[1];
 var system_error = "";
 
@@ -85,7 +84,7 @@ class ConnectStatus: Reactor.Component {
         } else if (connect_status == 0) {
             return translate('connecting_status');
         }
-        if (!handler.using_public_server()) return translate('Ready');
+        if (disable_settings || hide_server_settings || !handler.using_public_server()) return translate('Ready');
         return <span>{translate("Ready")}, <span .link #setup-server>{translate("setup_server_tip")}</span></span>;
     }
 
@@ -94,7 +93,7 @@ class ConnectStatus: Reactor.Component {
     }
 
     event click $(#setup-server) () {
-        handler.open_url("https://rustdesk.com/blog/id-relay-set/");
+        if (!disable_settings && !hide_server_settings) open_custom_server_dialog();
     }
 }
 
@@ -411,11 +410,10 @@ function open_custom_server_dialog() {
                         return;
                     }
                 }
-                configOptions["custom-rendezvous-server"] = id;
-                configOptions["relay-server"] = relay;
-                configOptions["api-server"] = api;
-                configOptions["key"] = key;
-                handler.set_options(configOptions);
+                if (!handler.set_server_config(id, relay, api, key)) {
+                    if (typeof show_progress === 'function') show_progress(false, translate("Invalid server configuration"));
+                    return;
+                }
                 if (typeof show_progress === 'function') show_progress(-1);
             }, 260, get_msgbox_width());
 }
@@ -539,15 +537,14 @@ class MyIdMenu: Reactor.Component {
                 {!disable_settings && is_win && handler.is_installed() ? <ShareRdp /> : ""}
                 {!disable_settings && <DirectServer />}
                 {!disable_settings && false && handler.using_public_server() && <li #allow-always-relay><span>{svg_checkmark}</span>{translate('Always connect via relay')}</li>}
-                {!disable_change_id && handler.is_ok_change_id() ? <div .separator /> : ""}
+                {!disable_account ? <div .separator /> : ""}
                 {!disable_account && (accountLabel ?
                 <li #logout>{translate('Logout')} ({accountLabel})</li> :
                 <li #login>{translate('Login')}</li>)}
-                {!disable_change_id && !disable_settings && handler.is_ok_change_id() && key_confirmed && connect_status > 0 ? <li #change-id>{translate('Change ID')}</li> : ""}
                 <div .separator />
                 <li #allow-darktheme><span>{svg_checkmark}</span>{translate('Dark Theme')}</li>
                 <Languages />
-                {disable_installation ? "" : <li #allow-auto-update><span>{svg_checkmark}</span>{translate('Auto update')}</li>} 
+                {online_updates_enabled && !disable_installation ? <li #allow-auto-update><span>{svg_checkmark}</span>{translate('Auto update')}</li> : ""}
                 <li #about>{translate('About')} {" "}{handler.get_app_name()}</li>
             </menu>
         </popup>;
@@ -600,19 +597,10 @@ class MyIdMenu: Reactor.Component {
     function showAbout() {
         var name = handler.get_app_name();
         msgbox("custom-nocancel-nook-hasclose", translate("About") + " " + name, "<div style='line-height: 2em'> \
-            <div>Version: " + handler.get_version() + " \
-            <div>Fingerprint: " + handler.get_fingerprint() + " \
-            <div .link .custom-event url='https://rustdesk.com/privacy.html'>" + translate("Privacy Statement") + "</div> \
-            <div .link .custom-event url='https://rustdesk.com'>" + translate("Website") + "</div> \
-	    <div style='background: #2c8cff; color: white; padding: 1em; margin-top: 1em;'>Copyright &copy; 2026 Purslane Tech Pte. Ltd.\
-            <br />" + handler.get_license() + " \
-            <p style='font-weight: bold'>" + translate("Slogan_tip") + "</p>\
-            </div>\
-        </div>", "", function(el) {
-            if (el && el.attributes) {
-                handler.open_url(el.attributes['url']);
-            };
-        }, 400, get_msgbox_width());
+            <div>Version: " + handler.get_version() + "</div> \
+            <div>Fingerprint: " + handler.get_fingerprint() + "</div> \
+            <div style='background: #2c8cff; color: white; padding: 1em; margin-top: 1em;'>iDesk" + handler.get_license() + "</div>\
+        </div>", "", null, 400, get_msgbox_width());
     }
 
     event click $(menu#config-options>li) (_, me) {
@@ -633,31 +621,6 @@ class MyIdMenu: Reactor.Component {
             handler.set_option("disable-udp", handler.get_option("disable-udp") == "Y" ? "N" : "Y");
         } else if (me.id == "stop-service") {
             handler.set_option("stop-service", service_stopped ? default_option_no : "Y");
-        } else if (me.id == "change-id") {
-            var id_label_width = incoming_only ? "50px" : "100px";
-            var input_width = incoming_only ? (incoming_only_width - 20) + "px" : "250px";
-            msgbox("custom-id", translate("Change ID"), "<div .form .set-password> \
-            <div>" + translate('id_change_tip') + " </div> \
-            <div><span style='width: " + id_label_width + "; display:inline-block'>ID: </span><input|text .outline-focus style='width: " + input_width + "' name='id' /></div> \
-            </div> \
-            ", "", function(res=null, show_progress) {
-                if (!res) return;
-                show_progress();
-                var id = (res.id || "").trim();
-                if (!id) return;
-                if (id == my_id) return;
-                handler.change_id(id);
-                function check_status() {
-                    var status = handler.get_async_job_status();
-                    if (status == " ") self.timer(0.1s, check_status);
-                    else {
-                        if (status) show_progress(false, translate(status));
-                        else show_progress(-1);
-                    }
-                }
-                check_status();
-                return " ";
-            }, msgbox_default_height, get_msgbox_width());
         } else if (me.id == "allow-darktheme") {
             updateTheme();
         } else if (me.id == "about") {
@@ -685,7 +648,7 @@ function editDirectAccessPort() {
     var p0 = handler.get_option('direct-access-port');
     var greyStyle = is_opt_fixed ? grey_text_style : "";
     var port = p0 ? <input|text style={greyStyle} name='port' value={p0} disabled={is_opt_fixed ? "true" : "false"} /> :
-                    <input|text style={greyStyle} name='port' novalue={21118} disabled={is_opt_fixed ? "true" : "false"} />;
+                    <input|text style={greyStyle} name='port' novalue={21218} disabled={is_opt_fixed ? "true" : "false"} />;
     var type_str = is_opt_fixed ? "custom-direct-access-port-nook" : "custom-direct-access-port";
     msgbox(type_str, translate('Direct IP Access Settings'), <div .form .set-password>
             <div><span style={"width: 60px;" + greyStyle}>{translate('Port')}:</span>{port}</div>
@@ -717,7 +680,7 @@ class App: Reactor.Component
             <div .app>
                     <div .left-pane style={incoming_only ? "width:*" : ""}>
                     <div>
-                        {is_custom_client && handler.get_builtin_option("hide-powered-by-me") != "Y" ? <div .link #powered-by style="opacity:0.5;font-size:0.8em;text-decoration:underline">{translate('powered_by_me')}</div> : ""}
+                        {is_custom_client && handler.get_builtin_option("hide-powered-by-me") != "Y" ? <div style="opacity:0.5;font-size:0.8em">{translate('powered_by_me')}</div> : ""}
                         <div .title style="flow:horizontal; position:relative; height:1.6em; line-height:1.6em">
                             <span>{translate('Your Desktop')}</span>
                             {outgoing_only ? <span .link #open-settings style="position:absolute; right:0; bottom:0; transform:scale(0.6); transform-origin:right bottom; opacity:0.85">{svg_menu}</span> : ""}
@@ -731,8 +694,7 @@ class App: Reactor.Component
                         {!outgoing_only && <PasswordArea />}
                     </div>
                     {(!is_win || handler.is_installed() || disable_installation) ? "" : <InstallMe />}
-                    {software_update_url && !disable_installation && !show_install_daemon ? <UpdateMe /> : ""}
-                    {!show_install_daemon && is_win && handler.is_installed() && !software_update_url && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
+                    {!show_install_daemon && is_win && handler.is_installed() && handler.is_installed_lower_version() && !disable_installation ? <UpgradeMe /> : ""}
                     {is_can_screen_recording ? "": <CanScreenRecording />}
                     {is_can_screen_recording && !handler.is_process_trusted(false) ? <TrustMe /> : ""}
                     {(is_win ? show_install_daemon : !service_stopped && is_can_screen_recording && handler.is_process_trusted(false) && handler.is_installed() && !handler.is_installed_daemon(false)) ? <InstallDaemon /> : ""}
@@ -823,49 +785,6 @@ class UpgradeMe: Reactor.Component {
     }
 }
 
-class UpdateMe: Reactor.Component {
-    function render() {
-        var update_or_download = "download"; // !is_win ? "download" : "update";
-        return <div .install-me>
-            <div>{translate('Status')}</div>
-            <div>There is a newer version of {handler.get_app_name()} ({handler.get_new_version()}) available.</div>
-            {is_custom_client
-                ? <div style="font-size: 1em; font-weight: normal; text-align: left; padding-top: 1em;">{translate('Enable \"Auto update\" or contact your administrator for the latest version.')}</div>
-                : <div #install-me.link>{translate('Click to ' + update_or_download)}</div>}
-            <div #download-percent style="display:hidden; padding-top: 1em;" />
-        </div>;
-    }
-
-    event click $(#install-me) {
-        handler.open_url("https://rustdesk.com/download");
-        return;
-        if (!is_win) {
-            handler.open_url("https://rustdesk.com");
-            return;
-        }
-        var url = software_update_url + '.' + handler.get_software_ext();
-        var path = handler.get_software_store_path();
-        var onsuccess = function(md5) {
-            $(#download-percent).content(translate("Installing ..."));
-            handler.update_me(path);
-        };
-        var onerror = function(err) {
-            msgbox("custom-error", "Download Error", "Failed to download"); 
-        };
-        var onprogress = function(loaded, total) {
-            if (!total) total = 5 * 1024 * 1024;
-            var el = $(#download-percent);
-            el.style.set{display: "block"};
-            el.content("Downloading %" + (loaded * 100 / total));
-        };
-        stdout.println("Downloading " + url + " to " + path);
-        download(
-            url,
-            self.url(path),
-            onsuccess, onerror, onprogress);
-    }
-}
-
 class SystemError: Reactor.Component {
     function render() {
         return <div .install-me>
@@ -890,7 +809,7 @@ class TrustMe: Reactor.Component {
     }
     
     event click $(#help-me) {
-        handler.open_url(translate("doc_mac_permission"));
+        msgbox("custom-nocancel", translate("Permissions"), translate("config_acc") + "<br />" + translate("config_screen") + "<br />" + translate("config_input"));
     }
 }
 
@@ -910,7 +829,7 @@ class CanScreenRecording: Reactor.Component {
     }
     
     event click $(#help-me) {
-        handler.open_url(translate("doc_mac_permission"));
+        msgbox("custom-nocancel", translate("Permissions"), translate("config_acc") + "<br />" + translate("config_screen") + "<br />" + translate("config_input"));
     }
 }
 
@@ -942,7 +861,7 @@ class FixWayland: Reactor.Component {
     }
 
     event click $(#help-me) {
-        handler.open_url(translate("doc_fix_wayland"));
+        msgbox("custom-nocancel", translate("Help"), translate("wayland_experiment_tip"));
     }
 }
 
@@ -956,7 +875,7 @@ class ModifyDefaultLogin: Reactor.Component {
     }
 
     event click $(#help-me) {
-        handler.open_url(translate("doc_fix_wayland"));
+        msgbox("custom-nocancel", translate("Help"), translate("wayland_experiment_tip"));
     }
 }
 
@@ -1349,10 +1268,6 @@ event change $(#msgbox input[name='confirmation']) {
 
 $(body).content(<div style="size:*"><App /><div #msgbox /></div>);
 
-event click $(#powered-by) {
-    handler.open_url("https://rustdesk.com");
-}
-
 event click $(#open-settings) (_, me) {
     showSettings();
 }
@@ -1423,7 +1338,14 @@ function showSettings() {
 
 function checkConnectStatus() {
     handler.check_mouse_time(); // trigger connection status updater
+    var accountScope = handler.get_local_option("account-scope");
     self.timer(1s, function() {
+        var currentScope = handler.get_local_option("account-scope");
+        if (accountScope != currentScope) {
+            accountScope = currentScope;
+            resetAb();
+            myIdMenu.update();
+        }
         var tmp = handler.get_option("stop-service") == "Y";
         if (tmp != service_stopped) {
             service_stopped = tmp;
@@ -1451,11 +1373,6 @@ function checkConnectStatus() {
         tmp = handler.get_error();
         if (system_error != tmp) {
             system_error = tmp;
-            app.update();
-        }
-        tmp = handler.get_software_update_url();
-        if (tmp != software_update_url) {
-            software_update_url = tmp;
             app.update();
         }
         if (handler.recent_sessions_updated()) {
@@ -1510,7 +1427,7 @@ function check_if_overlay() {
 
 checkConnectStatus();
 
-function set_local_user_info(user) {
+function set_local_user_info(user, scope, token) {
     var user_info = {name: user.name};
     if (user.display_name) {
         user_info.display_name = user.display_name;
@@ -1521,7 +1438,8 @@ function set_local_user_info(user) {
     if (user.status) {
         user_info.status = user.status;
     }
-    handler.set_local_option("user_info", JSON.stringify(user_info));
+    if (scope != handler.get_local_option("account-scope")) return;
+    handler.set_local_option("account-session", JSON.stringify([scope, token, JSON.stringify(user_info)]));
 }
 
 function login() {
@@ -1544,6 +1462,7 @@ function login() {
             return " ";
         }
         abLoading = true;
+        var scope = handler.get_local_option("account-scope");
         var url = handler.get_api_server();
         httpRequest(url + "/api/login", #post, {username: name, password: pass, id: my_id, uuid: handler.get_uuid(), type: 'account', deviceInfo: getDeviceInfo()}, function(data) {
             if (data.error) {
@@ -1555,25 +1474,24 @@ function login() {
             if (data.type == 'email_check') {
                 abLoading = false;
                 show_progress(-1);
-                on_2fa_check(data);
+                on_2fa_check(data, scope);
                 return;
             }
-            handler.set_local_option("access_token", data.access_token);
-            set_local_user_info(data.user);
+            set_local_user_info(data.user, scope, data.access_token);
             show_progress(-1);
             myIdMenu.update();
             getAb();
         }, function(err, status) {
             abLoading = false;
             err = translate(err);
-            if (url.indexOf('rustdesk') < 0) err = url + ', ' + err;
+            if (url.indexOf('idesk') < 0) err = url + ', ' + err;
             show_progress(false, err);
         });
         return " ";
       }, msgbox_default_height, get_msgbox_width());
 }
 
-function on_2fa_check(last_msg) {
+function on_2fa_check(last_msg, scope) {
     const isEmailCheck = !last_msg.tfa_type || last_msg.tfa_type == 'email_check';
     const secret = last_msg.secret;
     const emailHint = last_msg.user.email;
@@ -1593,6 +1511,11 @@ function on_2fa_check(last_msg) {
             }
             abLoading = true;
             var url = handler.get_api_server();
+            if (scope != handler.get_local_option("account-scope")) {
+                abLoading = false;
+                show_progress(false, translate("Invalid server configuration"));
+                return " ";
+            }
             const loginData = {
                 username: last_msg.user.name,
                 id: my_id,
@@ -1610,8 +1533,7 @@ function on_2fa_check(last_msg) {
                         show_progress(false, data.error);
                         return;
                     }
-                    handler.set_local_option("access_token", data.access_token);
-                    set_local_user_info(data.user);
+                    set_local_user_info(data.user, scope, data.access_token);
                     show_progress(-1);
                     myIdMenu.update();
                     getAb();
@@ -1619,7 +1541,7 @@ function on_2fa_check(last_msg) {
                 function(err, status) {
                     abLoading = false;
                     err = translate(err);
-                    if (url.indexOf('rustdesk') < 0) err = url + ', ' + err;
+                    if (url.indexOf('idesk') < 0) err = url + ', ' + err;
                     show_progress(false, err);
                 }
             );
@@ -1651,6 +1573,7 @@ function logout() {
 }
 
 function refreshCurrentUser() {
+    var scope = handler.get_local_option("account-scope");
     var token = handler.get_local_option("access_token");
     if (!token) { return; }
     abLoading = true;
@@ -1665,10 +1588,11 @@ function refreshCurrentUser() {
             return;
         }
 	if (!handler.verify_login(data.verifier, token)) {
-          handleAbError("Please update your self-hosting server Pro to latest version");
+          handleAbError(translate("Login Error"));
           return;
         }
-        set_local_user_info(data);
+        if (token != handler.get_local_option("access_token")) return;
+        set_local_user_info(data, scope, token);
         myIdMenu.update();
         getAb();
     }, function(err, status) {

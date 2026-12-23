@@ -21,10 +21,18 @@ const REQUESTING_ACCOUNT_AUTH: &str = "Requesting account auth";
 const WAITING_ACCOUNT_AUTH: &str = "Waiting account auth";
 const LOGIN_ACCOUNT_AUTH: &str = "Login account auth";
 
-#[derive(Deserialize, Clone, Debug)]
+#[derive(Deserialize, Clone)]
 pub struct OidcAuthUrl {
     code: String,
     url: Url,
+}
+
+impl OidcAuthUrl {
+    // Only pass web links to the system browser. Other schemes can start
+    // native handlers or access files without a browser prompt.
+    fn is_web_login(&self) -> bool {
+        self.url.has_host() && matches!(self.url.scheme(), "http" | "https")
+    }
 }
 
 #[derive(Debug, Deserialize, Serialize, Default, Clone)]
@@ -248,19 +256,20 @@ impl OidcSession {
 
     fn auth_task(
         api_server: String,
+        scope: String,
         op: String,
         id: String,
         uuid: String,
         remember_me: bool,
         auth_attempt: u64,
     ) {
+        log::info!("Requesting OIDC authorization");
         let auth_request_res = Self::auth(&api_server, &op, &id, &uuid);
-        log::info!("Request oidc auth result: {:?}", &auth_request_res);
         if !Self::auth_attempt_is_current(auth_attempt) {
             return;
         }
         let code_url = match auth_request_res {
-            Ok(HbbHttpResponse::<_>::Data(code_url)) => code_url,
+            Ok(HbbHttpResponse::Data(code_url)) if code_url.is_web_login() => code_url,
             Ok(HbbHttpResponse::<_>::Error(err)) => {
                 Self::set_state_if_current(auth_attempt, REQUESTING_ACCOUNT_AUTH, err);
                 return;
@@ -301,23 +310,22 @@ impl OidcSession {
                     if !session.is_current_auth_attempt(auth_attempt) {
                         return;
                     }
-                    if auth_body.r#type == "access_token" {
-                        if remember_me {
-                            LocalConfig::set_option(
-                                "access_token".to_owned(),
-                                auth_body.access_token.clone(),
-                            );
-                            LocalConfig::set_option(
-                                "user_info".to_owned(),
-                                serde_json::json!({
-                                    "name": auth_body.user.name,
-                                    "display_name": auth_body.user.display_name,
-                                    "avatar": auth_body.user.avatar,
-                                    "status": auth_body.user.status
-                                })
-                                .to_string(),
-                            );
-                        }
+                    if scope.is_empty() || scope != crate::ui_interface::account_scope() {
+                        session.set_state(WAITING_ACCOUNT_AUTH, "Server changed".to_owned());
+                        return;
+                    }
+                    if auth_body.r#type == "access_token" && remember_me {
+                        LocalConfig::save_account(
+                            scope,
+                            auth_body.access_token.clone(),
+                            serde_json::json!({
+                                "name": auth_body.user.name,
+                                "display_name": auth_body.user.display_name,
+                                "avatar": auth_body.user.avatar,
+                                "status": auth_body.user.status
+                            })
+                            .to_string(),
+                        );
                     }
                     session.set_state(LOGIN_ACCOUNT_AUTH, "".to_owned());
                     session.auth_body = Some(auth_body);
@@ -331,12 +339,20 @@ impl OidcSession {
                         return;
                     }
                 }
-                Ok(_) => {
-                    // ignore
+                // Raw transport errors can include the authorization code.
+                Err(err) if !err.is::<serde_json::Error>() => {
+                    hbb_common::throttled_log!(
+                        crate::common::API_LOG_INTERVAL,
+                        warn,
+                        "OIDC polling failed (request failed), retrying"
+                    );
                 }
-                Err(err) => {
-                    log::trace!("Failed query oidc {}", err);
-                    // ignore
+                Err(_) | Ok(HbbHttpResponse::ErrorFormat | HbbHttpResponse::DataTypeFormat) => {
+                    hbb_common::throttled_log!(
+                        crate::common::API_LOG_INTERVAL,
+                        warn,
+                        "OIDC polling failed (invalid response), retrying"
+                    );
                 }
             }
             Self::sleep(QUERY_INTERVAL_SECS);
@@ -361,6 +377,7 @@ impl OidcSession {
 
     pub fn account_auth(
         api_server: String,
+        scope: String,
         op: String,
         id: String,
         uuid: String,
@@ -376,7 +393,7 @@ impl OidcSession {
             session.before_task();
         }
         std::thread::spawn(move || {
-            Self::auth_task(api_server, op, id, uuid, remember_me, auth_attempt);
+            Self::auth_task(api_server, scope, op, id, uuid, remember_me, auth_attempt);
             OIDC_SESSION.write().unwrap().after_task();
         });
     }
@@ -396,5 +413,27 @@ impl OidcSession {
 
     pub fn get_result() -> AuthResult {
         OIDC_SESSION.read().unwrap().get_result_()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oidc_login_accepts_only_web_urls() {
+        for (url, allowed) in [
+            ("https://idp.example.test/authorize", true),
+            ("http://localhost:8080/login", true),
+            ("file://example.test/shared/login", false),
+            ("idesk://connect", false),
+            ("mailto:user@example.test", false),
+        ] {
+            let response = OidcAuthUrl {
+                code: String::new(),
+                url: Url::parse(url).unwrap(),
+            };
+            assert_eq!(response.is_web_login(), allowed, "{url}");
+        }
     }
 }

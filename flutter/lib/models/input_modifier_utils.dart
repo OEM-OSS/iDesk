@@ -1,3 +1,5 @@
+import 'dart:typed_data';
+
 import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
@@ -67,7 +69,26 @@ String terminalPastePayload(String text, {required bool bracketedPasteMode}) {
   if (!bracketedPasteMode) {
     return text;
   }
-  return '\x1B[200~$text\x1B[201~';
+  return '\x1B[200~${stripBracketedPasteMarkers(text)}\x1B[201~';
+}
+
+/// Drop nested paste markers, including a marker formed by removing another
+/// one. Keep the output as a stack so deeply nested input takes one pass.
+String stripBracketedPasteMarkers(String text) {
+  const start = '\x1B[200~', end = '\x1B[201~';
+  if (!text.contains('\x1B[')) return text;
+
+  final out = Uint16List(text.length);
+  var length = 0;
+  for (final unit in text.codeUnits) {
+    out[length++] = unit;
+    if (unit != 0x7e || length < start.length) continue;
+    final tail = String.fromCharCodes(out, length - start.length, length);
+    if (tail == start || tail == end) {
+      length -= start.length;
+    }
+  }
+  return String.fromCharCodes(out, 0, length);
 }
 
 /// Returns whether one-shot Ctrl/Alt may transform and consume this input.

@@ -1,9 +1,5 @@
-# Politica de Securitate
+# Raportarea unei vulnerabilități în iDesk
 
-## Raportarea unei Vulnerabilități
+Dacă raportarea privată este activată, selectați **Report a vulnerability** în fila [Security](https://github.com/OEM-OSS/iDesk/security) a acestui depozit. În caz contrar, cereți echipei iDesk o modalitate de contact privată înainte de a comunica detalii.
 
-Acordăm o mare importanță securității proiectului. Încurajăm toți utilizatorii să ne raporteze orice vulnerabilități pe care le descoperă.  
-Dacă găsești o vulnerabilitate de securitate în proiectul RustDesk, te rugăm să o raportezi responsabil trimițând un e-mail la info@rustdesk.com.
-
-În acest moment, nu avem un program de recompense pentru descoperirea de bug-uri. Suntem o echipă mică care încearcă să rezolve o problemă mare.  
-Te rugăm să raportezi orice vulnerabilitate în mod responsabil, astfel încât să putem continua să construim o aplicație sigură pentru întreaga comunitate.
+Nu publicați informații sensibile în sesizări, cereri de integrare sau comentarii publice. În raportul privat, precizați versiunea, platforma afectată și impactul problemei. Eliminați parolele, cheile, tokenurile și datele personale din fișierele atașate.

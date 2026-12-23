@@ -1,5 +1,5 @@
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/mobile/pages/file_manager_page.dart';
+import 'package:idesk/mobile/pages/file_manager_page.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 void main() {

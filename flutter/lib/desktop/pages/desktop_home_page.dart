@@ -5,19 +5,20 @@ import 'dart:convert';
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/common/widgets/animated_rotation_widget.dart';
-import 'package:flutter_hbb/common/widgets/custom_password.dart';
-import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/desktop/pages/connection_page.dart';
-import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
-import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
-import 'package:flutter_hbb/desktop/widgets/update_progress.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
-import 'package:flutter_hbb/models/server_model.dart';
-import 'package:flutter_hbb/models/state_model.dart';
-import 'package:flutter_hbb/utils/multi_window_manager.dart';
-import 'package:flutter_hbb/utils/platform_channel.dart';
+import 'package:idesk/common.dart';
+import 'package:idesk/common/widgets/animated_rotation_widget.dart';
+import 'package:idesk/common/widgets/custom_password.dart';
+import 'package:idesk/common/widgets/local_documents.dart';
+import 'package:idesk/consts.dart';
+import 'package:idesk/desktop/pages/connection_page.dart';
+import 'package:idesk/desktop/pages/desktop_setting_page.dart';
+import 'package:idesk/desktop/pages/desktop_tab_page.dart';
+import 'package:idesk/desktop/widgets/update_progress.dart';
+import 'package:idesk/models/platform_model.dart';
+import 'package:idesk/models/server_model.dart';
+import 'package:idesk/models/state_model.dart';
+import 'package:idesk/utils/multi_window_manager.dart';
+import 'package:idesk/utils/platform_channel.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
 import 'package:url_launcher/url_launcher.dart';
@@ -435,35 +436,22 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         !mainGetBoolOptionSync(kOptionStopService) &&
         !bind.mainIsInstalledDaemon(prompt: false)) {
       return buildInstallCard("", "install_daemon_tip", "Install", () async {
-        await rustDeskWinManager.closeAllSubWindows();
+        await iDeskWinManager.closeAllSubWindows();
         await start_service(true);
       });
     }
-    if (!bind.isCustomClient() &&
+    if (onlineUpdatesEnabled &&
         updateUrl.isNotEmpty &&
         !isCardClosed &&
-        bind.mainUriPrefixSync().contains('rustdesk')) {
-      final isToUpdate = (isWindows || isMacOS) && bind.mainIsInstalled();
-      String btnText = isToUpdate ? 'Update' : 'Download';
-      GestureTapCallback onPressed = () async {
-        final Uri url = Uri.parse('https://rustdesk.com/download');
-        await launchUrl(url);
-      };
-      if (isToUpdate) {
-        onPressed = () {
-          handleUpdate(updateUrl);
-        };
-      }
+        (isWindows || isMacOS) &&
+        bind.mainIsInstalled() &&
+        bind.mainUriPrefixSync() == 'idesk://') {
       return buildInstallCard(
           "Status",
           "${translate("new-version-of-{${bind.mainGetAppNameSync()}}-tip")} (${bind.mainGetNewVersion()}).",
-          btnText,
-          onPressed,
-          closeButton: true,
-          help: isToUpdate ? 'Changelog' : null,
-          link: isToUpdate
-              ? 'https://github.com/rustdesk/rustdesk/releases/tag/${bind.mainGetNewVersion()}'
-              : null);
+          'Update',
+          () => handleUpdate(updateUrl),
+          closeButton: true);
     }
     if (systemError.isNotEmpty) {
       return buildInstallCard("", systemError, "", () {});
@@ -474,14 +462,14 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         return buildInstallCard(
             "", bind.isOutgoingOnly() ? "" : "install_tip", "Install",
             () async {
-          await rustDeskWinManager.closeAllSubWindows();
+          await iDeskWinManager.closeAllSubWindows();
           bind.mainGotoInstall();
         });
       } else if (bind.mainIsInstalledLowerVersion()) {
         return buildInstallCard(
             "Status", "Your installation is lower version.", "Click to upgrade",
             () async {
-          await rustDeskWinManager.closeAllSubWindows();
+          await iDeskWinManager.closeAllSubWindows();
           bind.mainUpdateMe();
         });
       }
@@ -496,19 +484,19 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           launchUrl(Uri.parse(
               'x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture'));
           watchIsCanScreenRecording = true;
-        }, help: 'Help', link: translate("doc_mac_permission"));
+        }, help: IDeskDocument.mac);
       } else if (!isOutgoingOnly && !bind.mainIsProcessTrusted(prompt: false)) {
         return buildInstallCard("Permissions", "config_acc", "Configure",
             () async {
           bind.mainIsProcessTrusted(prompt: true);
           watchIsProcessTrust = true;
-        }, help: 'Help', link: translate("doc_mac_permission"));
+        }, help: IDeskDocument.mac);
       } else if (!bind.mainIsCanInputMonitoring(prompt: false)) {
         return buildInstallCard("Permissions", "config_input", "Configure",
             () async {
           bind.mainIsCanInputMonitoring(prompt: true);
           watchIsInputMonitoring = true;
-        }, help: 'Help', link: translate("doc_mac_permission"));
+        }, help: IDeskDocument.mac);
       } else if (!isOutgoingOnly &&
           !svcStopped.value &&
           bind.mainIsInstalled() &&
@@ -548,23 +536,18 @@ class _DesktopHomePageState extends State<DesktopHomePage>
             setState(() {});
           },
               marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
-              help: 'Help',
-              link: currentIsWayland
-                  ? 'https://rustdesk.com/docs/en/client/linux/#x11-required'
-                  : 'https://rustdesk.com/docs/en/client/linux/#login-screen'));
+              help: IDeskDocument.linux));
         }
       } else if (bind.mainCurrentIsWayland()) {
         LinuxCards.add(buildInstallCard(
             "Warning", "wayland_experiment_tip", "", () async {},
             marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
-            help: 'Help',
-            link: 'https://rustdesk.com/docs/en/client/linux/#x11-required'));
+            help: IDeskDocument.linux));
       } else if (bind.mainIsLoginWayland()) {
         LinuxCards.add(buildInstallCard("Warning",
             "Login screen using Wayland is not supported", "", () async {},
             marginTop: LinuxCards.isEmpty ? 20.0 : 5.0,
-            help: 'Help',
-            link: 'https://rustdesk.com/docs/en/client/linux/#login-screen'));
+            help: IDeskDocument.linux));
       }
       if (LinuxCards.isNotEmpty) {
         return Column(
@@ -595,8 +578,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
   Widget buildInstallCard(String title, String content, String btnText,
       GestureTapCallback onPressed,
       {double marginTop = 20.0,
-      String? help,
-      String? link,
+      IDeskDocument? help,
       bool? closeButton,
       String? closeOption}) {
     if (bind.mainGetBuildinOption(key: kOptionHideHelpCards) == 'Y' &&
@@ -683,10 +665,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
                           ? <Widget>[
                               Center(
                                   child: InkWell(
-                                      onTap: () async =>
-                                          await launchUrl(Uri.parse(link!)),
+                                      onTap: () => help.show(),
                                       child: Text(
-                                        translate(help),
+                                        translate('Help'),
                                         style: TextStyle(
                                             decoration:
                                                 TextDecoration.underline,
@@ -745,7 +726,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           watchIsInputMonitoring = false;
           // Do not notify for now.
           // Monitoring may not take effect until the process is restarted.
-          // rustDeskWinManager.call(
+          // iDeskWinManager.call(
           //     WindowType.RemoteDesktop, kWindowDisableGrabKeyboard, '');
           setState(() {});
         }
@@ -766,7 +747,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       }
     });
     Get.put<RxBool>(svcStopped, tag: 'stop-service');
-    rustDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
+    iDeskWinManager.registerActiveWindowListener(onActiveWindowChanged);
 
     screenToMap(window_size.Screen screen) => {
           'frame': {
@@ -792,10 +773,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       return false;
     }
 
-    rustDeskWinManager.setMethodHandler((call, fromWindowId) async {
+    iDeskWinManager.setMethodHandler((call, fromWindowId) async {
       if (!isChattyMethod(call.method)) {
-        debugPrint(
-          "[Main] call ${call.method} with args ${call.arguments} from window $fromWindowId");
+        debugPrint("[Main] call ${call.method} from window $fromWindowId");
       }
       if (call.method == kWindowMainWindowOnTop) {
         windowOnTop(null);
@@ -807,9 +787,9 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       } else if (call.method == kWindowActionRebuild) {
         reloadCurrentWindow();
       } else if (call.method == kWindowEventShow) {
-        await rustDeskWinManager.registerActiveWindow(call.arguments["id"]);
+        await iDeskWinManager.registerActiveWindow(call.arguments["id"]);
       } else if (call.method == kWindowEventHide) {
-        await rustDeskWinManager.unregisterActiveWindow(call.arguments['id']);
+        await iDeskWinManager.unregisterActiveWindow(call.arguments['id']);
       } else if (call.method == kWindowConnect) {
         await connectMainDesktop(
           call.arguments['id'],
@@ -833,16 +813,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         try {
           windowId = int.parse(args[0]);
         } catch (e) {
-          debugPrint("Failed to parse window id '${call.arguments}': $e");
+          debugPrint("Failed to parse window id (${e.runtimeType})");
         }
         WindowType? windowType;
         try {
           windowType = WindowType.values.byName(args[3]);
         } catch (e) {
-          debugPrint("Failed to parse window type '${call.arguments}': $e");
+          debugPrint("Failed to parse window type (${e.runtimeType})");
         }
         if (windowId != null && windowType != null) {
-          await rustDeskWinManager.moveTabToNewWindow(
+          await iDeskWinManager.moveTabToNewWindow(
               windowId, args[1], args[2], windowType);
         }
       } else if (call.method == kWindowEventOpenMonitorSession) {
@@ -853,13 +833,13 @@ class _DesktopHomePageState extends State<DesktopHomePage>
         final displayCount = args['display_count'] as int;
         final windowType = args['window_type'] as int;
         final screenRect = parseParamScreenRect(args);
-        await rustDeskWinManager.openMonitorSession(
+        await iDeskWinManager.openMonitorSession(
             windowId, peerId, display, displayCount, screenRect, windowType);
       } else if (call.method == kWindowEventRemoteWindowCoords) {
         final windowId = int.tryParse(call.arguments);
         if (windowId != null) {
           return jsonEncode(
-              await rustDeskWinManager.getOtherRemoteWindowCoords(windowId));
+              await iDeskWinManager.getOtherRemoteWindowCoords(windowId));
         }
       }
     });

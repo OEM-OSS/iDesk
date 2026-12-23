@@ -30,7 +30,6 @@ void showDeployPromptDialog() {
 void showDeployDialog() {
   gFFI.dialogManager.dismissByTag(_deployDialogTag);
   final tokenController = TextEditingController();
-  final idController = TextEditingController();
   var errorText = "";
   var isInProgress = false;
   gFFI.dialogManager.show((setState, close, context) {
@@ -49,8 +48,7 @@ void showDeployDialog() {
       });
       String res;
       try {
-        res = await bind.mainDeployDevice(
-            token: token, id: idController.text.trim());
+        res = await bind.mainDeployDevice(token: token, id: '');
       } catch (e) {
         setState(() {
           errorText = translate(e.toString());
@@ -82,11 +80,6 @@ void showDeployDialog() {
             enableSuggestions: false,
             autocorrect: false,
             autofocus: true,
-          ).workaroundFreezeLinuxMint(),
-          TextField(
-            controller: idController,
-            decoration:
-                InputDecoration(labelText: translate("Custom ID (optional)")),
           ).workaroundFreezeLinuxMint(),
           if (errorText.isNotEmpty)
             Align(

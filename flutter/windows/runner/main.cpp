@@ -6,16 +6,17 @@
 
 #include <algorithm>
 #include <iostream>
+#include <string>
 
 #include "win32_desktop.h"
 #include "flutter_window.h"
 #include "utils.h"
 #include "service_control.h"
 
-typedef char** (*FUNC_RUSTDESK_CORE_MAIN)(int*);
-typedef void (*FUNC_RUSTDESK_FREE_ARGS)( char**, int);
-typedef int (*FUNC_RUSTDESK_GET_APP_NAME)(wchar_t*, int);
-typedef int (*FUNC_RUSTDESK_IS_DISABLE_INSTALLATION)();
+typedef char** (*FUNC_IDESK_CORE_MAIN)(int*);
+typedef void (*FUNC_IDESK_FREE_ARGS)( char**, int);
+typedef int (*FUNC_IDESK_GET_APP_NAME)(wchar_t*, int);
+typedef int (*FUNC_IDESK_IS_DISABLE_INSTALLATION)();
 /// Note: `--server`, `--service` are already handled in [core_main.rs].
 const std::vector<std::string> parameters_white_list = {"--install", "--cm"};
 
@@ -27,21 +28,35 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (auto result = service_control::HandleCommand(command_line)) {
     return static_cast<int>(*result);
   }
-  HINSTANCE hInstance = LoadLibraryA("librustdesk.dll");
+  // Resolve the core next to the extracted runner, never via the working directory.
+  wchar_t module[32768];
+  const DWORD length = GetModuleFileNameW(nullptr, module, ARRAYSIZE(module));
+  if (!length || length >= ARRAYSIZE(module)) return EXIT_FAILURE;
+  std::wstring core(module, length);
+  const auto last = core.find_last_of(L"\\/");
+  if (last == std::wstring::npos) return EXIT_FAILURE;
+  core.resize(last + 1);
+  core += L"libidesk.dll";
+  HINSTANCE hInstance = LoadLibraryExW(core.c_str(), nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  // Older Windows 7 installations without KB2533623 lack the search flags.
+  if (!hInstance && GetLastError() == ERROR_INVALID_PARAMETER && SetDllDirectoryW(L"")) {
+    hInstance = LoadLibraryExW(core.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  }
   if (!hInstance)
   {
-    std::cout << "Failed to load librustdesk.dll." << std::endl;
+    std::cout << "Failed to load libidesk.dll." << std::endl;
     return EXIT_FAILURE;
   }
-  FUNC_RUSTDESK_CORE_MAIN rustdesk_core_main =
-      (FUNC_RUSTDESK_CORE_MAIN)GetProcAddress(hInstance, "rustdesk_core_main_args");
-  if (!rustdesk_core_main)
+  FUNC_IDESK_CORE_MAIN idesk_core_main =
+      (FUNC_IDESK_CORE_MAIN)GetProcAddress(hInstance, "idesk_core_main_args");
+  if (!idesk_core_main)
   {
-    std::cout << "Failed to get rustdesk_core_main." << std::endl;
+    std::cout << "Failed to get idesk_core_main." << std::endl;
     return EXIT_FAILURE;
   }
-  FUNC_RUSTDESK_FREE_ARGS free_c_args =
-      (FUNC_RUSTDESK_FREE_ARGS)GetProcAddress(hInstance, "free_c_args");
+  FUNC_IDESK_FREE_ARGS free_c_args =
+      (FUNC_IDESK_FREE_ARGS)GetProcAddress(hInstance, "free_c_args");
   if (!free_c_args)
   {
     std::cout << "Failed to get free_c_args." << std::endl;
@@ -55,22 +70,25 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   }
 
   int args_len = 0;
-  char** c_args = rustdesk_core_main(&args_len);
+  char** c_args = idesk_core_main(&args_len);
   if (!c_args)
   {
     std::string args_str = "";
     for (const auto& argument : command_line_arguments) {
       args_str += (argument + " ");
     }
-    // std::cout << "RustDesk [" << args_str << "], core returns false, exiting without launching Flutter app." << std::endl;
+    // std::cout << "iDesk [" << args_str << "], core returns false, exiting without launching Flutter app." << std::endl;
     return EXIT_SUCCESS;
   }
   std::vector<std::string> rust_args(c_args, c_args + args_len);
   free_c_args(c_args, args_len);
-  FUNC_RUSTDESK_IS_DISABLE_INSTALLATION rustdesk_is_disable_installation =
-      (FUNC_RUSTDESK_IS_DISABLE_INSTALLATION)GetProcAddress(hInstance, "rustdesk_is_disable_installation");
+  // Rust can select the installation page for a newer portable build.
+  // Apply that decision before forwarding launches to the existing window.
+  command_line_arguments.insert(command_line_arguments.end(), rust_args.begin(), rust_args.end());
+  FUNC_IDESK_IS_DISABLE_INSTALLATION idesk_is_disable_installation =
+      (FUNC_IDESK_IS_DISABLE_INSTALLATION)GetProcAddress(hInstance, "idesk_is_disable_installation");
   bool is_disable_installation =
-      rustdesk_is_disable_installation && rustdesk_is_disable_installation() != 0;
+      idesk_is_disable_installation && idesk_is_disable_installation() != 0;
   const auto installParam = std::string("--install");
   // Flutter reads the original process command line, not only rust_args, so
   // remove the `--install` injected by the portable wrapper here as well. This
@@ -84,11 +102,11 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
         command_line_arguments.end());
   }
 
-  std::wstring app_name = L"RustDesk";
-  FUNC_RUSTDESK_GET_APP_NAME get_rustdesk_app_name = (FUNC_RUSTDESK_GET_APP_NAME)GetProcAddress(hInstance, "get_rustdesk_app_name");
-  if (get_rustdesk_app_name) {
+  std::wstring app_name = L"iDesk";
+  FUNC_IDESK_GET_APP_NAME get_idesk_app_name = (FUNC_IDESK_GET_APP_NAME)GetProcAddress(hInstance, "get_idesk_app_name");
+  if (get_idesk_app_name) {
     wchar_t app_name_buffer[512] = {0};
-    if (get_rustdesk_app_name(app_name_buffer, 512) == 0) {
+    if (get_idesk_app_name(app_name_buffer, 512) == 0) {
       app_name = std::wstring(app_name_buffer);
     }
   }
@@ -109,7 +127,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     if (!allow_multiple_instances) {
       if (!command_line_arguments.empty()) {
         // The process launched by the browser owns the foreground permission.
-        // Transfer it to the existing RustDesk process before dispatching the
+        // Transfer it to the existing iDesk process before dispatching the
         // URI so that it can bring an existing session to the foreground.
         DWORD pid = 0;
         ::GetWindowThreadProcessId(hwnd, &pid);
@@ -151,7 +169,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
     is_install_page = true;
   }
 
-  command_line_arguments.insert(command_line_arguments.end(), rust_args.begin(), rust_args.end());
   project.set_dart_entrypoint_arguments(std::move(command_line_arguments));
 
   FlutterWindow window(project);

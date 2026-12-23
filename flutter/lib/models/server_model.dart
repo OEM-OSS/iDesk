@@ -2,11 +2,11 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/main.dart';
-import 'package:flutter_hbb/mobile/pages/settings_page.dart';
-import 'package:flutter_hbb/models/chat_model.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:idesk/consts.dart';
+import 'package:idesk/main.dart';
+import 'package:idesk/mobile/pages/settings_page.dart';
+import 'package:idesk/models/chat_model.dart';
+import 'package:idesk/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'package:window_manager/window_manager.dart';
 
@@ -502,7 +502,7 @@ class ServerModel with ChangeNotifier {
     try {
       clientsJson = jsonDecode(res);
     } catch (e) {
-      debugPrint("Failed to decode clientsJson: '$res', error $e");
+      debugPrint("Failed to decode clientsJson (${e.runtimeType})");
       return;
     }
 
@@ -516,7 +516,7 @@ class ServerModel with ChangeNotifier {
         _clients.add(client);
         _addTab(client);
       } catch (e) {
-        debugPrint("Failed to decode clientJson '$clientJson', error $e");
+        debugPrint("Failed to decode clientJson (${e.runtimeType})");
       }
     }
     if (desktopType == DesktopType.cm) {
@@ -574,7 +574,7 @@ class ServerModel with ChangeNotifier {
       if (isAndroid && !client.authorized) showLoginDialog(client);
       if (isAndroid) androidUpdatekeepScreenOn();
     } catch (e) {
-      debugPrint("Failed to call loginRequest,error:$e");
+      debugPrint("Failed to call loginRequest (${e.runtimeType})");
     }
   }
 
@@ -602,13 +602,7 @@ class ServerModel with ChangeNotifier {
   void showLoginDialog(Client client) {
     showClientDialog(
       client,
-      client.isFileTransfer
-          ? "Transfer file"
-          : client.isViewCamera
-              ? "View camera"
-              : client.isTerminal
-                  ? "Terminal"
-                  : "Share screen",
+      client.connectionLabel,
       'Do you accept?',
       'android_new_connection_tip',
       () => sendLoginResponse(client, false),
@@ -648,7 +642,7 @@ class ServerModel with ChangeNotifier {
       return CustomAlertDialog(
         title:
             Row(mainAxisAlignment: MainAxisAlignment.spaceBetween, children: [
-          Text(translate(title)),
+          Flexible(child: Text(translate(title))),
           IconButton(onPressed: close, icon: const Icon(Icons.close))
         ]),
         content: Column(
@@ -687,7 +681,9 @@ class ServerModel with ChangeNotifier {
   void sendLoginResponse(Client client, bool res) async {
     if (res) {
       bind.cmLoginRes(connId: client.id, res: res);
-      if (!client.isFileTransfer && !client.isTerminal) {
+      if (!client.isFileTransfer &&
+          !client.isTerminal &&
+          client.portForward.isEmpty) {
         parent.target?.invokeMethod("start_capture");
       }
       parent.target?.invokeMethod("cancel_notification", client.id);
@@ -884,6 +880,14 @@ class Client {
     data['incoming_voice_call'] = incomingVoiceCall;
     return data;
   }
+
+  String get connectionLabel => switch (type_()) {
+        ClientType.file => "Transfer file",
+        ClientType.camera => "View camera",
+        ClientType.terminal => "Terminal",
+        ClientType.portForward => "TCP tunneling",
+        ClientType.remote => "Share screen",
+      };
 
   ClientType type_() {
     if (isFileTransfer) {

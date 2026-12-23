@@ -8,8 +8,6 @@ use base::config::keys;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use base::platform::register_breakdown_handler;
 use hbb_common::{config, log};
-#[cfg(windows)]
-use tauri_winrt_notification::{Duration, Sound, Toast};
 
 #[macro_export]
 macro_rules! my_println{
@@ -34,6 +32,34 @@ fn finish_macos_update(result: hbb_common::ResultType<()>) -> Option<CoreMainAct
         Ok(()) => None,
         Err(err) => Some(CoreMainAction::ExitFailure(err)),
     }
+}
+
+// Only restrict commands that select this device's own ID. Remote peers may
+// still have custom IDs, including during a cross-server connection.
+fn requests_custom_device_id(args: &[String]) -> bool {
+    match args.first().map(String::as_str) {
+        Some("--deploy") => args
+            .iter()
+            .skip(1)
+            .any(|arg| arg == "--id" || arg.starts_with("--id=")),
+        Some(command) => command == "--set-id" || command.starts_with("--set-id="),
+        None => false,
+    }
+}
+
+#[test]
+fn reject_local_id_overrides_without_restricting_peers() {
+    let rejected = |args: &[&str]| {
+        requests_custom_device_id(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+    };
+    assert!(rejected(&["--set-id", "workstation"]));
+    assert!(rejected(&["--set-id=1234567890"]));
+    assert!(rejected(&["--deploy", "--id", "workstation", "--token", "test"]));
+    assert!(rejected(&["--deploy", "--token", "test", "--id"]));
+    assert!(rejected(&["--deploy", "--id=1234567890"]));
+    assert!(!rejected(&["--deploy", "--token", "test"]));
+    assert!(!rejected(&["--get-id"]));
+    assert!(!rejected(&["--connect", "workstation"]));
 }
 
 /// shared by flutter and sciter main function
@@ -105,6 +131,10 @@ pub fn core_main() -> Option<CoreMainAction> {
         }
         i += 1;
     }
+    if requests_custom_device_id(&args) {
+        eprintln!("{}", crate::ui_interface::ID_CHANGE_DISABLED);
+        std::process::exit(5);
+    }
     #[cfg(any(target_os = "linux", target_os = "windows"))]
     if args.is_empty() {
         #[cfg(target_os = "linux")]
@@ -146,6 +176,17 @@ pub fn core_main() -> Option<CoreMainAction> {
         return core_main_invoke_new_connection(std::env::args()).map(CoreMainAction::StartUi);
     }
     let click_setup = cfg!(windows) && args.is_empty() && crate::common::is_setup(&arg_exe);
+    // Only a bare launch from the portable wrapper may offer an upgrade.
+    // Count the original argv: flags such as --quick_support and --no-server
+    // have already been removed from args. Keep these and URI launches intact.
+    #[cfg(all(windows, feature = "flutter"))]
+    let click_setup = click_setup
+        || (i == 1
+            && !config::is_disable_installation()
+            && std::env::var_os(crate::common::PORTABLE_APPNAME_RUNTIME_ENV_KEY).is_some()
+            && crate::platform::is_installed()
+            && !crate::platform::is_cur_exe_the_installed()
+            && crate::ui_interface::is_installed_lower_version());
     if click_setup && !config::is_disable_installation() {
         args.push("--install".to_owned());
         flutter_args.push("--install".to_string());
@@ -248,7 +289,10 @@ pub fn core_main() -> Option<CoreMainAction> {
             use crate::platform;
             if args[0] == "--uninstall" {
                 if let Err(err) = platform::uninstall_me(true) {
-                    log::error!("Failed to uninstall: {}", err);
+                    platform::show_install_notification(&translate(
+                        "Uninstall failed. Close any apps using iDesk files and try again.".to_owned(),
+                    ));
+                    return Some(CoreMainAction::ExitFailure(err));
                 }
                 return None;
             } else if args[0] == "--update" {
@@ -274,13 +318,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                         }
                     },
                 };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&translate(text))
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
+                platform::show_install_notification(&translate(text));
                 return None;
             } else if args[0] == "--after-install" {
                 if let Err(err) = platform::run_after_install() {
@@ -306,23 +344,13 @@ pub fn core_main() -> Option<CoreMainAction> {
                         translate("Installation failed!".to_string())
                     }
                 };
-                Toast::new(Toast::POWERSHELL_APP_ID)
-                    .title(&config::APP_NAME.read().unwrap())
-                    .text1(&text)
-                    .sound(Some(Sound::Default))
-                    .duration(Duration::Short)
-                    .show()
-                    .ok();
-                return None;
-            } else if args[0] == "--uninstall-cert" {
-                #[cfg(windows)]
-                hbb_common::allow_err!(crate::platform::windows::uninstall_cert());
+                platform::show_install_notification(&text);
                 return None;
             } else if args[0] == "--install-idd" {
                 #[cfg(windows)]
                 if crate::virtual_display_manager::is_virtual_display_supported() {
                     hbb_common::allow_err!(
-                        crate::virtual_display_manager::rustdesk_idd::install_update_driver()
+                        crate::virtual_display_manager::idesk_idd::install_update_driver()
                     );
                 }
                 return None;
@@ -475,28 +503,6 @@ pub fn core_main() -> Option<CoreMainAction> {
         } else if args[0] == "--get-id" {
             println!("{}", crate::ipc::get_id());
             return None;
-        } else if args[0] == "--set-id" {
-            if is_cli_setting_change_disabled() {
-                println!("Settings are disabled!");
-                return None;
-            }
-            if config::Config::is_disable_change_id() {
-                println!("Changing ID is disabled!");
-                return None;
-            }
-            if args.len() == 2 {
-                if crate::platform::is_installed() && is_root() {
-                    let old_id = crate::ipc::get_id();
-                    let mut res = crate::ui_interface::change_id_shared(args[1].to_owned(), old_id);
-                    if res.is_empty() {
-                        res = "Done!".to_owned();
-                    }
-                    println!("{}", res);
-                } else {
-                    println!("Installation and administrative privileges required!");
-                }
-            }
-            return None;
         } else if args[0] == "--config" {
             if args.len() == 2 && !args[0].contains("host=") {
                 if crate::platform::is_installed() && is_root() {
@@ -508,13 +514,9 @@ pub fn core_main() -> Option<CoreMainAction> {
                     };
                     if let Ok(lic) = crate::custom_server::get_custom_server_from_string(&name) {
                         if !lic.host.is_empty() {
-                            crate::ui_interface::set_option("key".into(), lic.key);
-                            crate::ui_interface::set_option(
-                                "custom-rendezvous-server".into(),
-                                lic.host,
-                            );
-                            crate::ui_interface::set_option("api-server".into(), lic.api);
-                            crate::ui_interface::set_option("relay-server".into(), lic.relay);
+                            if let Err(err) = crate::common::set_server_config(lic) {
+                                return Some(CoreMainAction::ExitFailure(err));
+                            }
                         }
                     }
                 } else {
@@ -534,7 +536,12 @@ pub fn core_main() -> Option<CoreMainAction> {
                 } else if args.len() == 3 {
                     #[cfg(all(target_os = "linux", feature = "drm"))]
                     let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
-                    crate::ipc::set_option(&args[1], &args[2]);
+                    if let Err(err) = crate::ipc::try_set_option(&args[1], &args[2]) {
+                        return Some(CoreMainAction::ExitFailure(err));
+                    }
+                    if matches!(args[1].as_str(), "api-server" | "custom-rendezvous-server") {
+                        crate::ui_interface::refresh_options();
+                    }
                     #[cfg(all(target_os = "linux", feature = "drm"))]
                     crate::ipc::sync_drm_capture_to_service_blocking(drm_capture_was_on);
                 }
@@ -660,17 +667,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                     return None;
                 }
                 let token = args[pos + 1].to_owned();
-                let get_value = |c: &str| {
-                    let pos = args.iter().position(|x| x == c).unwrap_or(max);
-                    if pos < max {
-                        Some(args[pos + 1].to_owned())
-                    } else {
-                        None
-                    }
-                };
-                // An empty --id (e.g. an unset var) would deploy a blank id; the Android flow guards this too (#15146).
-                let new_id = get_value("--id").filter(|s| !s.is_empty());
-                match crate::ui_interface::deploy_device(token, new_id) {
+                match crate::ui_interface::deploy_device(token, None) {
                     crate::ui_interface::DeployResult::Ok => {
                         println!("Device deployed.");
                     }
@@ -753,8 +750,13 @@ fn import_config(path: &str) {
     if get_modified_time(&path) > get_modified_time(&Config::file())
         && get_modified_time(&path) < get_exe_time()
     {
-        if store_path(Config::file(), config).is_err() {
-            log::info!("config written");
+        let current: Config = load_path(Config::file());
+        if let Some(config) = config.for_install_import(&current) {
+            if let Err(err) = store_path(Config::file(), config) {
+                log::error!("Failed to import installed configuration: {err}");
+            }
+        } else {
+            log::warn!("Skipping import without a saved device identity");
         }
     }
     let config2: Config2 = load_path(path2.into());
@@ -763,6 +765,44 @@ fn import_config(path: &str) {
             log::info!("config2 written");
         }
     }
+}
+
+#[cfg(feature = "flutter")]
+fn connection_link(authority: &str, id: &str, params: &[(&str, String)]) -> Option<String> {
+    let path = std::path::Path::new(id);
+    let target = if authority == "play"
+        && path.extension().and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(&crate::get_app_name()))
+    {
+        // Flutter strips exactly one suffix on cold start and in a running instance.
+        path.file_name()?.to_str()?
+    } else {
+        id
+    };
+    let mut link = url::Url::parse(&format!("{}{authority}/", crate::get_uri_prefix())).ok()?;
+    // Keep the entire target, including /r@host?key=..., in one segment.
+    // Only actual command-line options become query parameters.
+    link.path_segments_mut().ok()?.pop_if_empty().push(target);
+    for (name, value) in params {
+        link.query_pairs_mut().append_pair(name, value);
+    }
+    Some(link.to_string())
+}
+
+#[cfg(feature = "flutter")]
+#[test]
+fn connection_link_preserves_target_and_password() {
+    let link = connection_link(
+        "connect",
+        "123456/r@host?key=a+b/=",
+        &[("password", "a +&%#?".into()), ("relay", "true".into())],
+    )
+    .unwrap();
+    let url = url::Url::parse(&link).unwrap();
+    assert_eq!(url.path(), "/123456%2Fr@host%3Fkey=a+b%2F=");
+    assert_eq!(url.query_pairs().count(), 2);
+    assert_eq!(url.query_pairs().next().unwrap().1, "a +&%#?");
+    assert!(url.fragment().is_none());
 }
 
 /// invoke a new connection
@@ -785,47 +825,25 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
             }
             "--password" => {
                 if let Some(password) = args.next() {
-                    param_array.push(format!("password={password}"));
+                    param_array.push(("password", password));
                 }
             }
             "--relay" => {
-                param_array.push(format!("relay=true"));
+                param_array.push(("relay", "true".to_owned()));
             }
             "--request-approval" => {
-                param_array.push("request-approval=true".to_owned());
+                param_array.push(("request-approval", "true".to_owned()));
             }
             // inner
             "--switch_uuid" => {
                 if let Some(switch_uuid) = args.next() {
-                    param_array.push(format!("switch_uuid={switch_uuid}"));
+                    param_array.push(("switch_uuid", switch_uuid));
                 }
             }
             _ => {}
         }
     }
-    let mut uni_links = Default::default();
-    if let Some(authority) = authority {
-        if let Some(mut id) = id {
-            let app_name = crate::get_app_name();
-            let ext = format!(".{}", app_name.to_lowercase());
-            if id.ends_with(&ext) {
-                id = id.replace(&ext, "");
-            }
-            let params = param_array.join("&");
-            let params_flag = if params.is_empty() { "" } else { "?" };
-            uni_links = format!(
-                "{}{}/{}{}{}",
-                crate::get_uri_prefix(),
-                authority,
-                id,
-                params_flag,
-                params
-            );
-        }
-    }
-    if uni_links.is_empty() {
-        return None;
-    }
+    let uni_links = connection_link(&authority?, &id?, &param_array)?;
 
     #[cfg(target_os = "linux")]
     return try_send_by_dbus(uni_links);
@@ -886,7 +904,6 @@ fn is_user_main_ipc_scope_cli_command(args: &[String]) -> bool {
         Some("--password")
             | Some("--set-unlock-pin")
             | Some("--get-id")
-            | Some("--set-id")
             | Some("--config")
             | Some("--option")
             | Some("--assign")

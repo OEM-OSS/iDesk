@@ -1,16 +1,5 @@
+# Signaler une faille de sécurité dans iDesk
 
-# Politique de sécurité
+Si les signalements privés sont activés, choisissez **Report a vulnerability** dans l’onglet [Security](https://github.com/OEM-OSS/iDesk/security) de ce dépôt. Sinon, demandez aux responsables d’iDesk comment les joindre en privé avant de transmettre des détails.
 
-## Signaler une vulnérabilité
-
-Nous accordons une très grande importance à la sécurité du projet. Nous
-encourageons tous les utilisateurs à nous signaler toute vulnérabilité qu'ils
-découvrent.
-
-Si vous trouvez une vulnérabilité de sécurité dans le projet RustDesk, veuillez
-la signaler de manière responsable en envoyant un e-mail à info@rustdesk.com.
-
-À ce stade, nous n'avons pas de programme de bug bounty. Nous sommes une petite
-équipe qui s'attaque à un grand défi. Nous vous encourageons vivement à signaler
-toute vulnérabilité de manière responsable afin que nous puissions continuer à
-développer une application sécurisée pour l'ensemble de la communauté.
+Ne publiez aucune information sensible dans les tickets, les pull requests ou les commentaires. Indiquez en privé la version, la plateforme et les conséquences de la faille. Retirez des pièces jointes les mots de passe, les clés, les jetons et les données personnelles.

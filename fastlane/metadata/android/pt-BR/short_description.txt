@@ -1,1 +1,1 @@
-Aplicativo de acesso remoto open source, alternativa ao TeamViewer.
+iDesk, acesso remoto e transferência de arquivos em código aberto

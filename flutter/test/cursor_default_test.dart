@@ -2,10 +2,10 @@ import 'dart:io';
 
 import 'package:flutter/services.dart';
 import 'package:flutter_custom_cursor/flutter_custom_cursor.dart';
-import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/generated_bridge.dart' show CursorShape;
-import 'package:flutter_hbb/models/model.dart';
-import 'package:flutter_hbb/native/custom_cursor.dart';
+import 'package:idesk/common.dart';
+import 'package:idesk/generated_bridge.dart' show CursorShape;
+import 'package:idesk/models/model.dart';
+import 'package:idesk/native/custom_cursor.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:uuid/uuid.dart';
 

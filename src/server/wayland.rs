@@ -136,16 +136,16 @@ fn try_log(err: &String) {
 // of them falls back to displaying the key and still reads as a sentence.
 const WAYLAND_DECLINED: &str = "The screen sharing request was declined on the remote device";
 const WAYLAND_TIMED_OUT: &str = "The screen sharing request timed out on the remote device";
-const WAYLAND_NO_SESSION: &str = "RustDesk cannot reach the desktop session on the remote device, check that a desktop session is running and that RustDesk can use it";
+const WAYLAND_NO_SESSION: &str = "iDesk cannot reach the desktop session on the remote device, check that a desktop session is running and that iDesk can use it";
 const WAYLAND_UNSUPPORTED: &str = "The desktop portal on the remote device is missing a capability needed for screen sharing or remote control, its backend may not be installed";
 const WAYLAND_PIPEWIRE_HANDOVER: &str = "Screen sharing was approved on the remote device, but the PipeWire connection could not be opened";
 const WAYLAND_ENDED: &str =
     "The screen sharing request ended without completing on the remote device";
 // The remedy the message it replaces used to carry, minus the link: this is the outcome
 // rustdesk/rustdesk#8600 is about.
-const WAYLAND_NO_USABLE_SCREEN: &str = "RustDesk could not obtain a usable screen from the XDG Desktop Portal, the PipeWire library may be too old";
+const WAYLAND_NO_USABLE_SCREEN: &str = "iDesk could not obtain a usable screen from the XDG Desktop Portal, the PipeWire library may be too old";
 const WAYLAND_GST_UNAVAILABLE: &str =
-    "RustDesk could not load a GStreamer component needed for screen capture ({})";
+    "iDesk could not load a GStreamer component needed for screen capture ({})";
 
 const WAYLAND_STAGE_TAG: &str = "wl-stage:";
 
@@ -205,6 +205,16 @@ fn staged_message(tag: &str, ubuntu_before_21: bool) -> String {
 mod tests {
     use super::*;
 
+    #[cfg(feature = "drm")]
+    #[test]
+    fn screenshot_count_follows_the_available_capture_backends() {
+        assert_eq!(monitor_count_for_capture(0, Some(2), false), 2);
+        assert_eq!(monitor_count_for_capture(3, Some(1), false), 1);
+        assert_eq!(monitor_count_for_capture(3, Some(1), true), 3);
+        assert_eq!(monitor_count_for_capture(1, Some(2), true), 2);
+        assert_eq!(monitor_count_for_capture(3, None, true), 3);
+    }
+
     #[test]
     fn staged_message_names_the_outcome() {
         let m = |tag| staged_message(tag, false);
@@ -224,7 +234,7 @@ mod tests {
         let gst = staged_message("gst-plugin:unavailable:pipewiresrc", false);
         assert_eq!(
             gst,
-            "RustDesk could not load a GStreamer component needed for screen capture ({pipewiresrc})"
+            "iDesk could not load a GStreamer component needed for screen capture ({pipewiresrc})"
         );
         let open = gst.find('{').expect("no placeholder");
         let close = gst[open..].find('}').expect("unclosed placeholder") + open;
@@ -633,6 +643,30 @@ fn init_displays() -> ResultType<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(feature = "drm")]
+pub(super) fn capture_display_count() -> usize {
+    monitor_count_for_capture(
+        super::display_service::get_sync_displays().len(),
+        super::drm_capturer::cached_display_count(),
+        *PIPEWIRE_INITIALIZED.read().unwrap(),
+    )
+}
+
+#[cfg(feature = "drm")]
+fn monitor_count_for_capture(
+    published: usize,
+    drm: Option<usize>,
+    pipewire_initialized: bool,
+) -> usize {
+    // DRM may capture a connector before its layout is published. PipeWire
+    // can also expose monitors on a card that DRM could not open.
+    match drm {
+        Some(count) if pipewire_initialized => count.max(published),
+        Some(count) => count,
+        None => published,
+    }
 }
 
 pub(super) async fn get_displays_and_primary() -> ResultType<(Vec<DisplayInfo>, usize)> {

@@ -3,11 +3,11 @@ use hbb_common::{bail, ResultType};
 
 // This string is defined here.
 //  https://github.com/rustdesk-org/RustDeskIddDriver/blob/b370aad3f50028b039aad211df60c8051c4a64d6/RustDeskIddDriver/RustDeskIddDriver.inf#LL73C1-L73C40
-pub const RUSTDESK_IDD_DEVICE_STRING: &'static str = "RustDeskIddDriver Device\0";
+pub const IDESK_IDD_DEVICE_STRING: &'static str = "RustDeskIddDriver Device\0";
 pub const AMYUNI_IDD_DEVICE_STRING: &'static str = "USB Mobile Monitor Virtual Display\0";
 
 const IDD_IMPL: &str = IDD_IMPL_AMYUNI;
-const IDD_IMPL_RUSTDESK: &str = "rustdesk_idd";
+const IDD_IMPL_IDESK: &str = "rustdesk_idd";
 const IDD_IMPL_AMYUNI: &str = "amyuni_idd";
 const IDD_PLUG_OUT_ALL_INDEX: i32 = -1;
 
@@ -17,7 +17,7 @@ pub fn is_amyuni_idd() -> bool {
 
 pub fn get_cur_device_string() -> &'static str {
     match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => RUSTDESK_IDD_DEVICE_STRING,
+        IDD_IMPL_IDESK => IDESK_IDD_DEVICE_STRING,
         IDD_IMPL_AMYUNI => AMYUNI_IDD_DEVICE_STRING,
         _ => "",
     }
@@ -36,7 +36,7 @@ pub fn is_virtual_display_supported() -> bool {
 
 pub fn plug_in_headless() -> ResultType<()> {
     match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => rustdesk_idd::plug_in_headless(),
+        IDD_IMPL_IDESK => idesk_idd::plug_in_headless(),
         IDD_IMPL_AMYUNI => amyuni_idd::plug_in_headless(),
         _ => bail!("Unsupported virtual display implementation."),
     }
@@ -49,8 +49,8 @@ pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
     }
     map.insert("idd_impl".into(), serde_json::json!(IDD_IMPL));
     match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => {
-            let virtual_displays = rustdesk_idd::get_virtual_displays();
+        IDD_IMPL_IDESK => {
+            let virtual_displays = idesk_idd::get_virtual_displays();
             if !virtual_displays.is_empty() {
                 map.insert(
                     "rustdesk_virtual_displays".into(),
@@ -72,30 +72,30 @@ pub fn get_platform_additions() -> serde_json::Map<String, serde_json::Value> {
 #[inline]
 pub fn plug_in_monitor(idx: u32, modes: Vec<virtual_display::MonitorMode>) -> ResultType<()> {
     match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => rustdesk_idd::plug_in_index_modes(idx, modes),
+        IDD_IMPL_IDESK => idesk_idd::plug_in_index_modes(idx, modes),
         IDD_IMPL_AMYUNI => amyuni_idd::plug_in_monitor(),
         _ => bail!("Unsupported virtual display implementation."),
     }
 }
 
-pub fn plug_out_monitor(index: i32, force_all: bool, force_one: bool) -> ResultType<()> {
+pub fn plug_out_monitor(index: i32, force_all: bool) -> ResultType<()> {
     match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => {
+        IDD_IMPL_IDESK => {
             let indices = if index == IDD_PLUG_OUT_ALL_INDEX {
-                rustdesk_idd::get_virtual_displays()
+                idesk_idd::get_virtual_displays()
             } else {
                 vec![index as _]
             };
-            rustdesk_idd::plug_out_peer_request(&indices)
+            idesk_idd::plug_out_peer_request(&indices)
         }
-        IDD_IMPL_AMYUNI => amyuni_idd::plug_out_monitor(index, force_all, force_one),
+        IDD_IMPL_AMYUNI => amyuni_idd::plug_out_monitor(index, force_all),
         _ => bail!("Unsupported virtual display implementation."),
     }
 }
 
 pub fn plug_in_peer_request(modes: Vec<Vec<virtual_display::MonitorMode>>) -> ResultType<Vec<u32>> {
     match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => rustdesk_idd::plug_in_peer_request(modes),
+        IDD_IMPL_IDESK => idesk_idd::plug_in_peer_request(modes),
         IDD_IMPL_AMYUNI => {
             amyuni_idd::plug_in_monitor()?;
             Ok(vec![0])
@@ -104,16 +104,12 @@ pub fn plug_in_peer_request(modes: Vec<Vec<virtual_display::MonitorMode>>) -> Re
     }
 }
 
-pub fn plug_out_monitor_indices(
-    indices: &[u32],
-    force_all: bool,
-    force_one: bool,
-) -> ResultType<()> {
+pub fn plug_out_monitor_indices(indices: &[u32], force_all: bool) -> ResultType<()> {
     match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => rustdesk_idd::plug_out_peer_request(indices),
+        IDD_IMPL_IDESK => idesk_idd::plug_out_peer_request(indices),
         IDD_IMPL_AMYUNI => {
             for _idx in indices.iter() {
-                amyuni_idd::plug_out_monitor(0, force_all, force_one)?;
+                amyuni_idd::plug_out_monitor(0, force_all)?;
             }
             Ok(())
         }
@@ -123,13 +119,13 @@ pub fn plug_out_monitor_indices(
 
 pub fn reset_all() -> ResultType<()> {
     match IDD_IMPL {
-        IDD_IMPL_RUSTDESK => rustdesk_idd::reset_all(),
+        IDD_IMPL_IDESK => idesk_idd::reset_all(),
         IDD_IMPL_AMYUNI => amyuni_idd::reset_all(),
         _ => bail!("Unsupported virtual display implementation."),
     }
 }
 
-pub mod rustdesk_idd {
+pub mod idesk_idd {
     use super::windows;
     use hbb_common::{allow_err, bail, lazy_static, log, ResultType};
     use std::{
@@ -195,7 +191,7 @@ pub mod rustdesk_idd {
 
     #[inline]
     fn get_device_names() -> Vec<String> {
-        windows::get_device_names(Some(super::RUSTDESK_IDD_DEVICE_STRING))
+        windows::get_device_names(Some(super::IDESK_IDD_DEVICE_STRING))
     }
 
     pub fn plug_in_headless() -> ResultType<()> {
@@ -422,13 +418,32 @@ pub mod amyuni_idd {
         static ref LAST_PLUG_IN_HEADLESS_TIME: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
     }
     const VIRTUAL_DISPLAY_MAX_COUNT: usize = 4;
-    // The count of virtual displays plugged in.
-    // This count is not accurate, because:
-    // 1. The virtual display driver may also be controlled by other processes.
-    // 2. RustDesk may crash and restart, but the virtual displays are kept.
-    //
-    // to-do: Maybe a better way is to add an option asking the user if plug out all virtual displays on disconnect.
-    static VIRTUAL_DISPLAY_COUNT: atomic::AtomicUsize = atomic::AtomicUsize::new(0);
+    // Amyuni's detach operation has no target parameter. Serialize local operations
+    // and refuse to change a layout that another controller may be managing.
+    static OWNED_DISPLAYS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn active_names() -> Vec<String> {
+        let mut names = windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING));
+        for name in &mut names {
+            if let Some(end) = name.find('\0') {
+                name.truncate(end);
+            }
+        }
+        names.sort_unstable();
+        names
+    }
+
+    fn require_owned(owned: &[String], active: &[String]) -> ResultType<()> {
+        if owned != active || active.iter().any(String::is_empty) {
+            bail!("Cannot safely select a virtual display managed by another process.");
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_privacy_displays() -> ResultType<()> {
+        let owned = OWNED_DISPLAYS.lock().unwrap();
+        require_owned(&owned, &active_names())
+    }
 
     fn get_deviceinstaller64_work_dir() -> ResultType<Option<Vec<u8>>> {
         let cur_exe = std::env::current_exe()?;
@@ -537,7 +552,7 @@ pub mod amyuni_idd {
 
     pub fn reset_all() -> ResultType<()> {
         let _ = crate::privacy_mode::turn_off_privacy(0, None);
-        let _ = plug_out_monitor(super::IDD_PLUG_OUT_ALL_INDEX, true, false);
+        let _ = plug_out_monitor(super::IDD_PLUG_OUT_ALL_INDEX, true);
         *LAST_PLUG_IN_HEADLESS_TIME.lock().unwrap() = None;
         Ok(())
     }
@@ -562,33 +577,29 @@ pub mod amyuni_idd {
                 std::thread::sleep(Duration::from_millis(30));
             }
         }
-        // No need to consider concurrency here.
-        if add {
-            // If the monitor is plugged in, increase the count.
-            // Though there's already a check of `VIRTUAL_DISPLAY_MAX_COUNT`, it's still better to check here for double ensure.
-            if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::SeqCst) < VIRTUAL_DISPLAY_MAX_COUNT {
-                VIRTUAL_DISPLAY_COUNT.fetch_add(1, atomic::Ordering::SeqCst);
-            }
-        } else {
-            if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::SeqCst) > 0 {
-                VIRTUAL_DISPLAY_COUNT.fetch_sub(1, atomic::Ordering::SeqCst);
-            }
-        }
         Ok(())
     }
 
     // `std::thread::sleep()` with a timeout is acceptable here.
     // Because user can wait for a while to plug in a monitor.
     fn plug_in_monitor_(
-        add: bool,
         is_driver_async_installed: bool,
-        wait_timeout: Option<Duration>,
+        wait_timeout: Duration,
     ) -> ResultType<()> {
+        let mut owned = OWNED_DISPLAYS.lock().unwrap();
+        let before = active_names();
+        if before.is_empty() {
+            owned.clear();
+        }
+        require_owned(&owned, &before)?;
+        if before.len() >= VIRTUAL_DISPLAY_MAX_COUNT {
+            bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
+        }
         let timeout = Duration::from_secs(3);
         let now = Instant::now();
         let reg_connectivity_old = reg_display_settings::read_reg_connectivity();
         loop {
-            match plug_monitor_(add, wait_timeout) {
+            match plug_monitor_(true, Some(wait_timeout)) {
                 Ok(_) => {
                     break;
                 }
@@ -607,10 +618,22 @@ pub mod amyuni_idd {
                 }
             }
         }
+        let after = active_names();
+        if after.len() != before.len() + 1 || !before.iter().all(|name| after.contains(name)) {
+            bail!("Could not identify the new Amyuni display.");
+        }
+        let added = after
+            .iter()
+            .find(|n| !n.is_empty() && !before.contains(n))
+            .ok_or_else(|| hbb_common::anyhow::anyhow!("No new Amyuni display name."))?
+            .clone();
+        *owned = after;
         // Workaround for the issue that we can't set the default the resolution.
         if let Ok(old_connectivity_old) = reg_connectivity_old {
             std::thread::spawn(move || {
-                try_reset_resolution_on_first_plug_in(old_connectivity_old.len(), 1920, 1080);
+                try_reset_resolution_on_first_plug_in(
+                    &added, old_connectivity_old.len(), 1920, 1080,
+                );
             });
         }
 
@@ -618,6 +641,7 @@ pub mod amyuni_idd {
     }
 
     fn try_reset_resolution_on_first_plug_in(
+        added: &str,
         old_connectivity_len: usize,
         width: usize,
         height: usize,
@@ -626,10 +650,11 @@ pub mod amyuni_idd {
             std::thread::sleep(Duration::from_millis(300));
             if let Ok(reg_connectivity_new) = reg_display_settings::read_reg_connectivity() {
                 if reg_connectivity_new.len() != old_connectivity_len {
-                    for name in
-                        windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING)).iter()
+                    let owned = OWNED_DISPLAYS.lock().unwrap();
+                    if owned.iter().any(|n| n == added)
+                        && require_owned(&owned, &active_names()).is_ok()
                     {
-                        crate::platform::change_resolution(&name, width, height).ok();
+                        crate::platform::change_resolution(added, width, height).ok();
                     }
                     break;
                 }
@@ -653,7 +678,7 @@ pub mod amyuni_idd {
             bail!("Failed to install driver.");
         }
 
-        plug_in_monitor_(true, is_async, Some(Duration::from_millis(3_000)))
+        plug_in_monitor_(is_async, Duration::from_secs(3))
     }
 
     pub fn plug_in_monitor() -> ResultType<()> {
@@ -663,11 +688,7 @@ pub mod amyuni_idd {
             bail!("Failed to install driver.");
         }
 
-        if get_monitor_count() == VIRTUAL_DISPLAY_MAX_COUNT {
-            bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
-        }
-
-        plug_in_monitor_(true, is_async, None)
+        plug_in_monitor_(is_async, Duration::from_secs(3))
     }
 
     fn privacy_initialization_capturer(reason: &str) -> ResultType<scrap::Capturer> {
@@ -797,29 +818,7 @@ pub mod amyuni_idd {
     }
 
     fn cleanup_prepared_monitor() -> ResultType<()> {
-        let monitor_count = get_monitor_count();
-        if monitor_count == 0 {
-            // The driver can create an inactive monitor that enumeration misses.
-            // Undo its request directly; normal unplug may reject a physical-only layout.
-            plug_monitor_(false, None)?;
-            return Ok(());
-        }
-        // Keep single-monitor safety checks here because plug_out_monitor
-        // discards driver errors in its bulk-removal loop.
-        if VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed) == 0 {
-            bail!("The virtual display is managed by other processes.");
-        }
-        match windows::get_device_names(None).len() {
-            0 => return Ok(()),
-            1 => bail!("This only virtual display cannot be plugged out."),
-            _ => {}
-        }
-        // Keep preparation serialized until removal is visible to the next attempt.
-        plug_monitor_(false, Some(PRIVACY_MONITOR_TIMEOUT))?;
-        if get_monitor_count() >= monitor_count {
-            bail!("Virtual display count did not decrease after preparation cleanup.");
-        }
-        Ok(())
+        plug_out_monitor(0, false)
     }
 
     pub fn prepare_privacy_monitor(cancelled: impl Fn() -> bool) -> ResultType<Option<u32>> {
@@ -829,6 +828,7 @@ pub mod amyuni_idd {
             bail!("Privacy mode preparation cancelled.");
         }
         if get_monitor_count() > 0 {
+            check_privacy_displays()?;
             finish_privacy_initialization()?;
             return Ok(None);
         }
@@ -839,10 +839,7 @@ pub mod amyuni_idd {
         if check_install_driver(&mut is_async)? {
             PRIVACY_INITIALIZATION_PENDING.store(true, atomic::Ordering::Relaxed);
         }
-        if get_monitor_count() == VIRTUAL_DISPLAY_MAX_COUNT {
-            bail!("There are already {VIRTUAL_DISPLAY_MAX_COUNT} monitors plugged in.");
-        }
-        plug_in_monitor_(true, is_async, Some(PRIVACY_MONITOR_TIMEOUT))?;
+        plug_in_monitor_(is_async, PRIVACY_MONITOR_TIMEOUT)?;
         // Complete observation even if cancelled, so a retry can reuse the result.
         if let Err(error) = finish_privacy_initialization() {
             let cleanup = cleanup_prepared_monitor();
@@ -871,70 +868,31 @@ pub mod amyuni_idd {
         Ok(Some(PRIVACY_MONITOR_INDEX))
     }
 
-    // `index` the display index to plug out. -1 means plug out all.
-    // `force_all` is used to forcibly plug out all virtual displays.
-    // `force_one` is used to forcibly plug out one virtual display managed by other processes
-    //             if there're no virtual displays managed by RustDesk.
-    pub fn plug_out_monitor(index: i32, force_all: bool, force_one: bool) -> ResultType<()> {
-        let plug_out_all = index == super::IDD_PLUG_OUT_ALL_INDEX;
-        // If `plug_out_all and force_all` is true, forcibly plug out all virtual displays.
-        // Though the driver may be controlled by other processes,
-        // we still forcibly plug out all virtual displays.
-        //
-        // 1. RustDesk plug in 2 virtual displays. (RustDesk)
-        // 2. Other process plug out all virtual displays. (User manually)
-        // 3. Other process plug in 1 virtual display. (User manually)
-        // 4. RustDesk plug out all virtual displays in this call. (RustDesk disconnect)
-        //
-        // This is not a normal scenario, RustDesk will plug out virtual display unexpectedly.
-        let mut plug_in_count = VIRTUAL_DISPLAY_COUNT.load(atomic::Ordering::Relaxed);
-        let amyuni_count = get_monitor_count();
-        if !plug_out_all {
-            if plug_in_count == 0 && amyuni_count > 0 {
-                if force_one {
-                    plug_in_count = 1;
-                } else {
-                    bail!("The virtual display is managed by other processes.");
-                }
+    // Only cleanup may detach the last screen. Ownership is always required.
+    pub fn plug_out_monitor(index: i32, force_all: bool) -> ResultType<()> {
+        let all = index == super::IDD_PLUG_OUT_ALL_INDEX;
+        let mut owned = OWNED_DISPLAYS.lock().unwrap();
+        loop {
+            let before = active_names();
+            if before.is_empty() {
+                owned.clear();
+                return Ok(());
             }
-        } else {
-            // Ignore the message if trying to plug out all virtual displays.
-        }
-
-        let all_count = windows::get_device_names(None).len();
-        let mut to_plug_out_count = match all_count {
-            0 => return Ok(()),
-            1 => {
-                if plug_in_count == 0 {
-                    bail!("No virtual displays to plug out.")
-                } else {
-                    if force_all {
-                        1
-                    } else {
-                        bail!("This only virtual display cannot be plugged out.")
-                    }
-                }
+            require_owned(&owned, &before)?;
+            if !force_all && windows::get_device_names(None).len() <= 1 {
+                bail!("This only virtual display cannot be plugged out.");
             }
-            _ => {
-                if all_count == plug_in_count {
-                    if force_all {
-                        all_count
-                    } else {
-                        all_count - 1
-                    }
-                } else {
-                    plug_in_count
-                }
+            plug_monitor_(false, Some(PRIVACY_MONITOR_TIMEOUT))?;
+            let after = active_names();
+            if after.len() + 1 != before.len() || !after.iter().all(|n| before.contains(n)) {
+                owned.clear();
+                bail!("Unexpected display layout after detaching a virtual monitor.");
             }
-        };
-        if to_plug_out_count != 0 && !plug_out_all {
-            to_plug_out_count = 1;
+            *owned = after;
+            if !all || owned.is_empty() {
+                return Ok(());
+            }
         }
-
-        for _i in 0..to_plug_out_count {
-            let _ = plug_monitor_(false, None);
-        }
-        Ok(())
     }
 
     fn should_unplug_privacy_monitor(name: &str, active: &[String]) -> ResultType<bool> {
@@ -949,6 +907,7 @@ pub mod amyuni_idd {
     }
 
     pub(crate) fn recover_privacy_monitor(name: &str) -> ResultType<()> {
+        let mut owned = OWNED_DISPLAYS.lock().unwrap();
         let active = windows::get_device_names(Some(super::AMYUNI_IDD_DEVICE_STRING));
         if !should_unplug_privacy_monitor(name, &active)? {
             return Ok(());
@@ -957,6 +916,7 @@ pub mod amyuni_idd {
         if is_my_display(name) {
             bail!("Privacy mode display {name} is still attached");
         }
+        owned.clear();
         Ok(())
     }
 
@@ -976,6 +936,17 @@ pub mod amyuni_idd {
     mod tests {
         use super::*;
         use std::sync::mpsc::{channel, RecvTimeoutError};
+
+        #[test]
+        fn amyuni_operations_require_the_complete_owned_layout() {
+            let ours = vec!["DISPLAY2".to_owned()];
+            let theirs = vec!["DISPLAY3".to_owned()];
+            assert!(require_owned(&[], &theirs).is_err());
+            assert!(require_owned(&ours, &theirs).is_err());
+            assert!(require_owned(&ours, &[ours[0].clone(), theirs[0].clone()]).is_err());
+            assert!(require_owned(&ours, &ours).is_ok());
+            assert!(require_owned(&[], &[]).is_ok());
+        }
 
         #[test]
         fn restart_unplugs_only_the_recorded_amyuni_display() {

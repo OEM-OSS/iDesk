@@ -1,6 +1,6 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
-import 'package:flutter_hbb/models/input_modifier_utils.dart';
+import 'package:idesk/models/input_modifier_utils.dart';
 
 void main() {
   group('shouldReleaseStaleMobileShift', () {
@@ -152,6 +152,34 @@ void main() {
         ),
         '\x1B[200~d\x1B[201~',
       );
+    });
+
+    test('strips premature bracketed paste markers in one pass', () {
+      for (final text in [
+        'first\x1B[201~last\n',
+        'first\x1B[20\x1B[200~1~last\n',
+        'first${'\x1B[201' * 50000}${'~' * 50000}last\n',
+      ]) {
+        expect(
+          prepareTerminalInputPayload(
+            text,
+            source: TerminalInputSource.paste,
+            isMobileOrWebMobile: true,
+            bracketedPasteMode: true,
+            ctrlLocked: false,
+            altLocked: false,
+          ),
+          '\x1B[200~firstlast\n\x1B[201~',
+        );
+      }
+    });
+
+    test('preserves plain text and unrelated sequences', () {
+      final plain = ['first line', 'second line'].join('\n');
+      expect(stripBracketedPasteMarkers(plain), same(plain));
+      const marked = '🚀\x1B[200~你好\x1B[201~\x1B[31m';
+      expect(stripBracketedPasteMarkers(marked), '🚀你好\x1B[31m');
+      expect(terminalPastePayload(marked, bracketedPasteMode: false), marked);
     });
   });
 

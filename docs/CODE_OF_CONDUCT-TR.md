@@ -36,7 +36,7 @@ Bu Davranış Kuralları, tüm topluluk alanlarında geçerlidir ve aynı zamand
 
 ## Uygulama
 
-Taciz edici, rahatsız edici veya başka türlü kabul edilemez davranış örnekleri, [info@rustdesk.com](mailto:info@rustdesk.com) adresindeki uygulama sorumlularına bildirilebilir. Tüm şikayetler hızlı ve adil bir şekilde incelenecek ve araştırılacaktır.
+Hakaret, taciz veya başka bir kabul edilemez davranışı bildirmek için iDesk proje sorumlularından özel bir iletişim kanalı isteyin. İsimleri, kişisel bilgileri ve kanıtları herkesin görebileceği yerlerde paylaşmayın. Tüm şikâyetler hızlı ve adil bir şekilde incelenecektir.
 
 Tüm topluluk liderleri, olayın raporlayıcısının gizliliğine ve güvenliğine saygı gösterme yükümlülüğündedir.
 

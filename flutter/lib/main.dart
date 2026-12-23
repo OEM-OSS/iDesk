@@ -6,18 +6,18 @@ import 'package:bot_toast/bot_toast.dart';
 import 'package:desktop_multi_window/desktop_multi_window.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common/widgets/overlay.dart';
-import 'package:flutter_hbb/desktop/pages/desktop_tab_page.dart';
-import 'package:flutter_hbb/desktop/pages/install_page.dart';
-import 'package:flutter_hbb/desktop/pages/server_page.dart';
-import 'package:flutter_hbb/desktop/screen/desktop_file_transfer_screen.dart';
-import 'package:flutter_hbb/desktop/screen/desktop_view_camera_screen.dart';
-import 'package:flutter_hbb/desktop/screen/desktop_port_forward_screen.dart';
-import 'package:flutter_hbb/desktop/screen/desktop_remote_screen.dart';
-import 'package:flutter_hbb/desktop/screen/desktop_terminal_screen.dart';
-import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
-import 'package:flutter_hbb/models/state_model.dart';
-import 'package:flutter_hbb/utils/multi_window_manager.dart';
+import 'package:idesk/common/widgets/overlay.dart';
+import 'package:idesk/desktop/pages/desktop_tab_page.dart';
+import 'package:idesk/desktop/pages/install_page.dart';
+import 'package:idesk/desktop/pages/server_page.dart';
+import 'package:idesk/desktop/screen/desktop_file_transfer_screen.dart';
+import 'package:idesk/desktop/screen/desktop_view_camera_screen.dart';
+import 'package:idesk/desktop/screen/desktop_port_forward_screen.dart';
+import 'package:idesk/desktop/screen/desktop_remote_screen.dart';
+import 'package:idesk/desktop/screen/desktop_terminal_screen.dart';
+import 'package:idesk/desktop/widgets/refresh_wrapper.dart';
+import 'package:idesk/models/state_model.dart';
+import 'package:idesk/utils/multi_window_manager.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
@@ -39,7 +39,7 @@ Future<void> main(List<String> args) async {
   earlyAssert();
   WidgetsFlutterBinding.ensureInitialized();
 
-  debugPrint("launch args: $args");
+  debugPrint("launch with ${args.length} args");
   kBootArgs = List.from(args);
 
   if (!isDesktop) {
@@ -130,6 +130,13 @@ Future<void> initEnv(String appType) async {
   updateSystemWindowTheme();
 }
 
+Future<void>? _initialAccount;
+
+Future<void> _loadInitialAccount() async {
+  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
+  gFFI.userModel.refreshCurrentUser();
+}
+
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
@@ -139,8 +146,11 @@ void runMainApp(bool startService) async {
   if (startService) {
     gFFI.serverModel.startService();
   }
-  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
-  gFFI.userModel.refreshCurrentUser();
+  // A desktop service may own different settings from the local user. Do
+  // not load the wrong account, or hold up the window while IPC reconnects.
+  if (isWeb || !isDesktop || !bind.mainIsInstalled() || await bind.optionSynced()) {
+    await (_initialAccount ??= _loadInitialAccount());
+  }
   runApp(App());
 
   bool? alwaysOnTop;
@@ -164,7 +174,7 @@ void runMainApp(bool startService) async {
       windowManager.show();
       windowManager.focus();
       // Move registration of active main window here to prevent from async visible check.
-      rustDeskWinManager.registerActiveWindow(kWindowMainId);
+      iDeskWinManager.registerActiveWindow(kWindowMainId);
     }
     windowManager.setOpacity(1);
     windowManager.setTitle(getWindowName());
@@ -554,6 +564,19 @@ Widget _keepScaleBuilder(BuildContext context, Widget? child) {
 }
 
 _registerEventHandler() {
+  if (!isWeb && (!isDesktop || desktopType == DesktopType.main)) {
+    if (isDesktop) {
+      platformFFI.registerEventHandler('account_ready', 'account_ready', (_) async {
+        await (_initialAccount ??= _loadInitialAccount());
+      });
+    }
+    platformFFI.registerEventHandler(
+        'account_invalidated', 'account_invalidated', (_) async {
+      if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {
+        await gFFI.userModel.clearLocalModels(clearDisk: false);
+      }
+    });
+  }
   if (isDesktop && desktopType != DesktopType.main) {
     platformFFI.registerEventHandler('theme', 'theme', (evt) async {
       String? dark = evt['dark'];

@@ -2,14 +2,13 @@ import 'dart:convert';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/desktop/widgets/install_directory_confirmation.dart';
-import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
-import 'package:flutter_hbb/models/state_model.dart';
+import 'package:idesk/common.dart';
+import 'package:idesk/desktop/widgets/install_directory_confirmation.dart';
+import 'package:idesk/desktop/widgets/tabbar_widget.dart';
+import 'package:idesk/models/platform_model.dart';
+import 'package:idesk/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:path/path.dart';
-import 'package:url_launcher/url_launcher_string.dart';
 import 'package:window_manager/window_manager.dart';
 
 class InstallPage extends StatefulWidget {
@@ -66,6 +65,11 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   static const _printerStatusTimeout = Duration(seconds: 5);
 
   late final TextEditingController controller;
+  final bool upgrading = isWindows &&
+      bind.mainIsInstalled() &&
+      bind.mainIsInstalledLowerVersion();
+  late final _upgradeInfo =
+      Future.wait([bind.mainGetVersion(), bind.mainGetBuildDate()]);
   final RxBool startmenu = true.obs;
   final RxBool desktopicon = true.obs;
   final RxBool printer = false.obs;
@@ -156,15 +160,19 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   @override
   Widget build(BuildContext context) {
     final double em = 13;
-    final isDarkTheme = MyTheme.currentThemeMode() == ThemeMode.dark;
     return Scaffold(
         backgroundColor: null,
         body: SingleChildScrollView(
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              Text(translate('Installation'),
+              Text(translate(upgrading ? '{$appName} Update' : 'Installation'),
                   style: Theme.of(context).textTheme.headlineMedium),
+              if (upgrading)
+                futureBuilder(
+                    future: _upgradeInfo,
+                    hasData: (info) => Text(
+                        "${translate('Version')}: ${info[0]}   ${translate('Build Date')}: ${info[1]}")),
               Table(
                 columnWidths: const {
                   0: IntrinsicColumnWidth(),
@@ -211,46 +219,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                   .marginOnly(bottom: 7),
               Option(desktopicon, label: 'Create desktop icon')
                   .marginOnly(bottom: 7),
-              Option(printer, label: 'Install {$appName} Printer'),
-              Container(
-                  padding: EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: isDarkTheme
-                        ? Color.fromARGB(135, 87, 87, 90)
-                        : Colors.grey[100],
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.grey),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.info_outline_rounded, size: 32)
-                          .marginOnly(right: 16),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(translate('agreement_tip'))
-                              .marginOnly(bottom: em),
-                          InkWell(
-                            hoverColor: Colors.transparent,
-                            onTap: () => launchUrlString(
-                                'https://rustdesk.com/privacy.html'),
-                            child: Tooltip(
-                              message: 'https://rustdesk.com/privacy.html',
-                              child: Row(children: [
-                                Icon(Icons.launch_outlined, size: 16)
-                                    .marginOnly(right: 5),
-                                Text(
-                                  translate('End-user license agreement'),
-                                  style: const TextStyle(
-                                      decoration: TextDecoration.underline),
-                                )
-                              ]),
-                            ),
-                          ),
-                        ],
-                      )
-                    ],
-                  )).marginSymmetric(vertical: 2 * em),
+              Option(printer, label: 'Install {$appName} Printer')
+                  .marginOnly(bottom: 2 * em),
               Row(
                 children: [
                   Expanded(
@@ -272,7 +242,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                   Obx(
                     () => ElevatedButton.icon(
                       icon: Icon(Icons.done_rounded, size: 16),
-                      label: Text(translate('Accept and Install')),
+                      label: Text(
+                          translate(upgrading ? 'Click to upgrade' : 'Install')),
                       onPressed: btnEnabled.value ? install : null,
                       style: buttonStyle,
                     ),

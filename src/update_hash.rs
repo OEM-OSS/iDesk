@@ -70,17 +70,17 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
-    const RUSTDESK_SHA256: &str =
-        "304ca1638c5effa6832e0e15b958a8f74847efe4df9c3f3187216e921c168fed";
+    const IDESK_SHA256: &str =
+        "3fe4d23c1863b59871aa1f52aacd9505e19a428e22accdf6d5c47ec20f2925c3";
 
     #[test]
     fn verifies_and_rejects_sha256() {
-        let mut reader = Cursor::new(b"rustdesk".to_vec());
+        let mut reader = Cursor::new(b"idesk".to_vec());
         reader.set_position(reader.get_ref().len() as u64);
 
         verify_sha256_reader(
             &mut reader,
-            &format!("  {}  ", RUSTDESK_SHA256.to_uppercase()),
+            &format!("  {}  ", IDESK_SHA256.to_uppercase()),
         )
         .unwrap();
 

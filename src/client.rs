@@ -130,7 +130,6 @@ pub const SCRAP_OTHER_VERSION_OR_X11_REQUIRED: &str =
 pub const SCRAP_XDP_PORTAL_UNAVAILABLE: &str =
     "xdp-portal-unavailable";
 pub const SCRAP_X11_REQUIRED: &str = "x11 expected";
-pub const SCRAP_X11_REF_URL: &str = "https://rustdesk.com/docs/en/manual/linux/#x11-required";
 
 #[cfg(not(target_os = "linux"))]
 pub const AUDIO_BUFFER_MS: usize = 3000;
@@ -360,11 +359,11 @@ fn request_allows_tcp_punch(webrtc_sdp_offer: &str) -> bool {
 /// runs regardless. Only the switches decide that — a transport that is enabled but fails to
 /// materialize (no public v6 address, offerer setup error) leaves this alone, because the
 /// relay fallback already covers a round that ends up with no usable direct transport.
-fn tcp_punch_allowed() -> bool {
+fn tcp_punch_allowed(server: &str) -> bool {
     crate::get_tcp_punch_enabled()
-        || !(crate::get_udp_punch_enabled()
-            || crate::get_ipv6_punch_enabled()
-            || crate::get_webrtc_enabled())
+        || !(crate::get_udp_punch_enabled(server)
+            || crate::get_ipv6_punch_enabled(server)
+            || crate::get_webrtc_enabled(server))
 }
 
 impl Client {
@@ -440,7 +439,7 @@ impl Client {
         if hbb_common::is_ip_str(peer) {
             return Ok((
                 (
-                    connect_tcp_local(check_port(peer, RELAY_PORT + 1), None, CONNECT_TIMEOUT)
+                    connect_tcp_local(check_port(peer, hbb_common::config::DIRECT_ACCESS_PORT), None, CONNECT_TIMEOUT)
                         .await?,
                     true,
                     None,
@@ -491,7 +490,9 @@ impl Client {
 
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
-        if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let try_ipv6 =
+            !interface.is_force_relay() && crate::get_ipv6_punch_enabled(&rendezvous_server);
+        if try_ipv6 {
             crate::test_ipv6().await;
         }
 
@@ -499,7 +500,7 @@ impl Client {
         let udp =
         // no need to care about multiple rendezvous servers case, since it is actually not used any more.
         // Shared state for UDP NAT test result
-        if crate::get_udp_punch_enabled() && !interface.is_force_relay() {
+        if !interface.is_force_relay() && crate::get_udp_punch_enabled(&rendezvous_server) {
             if let Ok((socket, addr)) = new_direct_udp_for_unverified(&rendezvous_server).await {
                 let udp_port = Arc::new(Mutex::new(0));
                 let up_cloned = udp_port.clone();
@@ -517,7 +518,7 @@ impl Client {
         };
         // Under force-relay a direct IPv6 path is not allowed, so don't bind the v6 socket;
         // the controlled side likewise skips v6 when relaying.
-        let ipv6 = if crate::get_ipv6_punch_enabled() && !interface.is_force_relay() {
+        let ipv6 = if try_ipv6 {
             crate::get_ipv6_socket().await
         } else {
             None
@@ -525,7 +526,7 @@ impl Client {
         // WebRTC uses its own ICE sockets and does not depend on the legacy UDP punch socket.
         // When this request carries an offer, `_start_inner` keeps its rendezvous socket solely
         // for trickle signaling; a separate offer-less request owns any TCP punch attempt.
-        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface) {
+        let webrtc_offerer = if Self::should_create_webrtc_offerer(&interface, &rendezvous_server) {
             // ICE policy follows relay-by-POLICY, not force_relay: under WebSocket the
             // latter is set for the classic paths, but ICE opens its own sockets and may
             // still go direct - that is the only P2P path ws deployments have.
@@ -559,7 +560,7 @@ impl Client {
         // relay.
         if interface.is_force_relay()
             || (udp.0.is_none() && !has_webrtc_offerer)
-            || !tcp_punch_allowed()
+            || !tcp_punch_allowed(&rendezvous_server)
         {
             return fut.await;
         }
@@ -609,8 +610,8 @@ impl Client {
     /// the proxy and with the real IP. Relay-by-policy without TURN rules it out too, since
     /// Relay-only ICE can then gather nothing. WebSocket does not: it tunnels only the signaling
     /// and relay legs, so the offer keeps full ICE and direct is exactly what it is there for.
-    fn should_create_webrtc_offerer(interface: &impl Interface) -> bool {
-        if !crate::get_webrtc_enabled() {
+    fn should_create_webrtc_offerer(interface: &impl Interface, server: &str) -> bool {
+        if !crate::get_webrtc_enabled(server) {
             return false;
         }
         if Config::is_proxy() {
@@ -843,6 +844,14 @@ impl Client {
         }
         log::info!("rendezvous server: {}", rendezvous_server);
         let mut socket = socket?;
+        // A reconnecting tunnel can retain a token across a server change.
+        let token = if !token.is_empty()
+            && !crate::ui_interface::account_token_matches(&rendezvous_server, &token)
+        {
+            String::new()
+        } else {
+            token
+        };
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -859,7 +868,9 @@ impl Client {
         };
 
         let switch_code = interface.get_switch_code();
-        let legacy_secure = !key.is_empty() && (!token.is_empty() || !switch_code.is_empty());
+        // A missing custom server key must not downgrade a credential-bearing
+        // request to an unauthenticated TCP connection.
+        let legacy_secure = !token.is_empty() || !switch_code.is_empty();
         let carries_offer = webrtc_offerer.as_ref().and_then(|g| g.stream()).is_some();
         // Counted from before the key exchange, so the exchange spends the UDP NAT test's own
         // wait rather than replacing it: the test runs beside both.
@@ -929,7 +940,8 @@ impl Client {
             .and_then(|g| g.stream())
             .map(|stream| stream.local_endpoint().to_owned())
             .unwrap_or_default();
-        let allow_tcp_punch = tcp_punch_allowed() && request_allows_tcp_punch(&webrtc_sdp_offer);
+        let allow_tcp_punch =
+            tcp_punch_allowed(&rendezvous_server) && request_allows_tcp_punch(&webrtc_sdp_offer);
         // Every direct transport this round carries, not one of them: a round can carry several
         // at once (a NAT port and an offer and a v6 address), and since the TCP punch became a
         // switch it can carry none — a single name had to misreport both. `relay` is not a punch,
@@ -1658,11 +1670,9 @@ impl Client {
         key: &str,
         conn: &mut Stream,
     ) -> ResultType<Option<Vec<u8>>> {
-        let rs_pk = get_rs_pk(if key.is_empty() {
-            config::RS_PUB_KEY
-        } else {
-            key
-        });
+        // The selected server's key has already been resolved. Only the
+        // bundled server (including an explicit @public) uses its built-in key.
+        let rs_pk = get_rs_pk(key);
         // A WebRTC channel is peer-authenticated only once its DTLS fingerprint is bound to the
         // verified peer identity below. Once a trusted identity IS established, every binding
         // failure fails closed: any peer able to answer WebRTC also signs its fingerprint, so a
@@ -1807,7 +1817,7 @@ impl Client {
                 .await
                 .with_context(|| "Failed to connect to rendezvous server")?;
 
-            if !key.is_empty() && (!token.is_empty() || !switch_code.is_empty()) {
+            if !token.is_empty() || !switch_code.is_empty() {
                 secure_tcp(&mut socket, key).await?;
             }
 
@@ -2077,7 +2087,7 @@ impl ClientClipboardHandler {
                 if let Some(urls) = check_clipboard_files(&mut self.ctx, ClipboardSide::Client, false) {
                     if !urls.is_empty() {
                         #[cfg(target_os = "macos")]
-                        if crate::clipboard::is_file_url_set_by_rustdesk(&urls) {
+                        if crate::clipboard::is_file_url_set_by_idesk(&urls) {
                             return;
                         }
                         match clipboard::platform::unix::serv_files::sync_files(&urls) {
@@ -3794,7 +3804,7 @@ impl LoginConfigHandler {
         };
         let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
         if avatar.is_empty() {
-            avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
+            avatar = serde_json::from_str::<serde_json::Value>(&crate::get_local_option(
                 "user_info",
             ))
             .ok()
@@ -3809,7 +3819,7 @@ impl LoginConfigHandler {
         let mut display_name = get_builtin_option(keys::OPTION_DISPLAY_NAME);
         if display_name.is_empty() {
             display_name =
-                serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option("user_info"))
+                serde_json::from_str::<serde_json::Value>(&crate::get_local_option("user_info"))
                     .map(|x| {
                         x.get("display_name")
                             .and_then(|x| x.as_str())
@@ -4501,7 +4511,7 @@ lazy_static::lazy_static! {
             msgtype: "error",
             title: "Login Error",
             text: "Login screen using Wayland is not supported",
-            link: "https://rustdesk.com/docs/en/manual/linux/#login-screen",
+            link: "",
             try_again: true,
         }), (LOGIN_MSG_NO_PASSWORD_ACCESS, LoginErrorMsgBox{
             msgtype: "wait-remote-accept-nook",
@@ -4553,7 +4563,7 @@ pub fn handle_login_error(
         }
     } else {
         if err.contains(SCRAP_X11_REQUIRED) {
-            interface.msgbox("error", "Login Error", err, SCRAP_X11_REF_URL);
+            interface.msgbox("error", "Login Error", "wayland_experiment_tip", "");
         } else {
             interface.msgbox("error", "Login Error", err, "");
         }
@@ -4806,9 +4816,12 @@ pub async fn handle_hash(
 
 #[inline]
 fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
-    let access_token = LocalConfig::get_option("access_token");
+    let access_token = crate::get_local_option("access_token");
     let ab = config::Ab::load();
-    if !access_token.is_empty() && access_token == ab.access_token {
+    if !access_token.is_empty()
+        && access_token == ab.access_token
+        && ab.account_scope == crate::ui_interface::account_scope()
+    {
         let id = lc.read().unwrap().id.clone();
         if let Some(ab) = ab.ab_entries.iter().find(|a| a.personal()) {
             if let Some(p) = ab
@@ -5271,7 +5284,10 @@ pub async fn hc_connection(
     rendezvous_server: String,
     token: &str,
 ) -> Option<tokio::sync::mpsc::UnboundedSender<()>> {
-    if feedback == 0 || rendezvous_server.is_empty() || token.is_empty() {
+    if feedback == 0
+        || rendezvous_server.is_empty()
+        || !crate::ui_interface::account_token_matches(&rendezvous_server, token)
+    {
         return None;
     }
     let (tx, rx) = unbounded_channel::<()>();
@@ -5287,7 +5303,7 @@ async fn hc_connection_(
     mut rx: UnboundedReceiver<()>,
     token: String,
 ) -> ResultType<()> {
-    let mut timer = crate::rustdesk_interval(interval(crate::TIMER_OUT));
+    let mut timer = crate::idesk_interval(interval(crate::TIMER_OUT));
     let mut last_recv_msg = Instant::now();
     let mut keep_alive = crate::DEFAULT_KEEP_ALIVE;
 

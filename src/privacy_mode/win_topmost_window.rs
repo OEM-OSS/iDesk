@@ -18,7 +18,7 @@ use winapi::{
         libloaderapi::{GetModuleHandleA, GetProcAddress},
         memoryapi::{VirtualAllocEx, WriteProcessMemory},
         processthreadsapi::{
-            CreateProcessAsUserW, QueueUserAPC, ResumeThread, TerminateProcess,
+            CreateProcessAsUserW, GetProcessId, QueueUserAPC, ResumeThread, TerminateProcess,
             PROCESS_INFORMATION, STARTUPINFOW,
         },
         winbase::{WTSGetActiveConsoleSessionId, CREATE_SUSPENDED, DETACHED_PROCESS},
@@ -30,15 +30,16 @@ use winapi::{
 pub(super) const PRIVACY_MODE_IMPL: &str = "privacy_mode_impl_mag";
 
 pub const ORIGIN_PROCESS_EXE: &'static str = "C:\\Windows\\System32\\RuntimeBroker.exe";
-pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_rustdesk.exe";
+pub const WIN_TOPMOST_INJECTED_PROCESS_EXE: &'static str = "RuntimeBroker_idesk.exe";
 pub const INJECTED_PROCESS_EXE: &'static str = WIN_TOPMOST_INJECTED_PROCESS_EXE;
-pub(super) const PRIVACY_WINDOW_CLASS: &'static str = "RustDeskPrivacyWindowClass";
-pub(super) const PRIVACY_WINDOW_NAME: &'static str = "RustDeskPrivacyWindow";
+// Keep these names in sync with libs/idesk_privacy_window.
+pub(super) const PRIVACY_WINDOW_CLASS: &'static str = "IDeskPrivacyWindowClass";
+pub(super) const PRIVACY_WINDOW_NAME: &'static str = "IDeskPrivacyWindow";
+const PRIVACY_WINDOW_DLL: &str = "idesk_privacy_window.dll";
 const PRIVACY_WINDOW_WAIT_MILLIS: u128 = 1_000;
 const PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS: u128 = 500;
 const PRIVACY_WINDOW_POLL_INTERVAL_MILLIS: u64 = 100;
-const WM_RUSTDESK_SHOW_WINDOWS: u32 = WM_APP + 3;
-const WM_RUSTDESK_HIDE_WINDOWS: u32 = WM_APP + 4;
+const WM_IDESK_SHOW_WINDOWS: u32 = WM_APP + 3;
 
 struct WindowHandlers {
     hthread: u64,
@@ -99,7 +100,7 @@ impl PrivacyMode for PrivacyModeImpl {
 
         let exe_file = std::env::current_exe()?;
         if let Some(cur_dir) = exe_file.parent() {
-            if !cur_dir.join("WindowInjection.dll").exists() {
+            if !cur_dir.join(PRIVACY_WINDOW_DLL).exists() {
                 return Ok(false);
             }
         } else {
@@ -130,33 +131,22 @@ impl PrivacyMode for PrivacyModeImpl {
     ) -> ResultType<()> {
         self.check_off_conn_id(conn_id)?;
         super::win_input::unhook()?;
-        let hwnds = find_privacy_hwnds()?;
-        let hide_result = set_privacy_windows_visible(&hwnds, false);
-        if hide_result.is_err() {
-            self.stop();
-        }
-
-        // Continue local state cleanup even after stop(); the broker has
-        // been torn down, so keeping conn_id/hwnd would leave stale state.
+        // End only the instance created for this session. An unauthenticated
+        // window message must never be able to turn privacy off.
+        self.stop();
         if self.conn_id != INVALID_PRIVACY_MODE_CONN_ID {
-            // Only publish the off state after the hide message was posted.
-            // Otherwise the peer may receive a success-like state and then a
-            // failed turn-off response for the same request.
-            if hide_result.is_ok() {
-                if let Some(state) = state {
-                    allow_err!(super::set_privacy_mode_state(
-                        conn_id,
-                        state,
-                        PRIVACY_MODE_IMPL.to_string(),
-                        1_000
-                    ));
-                }
+            if let Some(state) = state {
+                allow_err!(super::set_privacy_mode_state(
+                    conn_id,
+                    state,
+                    PRIVACY_MODE_IMPL.to_string(),
+                    1_000
+                ));
             }
-            self.conn_id = INVALID_PRIVACY_MODE_CONN_ID.to_owned();
+            self.conn_id = INVALID_PRIVACY_MODE_CONN_ID;
             self.hwnd = 0;
         }
-
-        hide_result.map(|_| ())
+        Ok(())
     }
 
     #[inline]
@@ -206,7 +196,7 @@ impl PrivacyModeImpl {
             bail!("Cannot get parent of current exe file");
         };
 
-        let dll_file = cur_dir.join("WindowInjection.dll");
+        let dll_file = cur_dir.join(PRIVACY_WINDOW_DLL);
         if !dll_file.exists() {
             bail!(
                 "Failed to find required file {}",
@@ -214,12 +204,6 @@ impl PrivacyModeImpl {
             );
         }
 
-        if wait_find_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS).is_ok() {
-            log::info!("Privacy window is ready");
-            return Ok(());
-        }
-
-        // let cmdline = cur_dir.join("MiniBroker.exe").to_string_lossy().to_string();
         let cmdline = cur_dir
             .join(INJECTED_PROCESS_EXE)
             .to_string_lossy()
@@ -315,7 +299,11 @@ impl PrivacyModeImpl {
             self.handlers.hthread = proc_info.hThread as _;
             self.handlers.hprocess = proc_info.hProcess as _;
 
-            if let Err(e) = wait_find_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS) {
+            if let Err(e) = wait_find_privacy_hwnds_impl(
+                self.handlers.hprocess,
+                PRIVACY_WINDOW_WAIT_MILLIS,
+                false,
+            ) {
                 self.handlers.reset();
                 return Err(e);
             }
@@ -330,7 +318,11 @@ impl PrivacyModeImpl {
     }
 
     fn show_privacy_windows(&mut self, conn_id: i32, hook_input: bool) -> ResultType<()> {
-        let hwnds = wait_find_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS)?;
+        let hwnds = wait_find_privacy_hwnds_impl(
+            self.handlers.hprocess,
+            PRIVACY_WINDOW_WAIT_MILLIS,
+            false,
+        )?;
         if hwnds.is_empty() {
             bail!("No privacy window created");
         }
@@ -338,13 +330,16 @@ impl PrivacyModeImpl {
         if hook_input {
             super::win_input::hook()?;
         }
-        match set_privacy_windows_visible(&hwnds, true) {
+        match request_privacy_windows(&hwnds) {
             Ok(_) => {
                 let visible_hwnds =
-                    match wait_find_visible_privacy_hwnds(PRIVACY_WINDOW_WAIT_MILLIS) {
+                    match wait_find_privacy_hwnds_impl(
+                        self.handlers.hprocess,
+                        PRIVACY_WINDOW_WAIT_MILLIS,
+                        true,
+                    ) {
                         Ok(hwnds) => hwnds,
                         Err(e) => {
-                            allow_err!(set_privacy_windows_visible(&hwnds, false));
                             if hook_input {
                                 allow_err!(super::win_input::unhook());
                             }
@@ -352,7 +347,6 @@ impl PrivacyModeImpl {
                         }
                     };
                 let Some(hwnd) = visible_hwnds.first() else {
-                    allow_err!(set_privacy_windows_visible(&hwnds, false));
                     if hook_input {
                         allow_err!(super::win_input::unhook());
                     }
@@ -363,7 +357,6 @@ impl PrivacyModeImpl {
                 Ok(())
             }
             Err(e) => {
-                allow_err!(set_privacy_windows_visible(&hwnds, false));
                 if hook_input {
                     allow_err!(super::win_input::unhook());
                 }
@@ -425,14 +418,6 @@ unsafe fn inject_dll<'a>(hproc: HANDLE, hthread: HANDLE, dll_file: &'a str) -> R
     Ok(())
 }
 
-fn wait_find_privacy_hwnds(msecs: u128) -> ResultType<Vec<HWND>> {
-    wait_find_privacy_hwnds_impl(msecs, false)
-}
-
-fn wait_find_visible_privacy_hwnds(msecs: u128) -> ResultType<Vec<HWND>> {
-    wait_find_privacy_hwnds_impl(msecs, true)
-}
-
 fn privacy_window_wait_millis(base_millis: u128, monitor_count: usize) -> u128 {
     if base_millis == 0 {
         return 0;
@@ -444,7 +429,11 @@ fn privacy_window_wait_millis(base_millis: u128, monitor_count: usize) -> u128 {
         + (monitor_count.saturating_sub(1) as u128) * PRIVACY_WINDOW_WAIT_EXTRA_MONITOR_MILLIS
 }
 
-fn wait_find_privacy_hwnds_impl(msecs: u128, require_visible: bool) -> ResultType<Vec<HWND>> {
+fn wait_find_privacy_hwnds_impl(
+    process: u64,
+    msecs: u128,
+    require_visible: bool,
+) -> ResultType<Vec<HWND>> {
     // This verifies initial turn-on coverage. If displays change during this
     // short poll window, the DLL refreshes overlays asynchronously, while this
     // check may still time out against the geometry sampled here.
@@ -456,7 +445,7 @@ fn wait_find_privacy_hwnds_impl(msecs: u128, require_visible: bool) -> ResultTyp
 
     let tm_begin = Instant::now();
     loop {
-        let hwnds = find_privacy_hwnds()?;
+        let hwnds = find_privacy_hwnds(process)?;
         let visible_hwnds = if require_visible {
             filter_visible_hwnds(&hwnds)
         } else {
@@ -491,7 +480,11 @@ fn wait_find_privacy_hwnds_impl(msecs: u128, require_visible: bool) -> ResultTyp
     }
 }
 
-fn find_privacy_hwnds() -> ResultType<Vec<HWND>> {
+fn find_privacy_hwnds(process: u64) -> ResultType<Vec<HWND>> {
+    let expected = unsafe { GetProcessId(process as HANDLE) };
+    if expected == 0 {
+        bail!("Privacy process is unavailable");
+    }
     let class_name = CString::new(PRIVACY_WINDOW_CLASS)?;
     let wndname = CString::new(PRIVACY_WINDOW_NAME)?;
     let mut hwnds = Vec::new();
@@ -507,7 +500,11 @@ fn find_privacy_hwnds() -> ResultType<Vec<HWND>> {
             if hwnd.is_null() {
                 break;
             }
-            hwnds.push(hwnd);
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, &mut owner);
+            if owner == expected {
+                hwnds.push(hwnd);
+            }
             after = hwnd;
         }
     }
@@ -522,20 +519,12 @@ fn filter_visible_hwnds(hwnds: &[HWND]) -> Vec<HWND> {
         .collect()
 }
 
-fn set_privacy_windows_visible(hwnds: &[HWND], show: bool) -> ResultType<usize> {
-    if hwnds.is_empty() {
-        return Ok(0);
-    };
-    let message = if show {
-        WM_RUSTDESK_SHOW_WINDOWS
-    } else {
-        WM_RUSTDESK_HIDE_WINDOWS
-    };
+fn request_privacy_windows(hwnds: &[HWND]) -> ResultType<usize> {
     let mut posted = 0;
     let mut first_error = None;
     for &hwnd in hwnds {
         unsafe {
-            if FALSE == PostMessageA(hwnd, message, 0, 0) {
+            if FALSE == PostMessageA(hwnd, WM_IDESK_SHOW_WINDOWS, 0, 0) {
                 if first_error.is_none() {
                     first_error = Some(Error::last_os_error());
                 }

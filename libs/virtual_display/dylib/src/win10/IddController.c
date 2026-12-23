@@ -91,18 +91,7 @@ BOOL InstallUpdate(LPCWSTR fullInfPath, PBOOL rebootRequired)
         if (error != 0)
         {
             LPSTR errorString = formatErrorString(error);
-            switch (error)
-            {
-            case 0x109:
-                SetLastMsg("Failed InstallUpdate UpdateDriverForPlugAndPlayDevicesW, error: 0x%x, %s  Please try: Reinstall RustDesk with the cert option.\n", error, errorString == NULL ? "(NULL)\n" : errorString);
-                break;
-            case 0xe0000247:
-                SetLastMsg("Failed InstallUpdate UpdateDriverForPlugAndPlayDevicesW, error: 0x%x, %s  Please try: \n1. Check the device manager and event viewer.\n2. Uninstall \"RustDeskIddDriver Device\" in device manager, then reinstall RustDesk with the cert option.\n", error, errorString == NULL ? "(NULL)\n" : errorString);
-                break;
-            default:
-                SetLastMsg("Failed InstallUpdate UpdateDriverForPlugAndPlayDevicesW, error: 0x%x, %s  Please try: Check the device manager and event viewer.\n", error, errorString == NULL ? "(NULL)\n" : errorString);
-                break;
-            }
+            SetLastMsg("Failed to update the display driver, error: 0x%x, %s  Check the driver signature, Device Manager and Event Viewer.\n", error, errorString == NULL ? "(NULL)\n" : errorString);
             if (errorString != NULL)
             {
                 LocalFree(errorString);

@@ -54,7 +54,7 @@ const CONFIG_STORE_LOG_INTERVAL: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
 lazy_static::lazy_static! {
-    pub static ref ORG: RwLock<String> = RwLock::new("com.carriez".to_owned());
+    pub static ref ORG: RwLock<String> = RwLock::new("com.idesk".to_owned());
 }
 
 type Size = (i32, i32, i32, i32);
@@ -68,7 +68,7 @@ lazy_static::lazy_static! {
     static ref ONLINE: Mutex<HashMap<String, i64>> = Default::default();
     pub static ref PROD_RENDEZVOUS_SERVER: RwLock<String> = RwLock::new("".to_owned());
     pub static ref EXE_RENDEZVOUS_SERVER: RwLock<String> = Default::default();
-    pub static ref APP_NAME: RwLock<String> = RwLock::new("RustDesk".to_owned());
+    pub static ref APP_NAME: RwLock<String> = RwLock::new("iDesk".to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
     pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
@@ -96,16 +96,6 @@ lazy_static::lazy_static! {
     pub static ref APP_HOME_DIR: RwLock<String> = Default::default();
 }
 
-pub const LINK_DOCS_HOME: &str = "https://rustdesk.com/docs/en/";
-pub const LINK_DOCS_X11_REQUIRED: &str = "https://rustdesk.com/docs/en/manual/linux/#x11-required";
-
-lazy_static::lazy_static! {
-    pub static ref HELPER_URL: HashMap<&'static str, &'static str> = HashMap::from([
-        ("rustdesk docs home", LINK_DOCS_HOME),
-        ("rustdesk docs x11-required", LINK_DOCS_X11_REQUIRED),
-        ]);
-}
-
 const NUM_CHARS: &[char] = &['0', '1', '2', '3', '4', '5', '6', '7', '8', '9'];
 
 const CHARS: &[char] = &[
@@ -130,11 +120,25 @@ pub const RENDEZVOUS_SERVERS: &[&str] =
     &[non_empty_or(option_env!("RENDEZVOUS_SERVER"), "snoss.cc")];
 pub const RS_PUB_KEY: &str = non_empty_or(
     option_env!("RS_PUB_KEY"),
-    "h7VMnMh9WDADvXDSgtHvN3eZ9lj5xizV2piUeh7nUTQ=",
+    "tWMkd5EevcIDhNvIjqovXk67ywTBdYWVHmD24x0RbtI=",
 );
 pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://snoss.cc");
 
 pub const RENDEZVOUS_PORT: i32 = 21116;
+
+/// Match only this build's ID endpoint. A different port on the same host
+/// may be a separate deployment with its own API and verification key.
+pub fn is_bundled_rendezvous_server(server: &str) -> bool {
+    let address = crate::socket_client::check_port(server, RENDEZVOUS_PORT);
+    RENDEZVOUS_SERVERS.iter().any(|host| {
+        !host.is_empty()
+            && address.eq_ignore_ascii_case(&crate::socket_client::check_port(host, RENDEZVOUS_PORT))
+    })
+}
+
+// These ports are for client listeners only, separate from the server ports.
+pub const DIRECT_ACCESS_PORT: i32 = 21218;
+pub const LAN_DISCOVERY_PORT: u16 = 21219;
 pub const RELAY_PORT: i32 = 21117;
 pub const WS_RENDEZVOUS_PORT: i32 = 21118;
 pub const WS_RELAY_PORT: i32 = 21119;
@@ -797,31 +801,20 @@ impl Config {
             config.id = id;
             id_valid = true;
             store |= store2;
-        } else if
-        // Comment out for forward compatible
-        // crate::get_modified_time(&Self::file_(""))
-        // .checked_sub(std::time::Duration::from_secs(30)) // allow modification during installation
-        // .unwrap_or_else(crate::get_exe_time)
-        // < crate::get_exe_time()
-        // &&
-        !config.id.is_empty()
+        } else if !config.id.is_empty()
             && config.enc_id.is_empty()
+            && !config.key_pair.0.is_empty()
             && !decrypt_str_or_original(&config.id, PASSWORD_ENC_VERSION).1
         {
+            // Preserve an existing legacy installation but never provision a
+            // fresh profile from a bare plaintext id in a config template.
             id_valid = true;
             store = true;
         }
         if !id_valid {
             log::warn!("ID is invalid, generating new one");
-            for _ in 0..3 {
-                if let Some(id) = Config::gen_id() {
-                    config.id = id;
-                    store = true;
-                    break;
-                } else {
-                    log::error!("Failed to generate new id");
-                }
-            }
+            config.generate_new_id();
+            store = true;
         }
         if store {
             config.store();
@@ -1087,34 +1080,34 @@ impl Config {
     }
 
     pub fn get_rendezvous_server() -> String {
-        let mut rendezvous_server = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
-        if rendezvous_server.is_empty() {
-            rendezvous_server = Self::get_option("custom-rendezvous-server");
+        let servers = Self::get_rendezvous_servers();
+        let cached = CONFIG2.read().unwrap().rendezvous_server.clone();
+        Self::select_rendezvous_server(&servers, &cached)
+    }
+
+    // Latency measurements can outlive a server change. Never reuse a
+    // cached host outside the current list, including after a reset.
+    fn select_rendezvous_server(servers: &[String], cached: &str) -> String {
+        let mut addresses = servers
+            .iter()
+            .map(|s| crate::socket_client::check_port(s, RENDEZVOUS_PORT));
+        let first = addresses.next().unwrap_or_default();
+        if servers.len() <= 1 || cached.is_empty() {
+            return first;
         }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
-        }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = CONFIG2.read().unwrap().rendezvous_server.clone();
-        }
-        if rendezvous_server.is_empty() {
-            rendezvous_server = Self::get_rendezvous_servers()
-                .drain(..)
-                .next()
-                .unwrap_or_default();
-        }
-        if !rendezvous_server.contains(':') {
-            rendezvous_server = format!("{rendezvous_server}:{RENDEZVOUS_PORT}");
-        }
-        rendezvous_server
+        let cached = crate::socket_client::check_port(cached, RENDEZVOUS_PORT);
+        addresses
+            .find(|s| s.eq_ignore_ascii_case(&cached))
+            .unwrap_or(first)
     }
 
     pub fn get_rendezvous_servers() -> Vec<String> {
-        let s = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
+        // An explicit ID server is the entire retry list, even when offline.
+        let s = Self::get_option("custom-rendezvous-server");
         if !s.is_empty() {
             return vec![s];
         }
-        let s = Self::get_option("custom-rendezvous-server");
+        let s = EXE_RENDEZVOUS_SERVER.read().unwrap().clone();
         if !s.is_empty() {
             return vec![s];
         }
@@ -1161,11 +1154,18 @@ impl Config {
         }
     }
 
-    pub fn set_id(id: &str) {
+    /// Mirror the ID read from the running service, including an automatic
+    /// reassignment after a collision. This is not an IPC write handler.
+    pub fn sync_id_from_service(id: &str) {
+        if id.is_empty() {
+            return;
+        }
         let mut config = CONFIG.write().unwrap();
         if id == config.id {
             return;
         }
+        config.key_confirmed = false;
+        config.keys_confirmed.clear();
         config.id = id.into();
         config.store();
     }
@@ -1196,54 +1196,16 @@ impl Config {
         std::cmp::max(CONFIG2.read().unwrap().serial, SERIAL)
     }
 
-    #[cfg(any(target_os = "android", target_os = "ios"))]
-    fn gen_id() -> Option<String> {
-        Self::get_auto_id()
-    }
-
-    #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn gen_id() -> Option<String> {
-        let hostname_as_id = BUILTIN_SETTINGS
-            .read()
-            .unwrap()
-            .get(keys::OPTION_ALLOW_HOSTNAME_AS_ID)
-            .map(|v| option2bool(keys::OPTION_ALLOW_HOSTNAME_AS_ID, v))
-            .unwrap_or(false);
-        if hostname_as_id {
-            match whoami::fallible::hostname() {
-                Ok(h) => Some(h.replace(" ", "-")),
-                Err(e) => {
-                    log::warn!("Failed to get hostname, \"{}\", fallback to auto id", e);
-                    Self::get_auto_id()
-                }
-            }
-        } else {
-            Self::get_auto_id()
-        }
-    }
-
-    fn get_auto_id() -> Option<String> {
-        #[cfg(any(target_os = "android", target_os = "ios"))]
-        {
-            return Some(
-                rand::thread_rng()
-                    .gen_range(1_000_000_000..2_000_000_000)
-                    .to_string(),
-            );
-        }
-
-        #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        {
-            let mut id = 0u32;
-            if let Ok(Some(ma)) = mac_address::get_mac_address() {
-                for x in &ma.bytes()[2..] {
-                    id = (id << 8) | (*x as u32);
-                }
-                id &= 0x1FFFFFFF;
-                log::info!("Generated id {}", id);
-                Some(id.to_string())
-            } else {
-                None
+    fn generate_new_id(&mut self) {
+        // Device names and signed client settings never select a local ID.
+        let mut rng = rand::thread_rng();
+        loop {
+            let next = rng.gen_range(1_000_000_000..2_000_000_000).to_string();
+            if next != self.id {
+                self.id = next;
+                self.key_confirmed = false;
+                self.keys_confirmed.clear();
+                break;
             }
         }
     }
@@ -1358,15 +1320,6 @@ impl Config {
             .unwrap_or(false)
     }
 
-    pub fn is_disable_change_id() -> bool {
-        BUILTIN_SETTINGS
-            .read()
-            .unwrap()
-            .get(keys::OPTION_DISABLE_CHANGE_ID)
-            .map(|v| v == "Y")
-            .unwrap_or(false)
-    }
-
     pub fn is_disable_unlock_pin() -> bool {
         BUILTIN_SETTINGS
             .read()
@@ -1377,14 +1330,16 @@ impl Config {
     }
 
     pub fn get_id() -> String {
-        let mut id = CONFIG.read().unwrap().id.clone();
-        if id.is_empty() {
-            if let Some(tmp) = Config::gen_id() {
-                id = tmp;
-                Config::set_id(&id);
-            }
+        let id = CONFIG.read().unwrap().id.clone();
+        if !id.is_empty() {
+            return id;
         }
-        id
+        let mut config = CONFIG.write().unwrap();
+        if config.id.is_empty() {
+            config.generate_new_id();
+            config.store();
+        }
+        config.id.clone()
     }
 
     pub fn get_id_or(b: String) -> String {
@@ -1467,12 +1422,10 @@ impl Config {
     }
 
     pub fn update_id() {
-        // to-do: how about if one ip register a lot of ids?
-        let id = Self::get_id();
-        let mut rng = rand::thread_rng();
-        let new_id = rng.gen_range(1_000_000_000..2_000_000_000).to_string();
-        Config::set_id(&new_id);
-        log::info!("id updated from {} to {}", id, new_id);
+        let mut config = CONFIG.write().unwrap();
+        config.generate_new_id();
+        config.store();
+        log::info!("Generated a new device ID after a registration conflict");
     }
 
     /// Sets the local permanent password.
@@ -1782,6 +1735,45 @@ impl Config {
 
     pub fn get() -> Config {
         return CONFIG.read().unwrap().clone();
+    }
+
+    fn preserve_identity(&mut self, current: &Self) {
+        self.id.clone_from(&current.id);
+        self.enc_id.clone_from(&current.enc_id);
+        self.key_pair.clone_from(&current.key_pair);
+        self.key_confirmed = current.key_confirmed;
+        self.keys_confirmed.clone_from(&current.keys_confirmed);
+    }
+
+    /// An installer may carry a saved portable identity into a new service
+    /// profile. Later imports must keep the service's existing registration.
+    pub fn for_install_import(mut self, current: &Self) -> Option<Self> {
+        // An auto-generated ID can already exist before the first key pair.
+        if !current.id.is_empty() || !current.enc_id.is_empty() {
+            self.preserve_identity(current);
+        } else {
+            let (id, saved, _) = decrypt_str_or_original(&self.enc_id, PASSWORD_ENC_VERSION);
+            if !self.id.is_empty() || !saved || id.is_empty() || self.is_empty() {
+                return None;
+            }
+        }
+        Some(self)
+    }
+
+    /// A GUI can sync settings but cannot replace the host's ID or its keys.
+    /// Check under the write lock so a stale sync cannot undo collision recovery.
+    pub fn set_from_ipc(mut incoming: Self) -> Result<bool> {
+        let mut current = CONFIG.write().unwrap();
+        if incoming.id != current.id {
+            return Err(anyhow!("Cannot replace the local device ID over IPC"));
+        }
+        incoming.preserve_identity(&current);
+        if *current == incoming {
+            return Ok(false);
+        }
+        *current = incoming;
+        current.store();
+        Ok(true)
     }
 
     pub fn set(cfg: Config) -> bool {
@@ -2318,6 +2310,76 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
+    // Keep the issuer and credentials in the same write. Neither a partially
+    // updated login nor an unscoped token from an older build is usable.
+    fn account_matches(&self, scope: &str) -> bool {
+        !scope.is_empty()
+            && self.options.get("account-scope").map(String::as_str) == Some(scope)
+            && self
+                .options
+                .get("access_token")
+                .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn account_option(scope: &str, key: &str) -> String {
+        let config = LOCAL_CONFIG.read().unwrap();
+        if config.account_matches(scope) {
+            return config.options.get(key).cloned().unwrap_or_default();
+        }
+        String::new()
+    }
+
+    pub fn save_account(scope: String, token: String, user: String) {
+        if scope.is_empty() || token.is_empty() {
+            return;
+        }
+        let mut config = LOCAL_CONFIG.write().unwrap();
+        config.options.insert("account-scope".into(), scope);
+        config.options.insert("access_token".into(), token);
+        config.options.insert("user_info".into(), user);
+        config.store();
+    }
+
+    pub fn update_account_user(scope: &str, token: &str, user: String) {
+        let mut config = LOCAL_CONFIG.write().unwrap();
+        if config.account_matches(scope)
+            && config.options.get("access_token").map(String::as_str) == Some(token)
+            && config.options.get("user_info") != Some(&user)
+        {
+            config.options.insert("user_info".into(), user);
+            config.store();
+        }
+    }
+
+    // Return the removed issuer and token from the same locked snapshot. An
+    // unrelated session written by another process must never be revoked.
+    pub fn clear_other_account(scope: &str) -> Option<(String, String)> {
+        let mut config = LOCAL_CONFIG.write().unwrap();
+        let keys = ["access_token", "user_info", "account-scope"];
+        if config.account_matches(scope) || !keys.iter().any(|k| config.options.contains_key(*k)) {
+            return None;
+        }
+        // A long-lived window can still hold an older session after another
+        // process has signed in. Do not erase that login or unrelated settings.
+        let mut disk = Self::load();
+        let same = keys
+            .iter()
+            .all(|k| disk.options.get(*k) == config.options.get(*k));
+        let issuer = config.options.remove("account-scope").unwrap_or_default();
+        let token = config.options.remove("access_token").unwrap_or_default();
+        config.options.remove("user_info");
+        if same {
+            for key in keys {
+                disk.options.remove(key);
+            }
+            disk.store();
+            Ab::remove();
+            Group::remove();
+            return Some((issuer, token));
+        }
+        Some(Default::default())
+    }
+
     fn load() -> LocalConfig {
         Config::load_::<LocalConfig>("_local")
     }
@@ -2704,6 +2766,8 @@ impl AbEntry {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct Ab {
+    #[serde(default, deserialize_with = "deserialize_string")]
+    pub account_scope: String,
     #[serde(
         default,
         deserialize_with = "deserialize_string",
@@ -2830,6 +2894,8 @@ pub struct DeviceGroup {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct Group {
+    #[serde(default, deserialize_with = "deserialize_string")]
+    pub account_scope: String,
     #[serde(
         default,
         deserialize_with = "deserialize_string",
@@ -3108,6 +3174,43 @@ impl Status {
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
+    #[test]
+    fn local_account_requires_a_matching_issuer_and_a_token() {
+        let mut cfg = LocalConfig::default();
+        cfg.options.insert("access_token".into(), "example".into());
+        // A legacy token cannot be attributed to the server of a new build.
+        assert!(!cfg.account_matches("server-a"));
+        cfg.options.insert("account-scope".into(), "server-a".into());
+        assert!(cfg.account_matches("server-a"));
+        assert!(!cfg.account_matches("server-b"));
+        assert!(!cfg.account_matches(""));
+        cfg.options.remove("access_token");
+        assert!(!cfg.account_matches("server-a"));
+    }
+
+    #[test]
+    fn rendezvous_cache_stays_within_the_current_server_list() {
+        let custom = "custom.invalid:32116";
+        let bundled = RENDEZVOUS_SERVERS[0];
+        assert_eq!(
+            Config::select_rendezvous_server(&[custom.into()], bundled),
+            custom
+        );
+        assert_eq!(
+            Config::select_rendezvous_server(&[bundled.into()], custom),
+            crate::socket_client::check_port(bundled, RENDEZVOUS_PORT)
+        );
+        let pool = ["first.invalid".into(), "second.invalid".into()];
+        assert_eq!(
+            Config::select_rendezvous_server(&pool, custom),
+            "first.invalid:21116"
+        );
+        assert_eq!(
+            Config::select_rendezvous_server(&pool, "SECOND.invalid:21116"),
+            "second.invalid:21116"
+        );
+    }
+
     static CONFIG_STATE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     struct ConfigStateTestGuard {
@@ -3171,6 +3274,53 @@ mod tests {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let _state_guard = ConfigStateTestGuard::new(config, hard_settings);
         test()
+    }
+
+    #[test]
+    fn automatic_ids_are_stable_until_a_collision() {
+        with_config_and_hard_settings(Config::default(), HashMap::new(), || {
+            let _restore = ConfigFileRestoreGuard::new(Config::file());
+            let initial = Config::get_id();
+            assert_eq!(initial.len(), 10);
+            assert!(initial.bytes().all(|b| b.is_ascii_digit()));
+            assert_eq!(Config::get_id(), initial);
+            Config::set_key_confirmed(true);
+            Config::set_host_key_confirmed("test", true);
+            let stale = Config::get();
+            Config::update_id();
+            let next = Config::get_id();
+            assert_ne!(next, initial);
+            assert_eq!(next.len(), 10);
+            assert!(next.bytes().all(|b| b.is_ascii_digit()));
+            assert!(!Config::get_key_confirmed());
+            assert!(!Config::get_host_key_confirmed("test"));
+            assert!(Config::set_from_ipc(stale).is_err());
+            assert_eq!(Config::get_id(), next);
+        });
+    }
+
+    #[test]
+    fn installation_carries_a_saved_identity_only_into_a_new_profile() {
+        let mut source = Config::default();
+        source.key_pair = (vec![1], vec![2]);
+        source.id = "workstation".into();
+        assert!(source.clone().for_install_import(&Config::default()).is_none());
+        source.id.clear();
+        source.enc_id =
+            encrypt_str_or_original("1234567890", PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
+        assert_eq!(
+            source.clone().for_install_import(&Config::default()).unwrap(),
+            source
+        );
+        let mut installed = Config::default();
+        installed.enc_id = "existing".into();
+        assert_eq!(source.clone().for_install_import(&installed).unwrap(), installed);
+        installed.enc_id.clear();
+        installed.id = "legacy-name".into();
+        installed.key_pair = (vec![3], vec![4]);
+        installed.key_confirmed = true;
+        let imported = source.for_install_import(&installed).unwrap();
+        assert_eq!(imported, installed);
     }
 
     #[test]

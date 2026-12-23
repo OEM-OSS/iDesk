@@ -16,7 +16,7 @@ use base::message_proto::*;
 use bytes::Bytes;
 use hbb_common::{
     allow_err,
-    config::{Config, LocalConfig, PeerConfig},
+    config::{Config, PeerConfig},
     get_version_number, log,
     rendezvous_proto::ConnType,
     tokio::{
@@ -579,7 +579,7 @@ impl<T: InvokeUiSession> Session<T> {
     }
 
     pub fn get_audit_server(&self, typ: String) -> String {
-        if LocalConfig::get_option("access_token").is_empty() {
+        if crate::get_local_option("access_token").is_empty() {
             return "".to_owned();
         }
         crate::get_audit_server(
@@ -1688,7 +1688,7 @@ impl<T: InvokeUiSession> Session<T> {
 
     pub fn printer_response(&self, id: i32, path: String, printer_name: String) {
         self.printer_names.write().unwrap().insert(id, printer_name);
-        let to = std::env::temp_dir().join(format!("rustdesk_printer_{id}"));
+        let to = std::env::temp_dir().join(format!("idesk_printer_{id}"));
         self.send(Data::SendFiles((
             id,
             base::fs::JobType::Printer,
@@ -1876,12 +1876,22 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         self.on_connected(self.lc.read().unwrap().conn_type);
         #[cfg(windows)]
         {
-            let mut path = std::env::temp_dir();
-            path.push(self.get_id());
-            let path = path.with_extension(crate::get_app_name().to_lowercase());
-            std::fs::File::create(&path).ok();
-            if let Some(path) = path.to_str() {
-                crate::platform::windows::add_recent_document(&path);
+            let id = self.get_id();
+            // A recent item is a marker, never a path or a place to store connection keys.
+            // Append the extension so dotted IDs and IPv4 addresses keep their last component.
+            if id.chars().next().is_some_and(char::is_alphanumeric)
+                && id.chars().all(|c| c.is_alphanumeric() || "-_.@".contains(c))
+            {
+                let ext = crate::get_app_name().to_lowercase();
+                let path = std::env::temp_dir().join(format!("{id}.{ext}"));
+                let created = std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
+                if created.is_ok()
+                    || path.symlink_metadata().is_ok_and(|m| m.is_file() && m.len() == 0)
+                {
+                    if let Some(path) = path.to_str() {
+                        crate::platform::windows::add_recent_document(path);
+                    }
+                }
             }
         }
         if !pi.windows_sessions.sessions.is_empty() {
@@ -1977,7 +1987,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (sender, mut receiver) = mpsc::unbounded_channel::<Data>();
     *handler.sender.write().unwrap() = Some(sender.clone());
-    let token = LocalConfig::get_option("access_token");
+    let token = crate::get_local_option("access_token");
     let key = crate::get_key(false).await;
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if handler.is_port_forward() {
@@ -2055,7 +2065,7 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                 || handler.args[2].parse::<i32>().unwrap_or(0) <= 0
                 || port <= 0
             {
-                handler.on_error("Invalid arguments, usage:<br><br> rustdesk --port-forward remote-id listen-port remote-host remote-port");
+                handler.on_error("Invalid arguments, usage:<br><br> idesk --port-forward remote-id listen-port remote-host remote-port");
             }
             let remote_host = handler.args[1].clone();
             let remote_port = handler.args[2].parse::<i32>().unwrap_or(0);

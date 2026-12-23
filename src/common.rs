@@ -51,7 +51,7 @@ pub enum GrabState {
 pub type NotifyMessageBox = fn(String, String, String, String) -> dyn Future<Output = ()>;
 
 // the executable name of the portable version
-pub const PORTABLE_APPNAME_RUNTIME_ENV_KEY: &str = "RUSTDESK_APPNAME";
+pub const PORTABLE_APPNAME_RUNTIME_ENV_KEY: &str = "IDESK_APPNAME";
 
 pub const PLATFORM_WINDOWS: &str = "Windows";
 pub const PLATFORM_LINUX: &str = "Linux";
@@ -802,12 +802,9 @@ pub async fn get_rendezvous_server(ms_timeout: u64) -> (String, Vec<String>, boo
     let (mut a, mut b) = get_rendezvous_server_(ms_timeout);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     let (mut a, mut b) = get_rendezvous_server_(ms_timeout).await;
-    #[cfg(windows)]
-    if let Ok(lic) = crate::platform::get_license_from_exe_name() {
-        if !lic.host.is_empty() {
-            a = lic.host;
-        }
-    }
+    // The service (or local Config on mobile) has already resolved any
+    // executable defaults behind the user's explicitly configured server.
+    a = socket_client::check_port(a, config::RENDEZVOUS_PORT);
     let mut b: Vec<String> = b
         .drain(..)
         .map(|x| socket_client::check_port(x, config::RENDEZVOUS_PORT))
@@ -1067,7 +1064,7 @@ pub fn is_modifier(evt: &KeyEvent) -> bool {
 }
 
 pub fn check_software_update() {
-    if is_custom_client() {
+    if !crate::update_metadata::online_updates_enabled() {
         return;
     }
     let opt = LocalConfig::get_option(keys::OPTION_ENABLE_CHECK_UPDATE);
@@ -1106,10 +1103,10 @@ pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String>
     };
     let segments = segments.collect::<Vec<_>>();
     let release_id = match segments.as_slice() {
-        ["rustdesk", "rustdesk", "releases", "tag", release_id] => *release_id,
-        ["rustdesk", "rustdesk", "releases", "tag", release_id, ""] => *release_id,
+        ["OEM-OSS", "iDesk", "releases", "tag", release_id] => *release_id,
+        ["OEM-OSS", "iDesk", "releases", "tag", release_id, ""] => *release_id,
         _ => bail!(
-            "Update URL is not a RustDesk release tag URL: {}",
+            "Update URL is not an iDesk release tag URL: {}",
             update_url
         ),
     };
@@ -1182,63 +1179,16 @@ fn process_software_update_check_response(bytes: Bytes) -> ResultType<()> {
     Ok(())
 }
 
-// No need to check `danger_accept_invalid_cert` for now.
-// Because the url is always `https://api.rustdesk.com/version/latest`.
-#[tokio::main(flavor = "current_thread")]
-pub async fn do_check_software_update() -> hbb_common::ResultType<()> {
-    let (request, url) =
-        hbb_common::version_check_request(hbb_common::VER_TYPE_RUSTDESK_CLIENT.to_string());
-    let proxy_conf = Config::get_socks();
-    let tls_url = get_url_for_tls(&url, &proxy_conf);
-    let tls_type = get_cached_tls_type(tls_url);
-    let is_tls_not_cached = tls_type.is_none();
-    let tls_type = tls_type.unwrap_or(TlsType::Rustls);
-    let client = create_http_client_async(tls_type, false);
-    let latest_release_response: ResultType<_> = match client.post(&url).json(&request).send().await
-    {
-        Ok(resp) => Ok((tls_type, resp)),
-        Err(err) => {
-            if is_tls_not_cached && err.is_request() {
-                let tls_type = TlsType::NativeTls;
-                let client = create_http_client_async(tls_type, false);
-                match client.post(&url).json(&request).send().await {
-                    Ok(resp) => Ok((tls_type, resp)),
-                    Err(err) => Err(err.into()),
-                }
-            } else {
-                Err(err.into())
-            }
-        }
-    };
-    let response_bytes = match latest_release_response {
-        Ok((used_tls_type, response)) => {
-            upsert_tls_cache(tls_url, used_tls_type, false);
-            let status = response.status();
-            if !status.is_success() {
-                Err(anyhow!(
-                    "Software update check failed with HTTP status: {status}"
-                ))
-            } else {
-                response.bytes().await.map_err(|err| err.into())
-            }
-        }
-        Err(err) => Err(err),
-    };
-    let result = response_bytes.and_then(process_software_update_check_response);
-    if result.is_err() {
-        clear_software_update_url();
-    }
-    result
+// No signed iDesk update feed is configured. Never send device information
+// to a third-party version service from either the GUI or system service.
+pub fn do_check_software_update() -> hbb_common::ResultType<()> {
+    clear_software_update_url();
+    Ok(())
 }
 
 #[inline]
 pub fn get_app_name() -> String {
     hbb_common::config::APP_NAME.read().unwrap().clone()
-}
-
-#[inline]
-pub fn is_rustdesk() -> bool {
-    hbb_common::config::APP_NAME.read().unwrap().eq("RustDesk")
 }
 
 #[inline]
@@ -1248,31 +1198,65 @@ pub fn get_uri_prefix() -> String {
 
 #[cfg(target_os = "macos")]
 pub fn get_full_name() -> String {
-    format!(
-        "{}.{}",
-        hbb_common::config::ORG.read().unwrap(),
-        hbb_common::config::APP_NAME.read().unwrap(),
-    )
+    "com.idesk.tunnel".to_owned()
 }
 
 pub fn is_setup(name: &str) -> bool {
     !config::is_disable_installation() && name.to_lowercase().ends_with("install.exe")
 }
 
+fn replace_server_options(
+    options: &mut HashMap<String, String>,
+    server: crate::custom_server::CustomServer,
+) {
+    for (name, value) in [
+        (keys::OPTION_CUSTOM_RENDEZVOUS_SERVER, server.host),
+        (keys::OPTION_RELAY_SERVER, server.relay),
+        (keys::OPTION_API_SERVER, server.api),
+        (keys::OPTION_KEY, server.key),
+    ] {
+        if value.is_empty() {
+            options.remove(name);
+        } else {
+            options.insert(name.to_owned(), value);
+        }
+    }
+}
+
+/// Submit the four settings together. Restarting after the ID alone could
+/// register on the new server while the previous API and key were still set.
+pub(crate) fn set_server_config(server: crate::custom_server::CustomServer) -> ResultType<()> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let mut options = crate::ipc::get_server_options()?;
+        replace_server_options(&mut options, server);
+        crate::ipc::set_options_with_ack(options, true)?;
+        crate::ui_interface::refresh_options();
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let mut options = Config::get_options();
+        replace_server_options(&mut options, server);
+        crate::trusted_devices::config::set_options(options)?;
+        crate::ui_interface::reconcile_account();
+        #[cfg(target_os = "android")]
+        crate::rendezvous_mediator::RendezvousMediator::restart();
+        test_rendezvous_server();
+    }
+    Ok(())
+}
+
 pub fn get_custom_rendezvous_server(custom: String) -> String {
+    if !custom.is_empty() {
+        return custom;
+    }
     #[cfg(windows)]
     if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
         if !lic.host.is_empty() {
             return lic.host.clone();
         }
     }
-    if !custom.is_empty() {
-        return custom;
-    }
-    if !config::PROD_RENDEZVOUS_SERVER.read().unwrap().is_empty() {
-        return config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone();
-    }
-    "".to_owned()
+    config::PROD_RENDEZVOUS_SERVER.read().unwrap().clone()
 }
 
 #[inline]
@@ -1284,27 +1268,24 @@ pub fn get_api_server(api: String, custom: String) -> String {
     if res.ends_with('/') {
         res.pop();
     }
-    if res.starts_with("https")
-        && res.ends_with(":21114")
-        && get_builtin_option(keys::OPTION_ALLOW_HTTPS_21114) != "Y"
-    {
-        return res.replace(":21114", "");
-    }
     res
 }
 
 fn get_api_server_(api: String, custom: String) -> String {
+    // An explicit API, including an explicit HTTPS port, is authoritative.
+    if !api.is_empty() {
+        return api;
+    }
     #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.api.is_empty() {
-            return lic.api.clone();
+    if custom.is_empty() {
+        if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+            if !lic.api.is_empty() {
+                return lic.api;
+            }
         }
     }
-    if !api.is_empty() {
-        return api.to_owned();
-    }
     let s0 = get_custom_rendezvous_server(custom);
-    if !s0.is_empty() {
+    if !s0.is_empty() && !config::is_bundled_rendezvous_server(&s0) {
         let s = crate::increase_port(&s0, -2);
         if s == s0 {
             let s = if hbb_common::is_ipv6_str(&s) && !s.starts_with('[') {
@@ -1340,38 +1321,54 @@ pub fn get_tcp_punch_enabled() -> bool {
     )
 }
 
-pub fn get_udp_punch_enabled() -> bool {
-    config::option2bool(
-        keys::OPTION_ENABLE_UDP_PUNCH,
-        &get_local_option(keys::OPTION_ENABLE_UDP_PUNCH),
-    )
+// Use the actual destination, including an explicit peer@server, for transport
+// defaults. Do not classify an iDesk endpoint as public for API or audit use.
+fn transport_option<'a>(value: &'a str, server: &str) -> &'a str {
+    if !value.is_empty() {
+        return value;
+    }
+    if config::is_bundled_rendezvous_server(server) {
+        // This includes WebRTC. The peer may negotiate a direct ICE path.
+        return "Y";
+    }
+    if is_public(server) {
+        return value;
+    }
+    "N"
 }
 
-pub fn get_ipv6_punch_enabled() -> bool {
-    config::option2bool(
-        keys::OPTION_ENABLE_IPV6_PUNCH,
-        &get_local_option(keys::OPTION_ENABLE_IPV6_PUNCH),
-    )
+fn transport_enabled(key: &str, server: &str) -> bool {
+    let value = LocalConfig::get_option(key);
+    config::option2bool(key, transport_option(&value, server))
 }
 
-pub fn get_webrtc_enabled() -> bool {
-    config::option2bool(
-        keys::OPTION_ENABLE_WEBRTC,
-        &get_local_option(keys::OPTION_ENABLE_WEBRTC),
-    )
+pub fn get_udp_punch_enabled(server: &str) -> bool {
+    transport_enabled(keys::OPTION_ENABLE_UDP_PUNCH, server)
+}
+
+pub fn get_ipv6_punch_enabled(server: &str) -> bool {
+    transport_enabled(keys::OPTION_ENABLE_IPV6_PUNCH, server)
+}
+
+pub fn get_webrtc_enabled(server: &str) -> bool {
+    transport_enabled(keys::OPTION_ENABLE_WEBRTC, server)
 }
 
 pub fn get_local_option(key: &str) -> String {
-    let v = LocalConfig::get_option(key);
-    if key == keys::OPTION_ENABLE_UDP_PUNCH
-        || key == keys::OPTION_ENABLE_IPV6_PUNCH
-        || key == keys::OPTION_ENABLE_WEBRTC
-    {
-        if v.is_empty() {
-            if !is_public(&Config::get_rendezvous_server()) {
-                return "N".to_owned();
-            }
+    match key {
+        "account-scope" => return crate::ui_interface::account_scope(),
+        "access_token" | "user_info" => {
+            return LocalConfig::account_option(&crate::ui_interface::account_scope(), key);
         }
+        _ => {}
+    }
+    let v = LocalConfig::get_option(key);
+    if v.is_empty()
+        && (key == keys::OPTION_ENABLE_UDP_PUNCH
+            || key == keys::OPTION_ENABLE_IPV6_PUNCH
+            || key == keys::OPTION_ENABLE_WEBRTC)
+    {
+        return transport_option(&v, &Config::get_rendezvous_server()).to_owned();
     }
     if key == "lang" && (v == "pt" || v == "br") {
         return "pt-br".to_owned();
@@ -1409,36 +1406,54 @@ fn should_use_tcp_proxy_for_api_url(url: &str, api_url: &str) -> bool {
         return false;
     }
 
-    let target_host = url::Url::parse(url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()));
-    let api_host = url::Url::parse(api_url)
-        .ok()
-        .and_then(|parsed| parsed.host_str().map(|host| host.to_ascii_lowercase()));
+    let (Ok(target), Ok(api)) = (url::Url::parse(url), url::Url::parse(api_url)) else {
+        return false;
+    };
+    matches!(api.scheme(), "http" | "https")
+        && target.origin() == api.origin()
+        && target.path().starts_with(&format!("{}/", api.path().trim_end_matches('/')))
+}
 
-    matches!((target_host, api_host), (Some(target), Some(api)) if target == api)
+// A raw TCP proxy forwards a path only. If the user selected a different
+// API, do not send its requests to the bundled ID server on HTTP failure.
+fn api_proxy_allowed(server: &str, api: &str) -> bool {
+    !config::is_bundled_rendezvous_server(server)
+        || api.trim_end_matches('/') == config::API_SERVER.trim_end_matches('/')
 }
 
 #[inline]
 fn is_tcp_proxy_api_target(url: &str) -> bool {
-    should_use_tcp_proxy_for_api_url(url, &ui_get_api_server())
-}
-
-#[inline]
-fn should_throttle_log(url: &str) -> bool {
-    url::Url::parse(url)
-        .map(|parsed| parsed.path().ends_with("/api/heartbeat"))
-        .unwrap_or(false)
+    let api = ui_get_api_server();
+    should_use_tcp_proxy_for_api_url(url, &api)
+        && api_proxy_allowed(&get_tcp_proxy_addr(), &api)
 }
 
 macro_rules! api_log {
     ($level:ident, $url:expr, $interval:expr, $($arg:tt)+) => {{
-        if should_throttle_log($url) {
-            hbb_common::throttled_log!($interval, $level, $($arg)+);
-        } else {
-            log::$level!($($arg)+);
+        // Separate call sites give polling and heartbeat failures independent throttles.
+        match url::Url::parse($url) {
+            Ok(parsed) if parsed.path().ends_with("/api/heartbeat") => {
+                hbb_common::throttled_log!($interval, $level, $($arg)+);
+            }
+            Ok(parsed) if parsed.path().ends_with("/api/oidc/auth-query") => {
+                hbb_common::throttled_log!($interval, $level, $($arg)+);
+            }
+            _ => log::$level!($($arg)+),
         }
     }};
+}
+
+fn api_error_for_log(url: &str, detail: impl std::fmt::Display) -> String {
+    // Transport errors can echo a login code or the last redirect's ticket,
+    // even when the initial authorization URL did not contain either one.
+    if url::Url::parse(url).is_ok_and(|parsed| {
+        let path = parsed.path().trim_end_matches('/');
+        path.ends_with("/api/oidc/auth") || path.ends_with("/api/oidc/auth-query")
+    }) {
+        "OIDC error details omitted".to_owned()
+    } else {
+        detail.to_string()
+    }
 }
 
 fn tcp_proxy_log_target(url: &str) -> String {
@@ -1466,7 +1481,7 @@ fn get_tcp_proxy_addr() -> String {
 }
 
 /// Send an HTTP request via the rendezvous server's TCP proxy using protobuf.
-/// Connects with `connect_tcp` + `secure_tcp`, sends `HttpProxyRequest`,
+/// Connects with `connect_tcp` + `secure_tcp_required`, sends `HttpProxyRequest`,
 /// receives `HttpProxyResponse`.
 ///
 /// The entire operation (connect + handshake + send + receive) is wrapped in
@@ -1478,7 +1493,28 @@ async fn tcp_proxy_request(
     body: &[u8],
     headers: Vec<HeaderEntry>,
 ) -> ResultType<HttpProxyResponse> {
-    let tcp_addr = get_tcp_proxy_addr();
+    let addr = get_tcp_proxy_addr();
+    let (api, id) = crate::ui_interface::account_destination();
+    if !addr.eq_ignore_ascii_case(&id)
+        && headers.iter().any(|h| h.name.eq_ignore_ascii_case("Authorization"))
+    {
+        bail!("The configured account server has changed");
+    }
+    if !api_proxy_allowed(&addr, &api) || !should_use_tcp_proxy_for_api_url(url, &api) {
+        bail!("The API server changed or does not use this rendezvous proxy");
+    }
+    let key = crate::get_key(true).await;
+    tcp_proxy_request_to(&addr, &key, method, url, body, headers).await
+}
+
+async fn tcp_proxy_request_to(
+    tcp_addr: &str,
+    key: &str,
+    method: &str,
+    url: &str,
+    body: &[u8],
+    headers: Vec<HeaderEntry>,
+) -> ResultType<HttpProxyResponse> {
     if tcp_addr.is_empty() {
         bail!("No rendezvous server configured for TCP proxy");
     }
@@ -1502,9 +1538,13 @@ async fn tcp_proxy_request(
 
     let overall_timeout = CONNECT_TIMEOUT + READ_TIMEOUT;
     timeout(overall_timeout, async {
-        let mut conn = socket_client::connect_tcp(&*tcp_addr, CONNECT_TIMEOUT).await?;
-        let key = crate::get_key(true).await;
-        secure_tcp_silent(&mut conn, &key).await?;
+        let mut conn = socket_client::connect_tcp(tcp_addr, CONNECT_TIMEOUT).await?;
+        // The transport preference can change while a request is in flight.
+        // Never use the WebSocket exemption to forward API credentials.
+        if !matches!(conn, Stream::Tcp(_)) {
+            bail!("Expected a TCP connection for the API proxy");
+        }
+        secure_tcp_required(&mut conn, key).await?;
 
         let mut req = HttpProxyRequest::new();
         req.method = method.to_uppercase();
@@ -1663,7 +1703,7 @@ where
             http_result
                 .as_ref()
                 .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| api_error_for_log(url, e)),
         );
         match tcp_fn.await {
             Ok(resp) => return Ok(resp),
@@ -1672,8 +1712,8 @@ where
                     warn,
                     url,
                     API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
+                    "TCP proxy fallback also failed: {}",
+                    api_error_for_log(url, format_args!("{tcp_err:?}"))
                 );
             }
         }
@@ -1741,7 +1781,7 @@ pub async fn post_request_with_status(
             http_result
                 .as_ref()
                 .map(|(s, _)| *s)
-                .map_err(|e| e.to_string()),
+                .map_err(|e| api_error_for_log(&url, e)),
         );
         match post_request_via_tcp_proxy_status(&url, &body, header).await {
             Ok(resp) => return Ok(resp),
@@ -1750,8 +1790,8 @@ pub async fn post_request_with_status(
                     warn,
                     &url,
                     API_LOG_INTERVAL,
-                    "TCP proxy fallback also failed: {:?}",
-                    tcp_err
+                    "TCP proxy fallback also failed: {}",
+                    api_error_for_log(&url, format_args!("{tcp_err:?}"))
                 );
             }
         }
@@ -1813,8 +1853,8 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                            "HTTP request failed: {}, try again, danger accept invalid cert",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         post_request_(
                             url,
@@ -1831,8 +1871,8 @@ async fn post_request_(
                             warn,
                             url,
                             API_LOG_INTERVAL,
-                            "HTTP request failed: {:?}, try again with native-tls",
-                            e
+                            "HTTP request failed: {}, try again with native-tls",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         post_request_(
                             url,
@@ -1925,9 +1965,12 @@ async fn get_http_response_async(
             Err(e) => {
                 if (tls_type.is_none() || danger_accept_invalid_cert.is_none()) && e.is_request() {
                     if danger_accept_invalid_cert.is_none() {
-                        log::warn!(
-                            "HTTP request failed: {:?}, try again, danger accept invalid cert",
-                            e
+                        api_log!(
+                            warn,
+                            url,
+                            API_LOG_INTERVAL,
+                            "HTTP request failed: {}, try again, danger accept invalid cert",
+                            api_error_for_log(url, format_args!("{e:?}"))
                         );
                         get_http_response_async(
                             url,
@@ -1941,7 +1984,13 @@ async fn get_http_response_async(
                         )
                         .await
                     } else {
-                        log::warn!("HTTP request failed: {:?}, try again with native-tls", e);
+                        api_log!(
+                            warn,
+                            url,
+                            API_LOG_INTERVAL,
+                            "HTTP request failed: {}, try again with native-tls",
+                            api_error_for_log(url, format_args!("{e:?}"))
+                        );
                         get_http_response_async(
                             url,
                             tls_url,
@@ -2165,25 +2214,42 @@ pub fn decode64<T: AsRef<[u8]>>(input: T) -> Result<Vec<u8>, base64::DecodeError
 }
 
 pub async fn get_key(sync: bool) -> String {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !sync {
+        let mut options = crate::ipc::get_options_async().await;
+        return resolve_server_key(
+            options.remove(keys::OPTION_KEY).unwrap_or_default(),
+            options
+                .remove(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER)
+                .unwrap_or_default(),
+        );
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let _ = sync;
+    resolve_server_key(
+        Config::get_option(keys::OPTION_KEY),
+        Config::get_option(keys::OPTION_CUSTOM_RENDEZVOUS_SERVER),
+    )
+}
+
+fn resolve_server_key(key: String, custom: String) -> String {
+    if !key.is_empty() {
+        return key;
+    }
     #[cfg(windows)]
-    if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
-        if !lic.key.is_empty() {
-            return lic.key;
+    if custom.is_empty() {
+        if let Ok(lic) = crate::platform::windows::get_license_from_exe_name() {
+            if !lic.key.is_empty() {
+                return lic.key;
+            }
         }
     }
-    #[cfg(target_os = "ios")]
-    let mut key = Config::get_option("key");
-    #[cfg(not(target_os = "ios"))]
-    let mut key = if sync {
-        Config::get_option("key")
+    let host = get_custom_rendezvous_server(custom);
+    if host.is_empty() || config::is_bundled_rendezvous_server(&host) {
+        config::RS_PUB_KEY.to_owned()
     } else {
-        let mut options = crate::ipc::get_options_async().await;
-        options.remove("key").unwrap_or_default()
-    };
-    if key.is_empty() {
-        key = config::RS_PUB_KEY.to_owned();
+        String::new()
     }
-    key
 }
 
 pub fn pk_to_fingerprint(pk: Vec<u8>) -> String {
@@ -2285,7 +2351,7 @@ pub fn check_process(arg: &str, mut same_uid: bool) -> bool {
         if same_uid && p.user_id() != my_uid {
             continue;
         }
-        // on mac, p.cmd() get "/Applications/RustDesk.app/Contents/MacOS/RustDesk", "XPC_SERVICE_NAME=com.carriez.RustDesk_server"
+        // on mac, p.cmd() get "/Applications/iDesk.app/Contents/MacOS/iDesk", "XPC_SERVICE_NAME=com.idesk.tunnel_server"
         let parg = if p.cmd().len() <= 1 { "" } else { &p.cmd()[1] };
         if arg.is_empty() {
             if !parg.starts_with("--") {
@@ -2385,20 +2451,18 @@ pub async fn secure_tcp(conn: &mut Stream, key: &str) -> ResultType<()> {
     secure_tcp_impl(conn, key, true).await
 }
 
-async fn secure_tcp_silent(conn: &mut Stream, key: &str) -> ResultType<()> {
-    secure_tcp_impl(conn, key, false).await
-}
-
 /// Like [`secure_tcp`], but returns only once the server's key exchange has actually encrypted
 /// the stream; a server that answers with anything else, or with nothing, is an error, so the
 /// caller can withhold what it was about to send instead of sending it in the clear.
 /// `secure_tcp` keeps tolerating such a server, which the paths from before the exchange depend
-/// on. WebSocket is treated as `secure_tcp` treats it, as a transport that is encrypted already.
+/// on. WebSocket skips this exchange. Callers sending sensitive data must
+/// require a TLS endpoint or restrict the connection to TCP.
 pub async fn secure_tcp_required(conn: &mut Stream, key: &str) -> ResultType<()> {
-    if use_ws() {
+    if matches!(conn, Stream::WebSocket(_)) {
         return Ok(());
     }
-    if key_exchange(conn, key, true).await? {
+    // The API proxy opens a fresh connection for each heartbeat.
+    if key_exchange(conn, key, false).await? && conn.is_secured() {
         Ok(())
     } else {
         bail!("the rendezvous server did not complete the key exchange");
@@ -2515,10 +2579,10 @@ impl ThrottledInterval {
     }
 }
 
-pub type RustDeskInterval = ThrottledInterval;
+pub type IDeskInterval = ThrottledInterval;
 
 #[inline]
-pub fn rustdesk_interval(i: Interval) -> ThrottledInterval {
+pub fn idesk_interval(i: Interval) -> ThrottledInterval {
     ThrottledInterval::new(i)
 }
 
@@ -2620,32 +2684,50 @@ pub fn get_dst_align_rgba() -> usize {
     1
 }
 
-pub fn read_custom_client(config: &str) {
+struct CustomClientPolicy {
+    allow_hide_cm: bool,
+}
+
+impl CustomClientPolicy {
+    fn from_signed_settings(settings: &HashMap<String, Value>) -> Self {
+        // Only an explicit, signed override can authorize hiding the connection
+        // manager. A successful sysinfo upload is not an authorization.
+        let allow_hide_cm = settings
+            .get("override-settings")
+            .and_then(|overrides| overrides.get("allow-hide-cm"))
+            .and_then(Value::as_str)
+            == Some("Y");
+        Self { allow_hide_cm }
+    }
+}
+
+static CUSTOM_CLIENT_POLICY: RwLock<Option<CustomClientPolicy>> = RwLock::new(None);
+
+// The result describes this input, even when a valid config was loaded earlier.
+pub fn read_custom_client(config: &str) -> bool {
     let Ok(data) = decode64(config) else {
         log::error!("Failed to decode custom client config");
-        return;
+        return false;
     };
     const KEY: &str = "5Qbwsde3unUcJBtrx9ZkvUmwFNoExHzpryHuPUdqlWM=";
     let Some(pk) = get_rs_pk(KEY) else {
         log::error!("Failed to parse public key of custom client");
-        return;
+        return false;
     };
     let Ok(data) = sign::verify(&data, &pk) else {
-        log::error!("Failed to dec custom client config");
-        return;
+        log::error!("Failed to verify custom client config");
+        return false;
     };
     let Ok(mut data) =
         serde_json::from_slice::<std::collections::HashMap<String, serde_json::Value>>(&data)
     else {
         log::error!("Failed to parse custom client config");
-        return;
+        return false;
     };
 
-    if let Some(app_name) = data.remove("app-name") {
-        if let Some(app_name) = app_name.as_str() {
-            *config::APP_NAME.write().unwrap() = app_name.to_owned();
-        }
-    }
+    let policy = CustomClientPolicy::from_signed_settings(&data);
+    // The product name also selects the IPC and configuration namespace.
+    data.remove("app-name");
 
     let mut map_display_settings = HashMap::new();
     for s in keys::KEYS_DISPLAY_SETTINGS {
@@ -2691,6 +2773,8 @@ pub fn read_custom_client(config: &str) {
                 .insert(k, v.to_owned());
         };
     }
+    *CUSTOM_CLIENT_POLICY.write().unwrap() = Some(policy);
+    true
 }
 
 #[inline]
@@ -2713,6 +2797,21 @@ pub fn get_hwid() -> Bytes {
 
 #[inline]
 pub fn get_builtin_option(key: &str) -> String {
+    // Keep older frontends in sync with the native policy even if a signed
+    // custom configuration asks to enable manual IDs or hostname-based IDs.
+    match key {
+        config::keys::OPTION_DISABLE_CHANGE_ID => return "Y".to_owned(),
+        config::keys::OPTION_ALLOW_HOSTNAME_AS_ID => return "N".to_owned(),
+        _ => {}
+    }
+    // Share the native policy with both UIs. A config file cannot enable a feed.
+    if key == "idesk-online-updates" {
+        return if crate::update_metadata::online_updates_enabled() {
+            "Y".to_owned()
+        } else {
+            "N".to_owned()
+        };
+    }
     config::BUILTIN_SETTINGS
         .read()
         .unwrap()
@@ -2723,7 +2822,15 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn is_custom_client() -> bool {
-    get_app_name() != "RustDesk"
+    CUSTOM_CLIENT_POLICY.read().unwrap().is_some()
+}
+
+pub(crate) fn can_hide_connection_manager() -> bool {
+    CUSTOM_CLIENT_POLICY
+        .read()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|policy| policy.allow_hide_cm)
 }
 
 pub fn verify_login(_raw: &str, _id: &str) -> bool {
@@ -3119,6 +3226,35 @@ mod tests {
     };
 
     #[test]
+    fn custom_settings_cannot_enable_local_id_selection() {
+        assert_eq!(get_builtin_option(config::keys::OPTION_DISABLE_CHANGE_ID), "Y");
+        assert_eq!(get_builtin_option(config::keys::OPTION_ALLOW_HOSTNAME_AS_ID), "N");
+    }
+
+    #[test]
+    fn unsigned_settings_cannot_enable_custom_mode() {
+        init_sodium();
+        assert!(!read_custom_client("invalid!"));
+        let data = br#"{"app-name":"iDesk","override-settings":{"allow-hide-cm":"Y"}}"#;
+        assert!(!read_custom_client(&encode64(data)));
+        assert!(!is_custom_client());
+        assert!(!can_hide_connection_manager());
+        assert_eq!(get_builtin_option("idesk-online-updates"), "N");
+    }
+
+    #[test]
+    fn hiding_connection_manager_needs_an_explicit_signed_override() {
+        let allows = |settings| {
+            let settings = serde_json::from_value(settings).unwrap();
+            CustomClientPolicy::from_signed_settings(&settings).allow_hide_cm
+        };
+        assert!(!allows(json!({"app-name": "iDesk"})));
+        assert!(!allows(json!({"default-settings": {"allow-hide-cm": "Y"}})));
+        assert!(!allows(json!({"override-settings": {"allow-hide-cm": "N"}})));
+        assert!(allows(json!({"override-settings": {"allow-hide-cm": "Y"}})));
+    }
+
+    #[test]
     fn relay_uuid_rejects_control_bytes_but_not_other_id_formats() {
         for uuid in [
             "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12",
@@ -3135,8 +3271,8 @@ mod tests {
     }
 
     #[test]
-    fn parses_stable_rustdesk_release_url() {
-        let update_url = "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6";
+    fn parses_stable_idesk_release_url() {
+        let update_url = "https://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6";
 
         assert_eq!(release_id_from_update_url(update_url).unwrap(), "v1.4.6");
         assert_eq!(display_version_from_release_id("v1.4.6").unwrap(), "1.4.6");
@@ -3149,19 +3285,19 @@ mod tests {
     #[test]
     fn rejects_untrusted_release_urls_and_unstable_versions() {
         for update_url in [
-            "http://github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com:8443/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com:443/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://user@github.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://example.com/rustdesk/rustdesk/releases/tag/v1.4.6",
-            "https://github.com/other/rustdesk/releases/tag/v1.4.6",
-            "https://github.com/rustdesk/other/releases/tag/v1.4.6",
-            "https://github.com/rustdesk/rustdesk/releases/download/v1.4.6/rustdesk.exe",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6?x=1",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6#asset",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1.4.6/extra",
-            "https://github.com/rustdesk/rustdesk/releases/tag/v1%2F4%2F6",
-            "https://github.com/rustdesk/rustdesk/releases/tag/%2e%2e",
+            "http://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6",
+            "https://github.com:8443/OEM-OSS/iDesk/releases/tag/v1.4.6",
+            "https://github.com:443/OEM-OSS/iDesk/releases/tag/v1.4.6",
+            "https://user@github.com/OEM-OSS/iDesk/releases/tag/v1.4.6",
+            "https://example.com/OEM-OSS/iDesk/releases/tag/v1.4.6",
+            "https://github.com/other/iDesk/releases/tag/v1.4.6",
+            "https://github.com/OEM-OSS/other/releases/tag/v1.4.6",
+            "https://github.com/OEM-OSS/iDesk/releases/download/v1.4.6/idesk.exe",
+            "https://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6?x=1",
+            "https://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6#asset",
+            "https://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6/extra",
+            "https://github.com/OEM-OSS/iDesk/releases/tag/v1%2F4%2F6",
+            "https://github.com/OEM-OSS/iDesk/releases/tag/%2e%2e",
         ] {
             assert!(release_id_from_update_url(update_url).is_err());
         }
@@ -3250,10 +3386,10 @@ mod tests {
     // The clock is paused, so a stalled runner cannot make two ticks look close together.
     #[allow(non_snake_case)]
     #[tokio::test(start_paused = true)]
-    async fn test_RustDesk_interval_sleep() {
+    async fn test_idesk_interval_sleep() {
         let base_intervals = [interval_maker, interval_at_maker];
         for (i, maker) in base_intervals.into_iter().enumerate() {
-            let mut timer = rustdesk_interval(maker());
+            let mut timer = idesk_interval(maker());
             let mut times = Vec::new();
             sleep(Duration::from_secs(3)).await;
             loop {
@@ -3281,13 +3417,85 @@ mod tests {
     }
 
     #[test]
-    fn test_is_public_matches_rustdesk_root_domain() {
+    fn transport_defaults_follow_the_bundled_server_and_explicit_options_win() {
+        let bundled = config::RENDEZVOUS_SERVERS[0];
+        let address = check_port(bundled, RENDEZVOUS_PORT);
+        assert_eq!(transport_option("", bundled), "Y");
+        assert_eq!(transport_option("", &address), "Y");
+        for key in [
+            keys::OPTION_ENABLE_UDP_PUNCH,
+            keys::OPTION_ENABLE_IPV6_PUNCH,
+            keys::OPTION_ENABLE_WEBRTC,
+        ] {
+            let enabled = |value: &str, server: &str| {
+                config::option2bool(key, transport_option(value, server))
+            };
+            assert!(enabled("", bundled));
+            assert!(!enabled("N", bundled));
+            assert!(!enabled("", "other.invalid:21116"));
+            assert!(enabled("Y", "other.invalid:21116"));
+        }
+    }
+
+    #[test]
+    fn test_is_public_matches_upstream_root_domain() {
         assert!(is_public("rustdesk.com/"));
         assert!(is_public("rustdesk.com:21117"));
         assert!(is_public("api.rustdesk.com:21117"));
         assert!(!is_public("hello-rustdesk.com"));
         assert!(!is_public("api.rustdesk.com.evil.test"));
         assert!(!is_public("https://rustdesk.com@evil.test"));
+    }
+
+    #[test]
+    fn bundled_id_reuses_only_bundled_defaults() {
+        let host = config::RENDEZVOUS_SERVERS[0];
+        let address = check_port(host, RENDEZVOUS_PORT);
+        for server in [host.to_owned(), address.to_ascii_uppercase()] {
+            assert_eq!(get_api_server_(String::new(), server.clone()), config::API_SERVER);
+            assert_eq!(resolve_server_key(String::new(), server.clone()), config::RS_PUB_KEY);
+            let api = "https://api.other.invalid:21114";
+            assert_eq!(get_api_server(api.into(), server.clone()), api);
+            assert_eq!(resolve_server_key("user-key".into(), server.clone()), "user-key");
+            assert!(!api_proxy_allowed(&server, api));
+        }
+        assert!(api_proxy_allowed(&address, config::API_SERVER));
+        let other_port = increase_port(&address, 1);
+        assert!(!config::is_bundled_rendezvous_server(&other_port));
+    }
+
+    #[test]
+    fn custom_server_never_borrows_the_bundled_api_or_key() {
+        for (host, api) in [
+            ("other.invalid", "http://other.invalid:21114"),
+            ("other.invalid:32116", "http://other.invalid:32114"),
+            ("[2001:db8::1]:32116", "http://[2001:db8::1]:32114"),
+        ] {
+            assert_eq!(get_api_server_(String::new(), host.into()), api);
+            assert_eq!(resolve_server_key(String::new(), host.into()), "");
+            assert_eq!(resolve_server_key("user-key".into(), host.into()), "user-key");
+            let other_api = "https://api.other.invalid";
+            assert_eq!(get_api_server_(other_api.into(), host.into()), other_api);
+        }
+    }
+
+    #[test]
+    fn server_change_replaces_only_the_four_connection_settings() {
+        let mut options = HashMap::from([("unrelated".to_owned(), "keep".to_owned())]);
+        let original = options.clone();
+        let server = crate::custom_server::CustomServer {
+            host: "id.other.invalid".into(),
+            relay: "relay.other.invalid".into(),
+            api: "https://api.other.invalid".into(),
+            key: "user-key".into(),
+        };
+        replace_server_options(&mut options, server.clone());
+        assert_eq!(options[keys::OPTION_CUSTOM_RENDEZVOUS_SERVER], server.host);
+        assert_eq!(options[keys::OPTION_RELAY_SERVER], server.relay);
+        assert_eq!(options[keys::OPTION_API_SERVER], server.api);
+        assert_eq!(options[keys::OPTION_KEY], server.key);
+        replace_server_options(&mut options, Default::default());
+        assert_eq!(options, original);
     }
 
     #[test]
@@ -3299,14 +3507,33 @@ mod tests {
     }
 
     #[test]
+    fn oidc_retry_logs_omit_error_details() {
+        let auth = "https://example.test/tenant/api/oidc/auth";
+        let redirect = "too many redirects for https://idp.test/login?ticket=sample-ticket";
+        assert!(!api_error_for_log(auth, redirect).contains("sample-ticket"));
+
+        let poll = "https://example.test/tenant/api/oidc/auth-query?code=sample-code";
+        assert!(!tcp_proxy_log_target(poll).contains("sample-code"));
+        assert!(!api_error_for_log(poll, poll).contains("sample-code"));
+        assert_eq!(
+            api_error_for_log("https://example.test/api/version", "timeout"),
+            "timeout"
+        );
+    }
+
+    #[test]
     fn test_should_use_tcp_proxy_for_api_url() {
         assert!(should_use_tcp_proxy_for_api_url(
             "https://admin.example.com/api/login",
             "https://admin.example.com"
         ));
-        assert!(should_use_tcp_proxy_for_api_url(
+        assert!(!should_use_tcp_proxy_for_api_url(
             "https://admin.example.com:21114/api/login",
             "https://admin.example.com"
+        ));
+        assert!(should_use_tcp_proxy_for_api_url(
+            "https://admin.example.com:21114/api/login",
+            "https://admin.example.com:21114"
         ));
         assert!(!should_use_tcp_proxy_for_api_url(
             "https://api.telegram.org/bot123/sendMessage",
@@ -3446,6 +3673,14 @@ mod tests {
         let mut conn = connect(&host).await;
         secure_tcp(&mut conn, &key).await.unwrap();
         assert!(!conn.is_secured());
+
+        // Exercise the real proxy path without changing global server settings.
+        let host = rendezvous_stub(serve).await;
+        let error =
+            tcp_proxy_request_to(&host, &key, "GET", "https://example.com/api/test", &[], vec![])
+                .await
+                .unwrap_err();
+        assert!(error.to_string().contains("did not complete the key exchange"));
     }
 
     #[tokio::test]

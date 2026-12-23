@@ -8,15 +8,15 @@ import 'package:flutter/foundation.dart';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_hbb/common/formatter/id_formatter.dart';
-import 'package:flutter_hbb/desktop/widgets/refresh_wrapper.dart';
-import 'package:flutter_hbb/desktop/widgets/tabbar_widget.dart';
-import 'package:flutter_hbb/main.dart';
-import 'package:flutter_hbb/models/peer_model.dart';
-import 'package:flutter_hbb/models/peer_tab_model.dart';
-import 'package:flutter_hbb/models/state_model.dart';
-import 'package:flutter_hbb/utils/multi_window_manager.dart';
-import 'package:flutter_hbb/utils/platform_channel.dart';
+import 'package:idesk/common/formatter/id_formatter.dart';
+import 'package:idesk/desktop/widgets/refresh_wrapper.dart';
+import 'package:idesk/desktop/widgets/tabbar_widget.dart';
+import 'package:idesk/main.dart';
+import 'package:idesk/models/peer_model.dart';
+import 'package:idesk/models/peer_tab_model.dart';
+import 'package:idesk/models/state_model.dart';
+import 'package:idesk/utils/multi_window_manager.dart';
+import 'package:idesk/utils/platform_channel.dart';
 import 'package:flutter_svg/flutter_svg.dart';
 import 'package:get/get.dart';
 import 'package:get/get_rx/src/rx_workers/utils/debouncer.dart';
@@ -28,7 +28,8 @@ import 'package:wakelock_plus/wakelock_plus.dart';
 import 'package:window_manager/window_manager.dart';
 import 'package:window_size/window_size.dart' as window_size;
 
-import '../consts.dart';
+import 'consts.dart';
+import 'common/widgets/api_server_warning.dart' show resolveServerApi;
 import 'common/widgets/overlay.dart';
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
@@ -37,15 +38,15 @@ import 'mobile/pages/terminal_page.dart';
 import 'desktop/pages/remote_page.dart' as desktop_remote;
 import 'desktop/pages/file_manager_page.dart' as desktop_file_manager;
 import 'desktop/pages/view_camera_page.dart' as desktop_view_camera;
-import 'package:flutter_hbb/desktop/widgets/remote_toolbar.dart';
+import 'package:idesk/desktop/widgets/remote_toolbar.dart';
 import 'models/model.dart';
 import 'models/platform_model.dart';
 
-import 'package:flutter_hbb/native/win32.dart'
-    if (dart.library.html) 'package:flutter_hbb/web/win32.dart';
-import 'package:flutter_hbb/native/common.dart'
-    if (dart.library.html) 'package:flutter_hbb/web/common.dart';
-import 'package:flutter_hbb/utils/http_service.dart' as http;
+import 'package:idesk/native/win32.dart'
+    if (dart.library.html) 'package:idesk/web/win32.dart';
+import 'package:idesk/native/common.dart'
+    if (dart.library.html) 'package:idesk/web/common.dart';
+import 'package:idesk/utils/http_service.dart' as http;
 
 final globalKey = GlobalKey<NavigatorState>();
 final navigationBarKey = GlobalKey();
@@ -742,12 +743,12 @@ Future<void> windowOnTop(int? id) async {
     }
     await windowManager.show();
     await windowManager.focus();
-    await rustDeskWinManager.registerActiveWindow(kWindowMainId);
+    await iDeskWinManager.registerActiveWindow(kWindowMainId);
   } else {
     WindowController.fromWindowId(id)
       ..focus()
       ..show();
-    rustDeskWinManager.call(WindowType.Main, kWindowEventShow, {"id": id});
+    iDeskWinManager.call(WindowType.Main, kWindowEventShow, {"id": id});
   }
 }
 
@@ -2026,7 +2027,7 @@ Future<Offset?> _adjustRestoreMainWindowOffset(
 Future<bool> restoreWindowPosition(WindowType type,
     {int? windowId, String? peerId, int? display}) async {
   if (bind
-      .mainGetEnv(key: "DISABLE_RUSTDESK_RESTORE_WINDOW_POSITION")
+      .mainGetEnv(key: "DISABLE_IDESK_RESTORE_WINDOW_POSITION")
       .isNotEmpty) {
     return false;
   }
@@ -2196,7 +2197,7 @@ Future<bool> initUniLinks() async {
   // check cold boot
   try {
     final initialLink = await getInitialLink();
-    print("initialLink: $initialLink");
+    print("initialLink received: ${initialLink?.isNotEmpty == true}");
     if (initialLink == null || initialLink.isEmpty) {
       return false;
     }
@@ -2206,8 +2207,10 @@ Future<bool> initUniLinks() async {
     } else {
       return handleUriLink(uriString: initialLink);
     }
-  } catch (err) {
-    debugPrintStack(label: "$err");
+  } catch (err, stackTrace) {
+    debugPrintStack(
+        label: "Failed to get initial link (${err.runtimeType})",
+        stackTrace: stackTrace);
     return false;
   }
 }
@@ -2223,7 +2226,7 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
   }
 
   final sub = uriLinkStream.listen((Uri? uri) {
-    debugPrint("A uri was received: $uri. handleByFlutter $handleByFlutter");
+    debugPrint("A uri was received. handleByFlutter $handleByFlutter");
     if (uri != null) {
       if (handleByFlutter) {
         handleUriLink(uri: uri);
@@ -2234,7 +2237,8 @@ StreamSubscription? listenUniLinks({handleByFlutter = true}) {
       print("uni listen error: uri is empty.");
     }
   }, onError: (err) {
-    print("uni links error: $err");
+    // Parse errors can contain the full link, including credentials.
+    print("Failed to receive a URI link (${err.runtimeType})");
   });
   return sub;
 }
@@ -2248,21 +2252,44 @@ enum UriLinkType {
   terminal,
 }
 
+const _uriConnectionTypes = {
+  '--connect': UriLinkType.remoteDesktop,
+  '--play': UriLinkType.remoteDesktop,
+  '--file-transfer': UriLinkType.fileTransfer,
+  '--view-camera': UriLinkType.viewCamera,
+  '--port-forward': UriLinkType.portForward,
+  '--rdp': UriLinkType.rdp,
+  '--terminal': UriLinkType.terminal,
+  '--terminal-admin': UriLinkType.terminal,
+};
+
 setEnvTerminalAdmin() {
   bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: 'Y');
 }
 
-// uri link handler
+// A Windows file association supplies a full path. A warm start supplies the
+// same basename through a URI. Never strip a suffix from ordinary --connect IDs.
+String? recentConnectionId(String value, String application) {
+  final suffix = '.$application'.toLowerCase();
+  if (!value.toLowerCase().endsWith(suffix)) {
+    return value.contains('\\') ? null : value;
+  }
+  final filename = value.split(RegExp(r'[/\\]')).last;
+  final id = filename.substring(0, filename.length - suffix.length);
+  if (id.isEmpty || id == '.' || id == '..' || id.startsWith('--')) return null;
+  return id;
+}
+
 bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   List<String>? args;
   if (cmdArgs != null && cmdArgs.isNotEmpty) {
     args = cmdArgs;
-    // rustdesk <uri link>
-    if (args[0].startsWith(bind.mainUriPrefixSync())) {
+    // idesk <uri link>
+    if (!args[0].startsWith('--') &&
+        args[0].startsWith(bind.mainUriPrefixSync())) {
       final uri = Uri.tryParse(args[0]);
-      if (uri != null) {
-        args = urlLinkToCmdArgs(uri);
-      }
+      if (uri == null) return false;
+      args = urlLinkToCmdArgs(uri);
     }
   } else if (uri != null) {
     args = urlLinkToCmdArgs(uri);
@@ -2287,55 +2314,34 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   String? switchUuid;
   bool? forceRelay;
   var loginMethod = '';
+  var terminalAdmin = false;
   for (int i = 0; i < args.length; i++) {
-    switch (args[i]) {
-      case '--connect':
-      case '--play':
-        type = UriLinkType.remoteDesktop;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--file-transfer':
-        type = UriLinkType.fileTransfer;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--view-camera':
-        type = UriLinkType.viewCamera;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--port-forward':
-        type = UriLinkType.portForward;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--rdp':
-        type = UriLinkType.rdp;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--terminal':
-        type = UriLinkType.terminal;
-        id = args[i + 1];
-        i++;
-        break;
-      case '--terminal-admin':
-        setEnvTerminalAdmin();
-        type = UriLinkType.terminal;
-        id = args[i + 1];
-        i++;
-        break;
+    final arg = args[i];
+    final connectionType = _uriConnectionTypes[arg];
+    if (connectionType != null) {
+      if (i + 1 >= args.length ||
+          args[i + 1].isEmpty ||
+          args[i + 1].startsWith('--')) {
+        return false;
+      }
+      type = connectionType;
+      final target = args[++i];
+      id = arg == '--play' ? recentConnectionId(target, appName) : target;
+      if (id == null) return false;
+      terminalAdmin = arg == '--terminal-admin';
+      continue;
+    }
+    switch (arg) {
       case '--password':
-        password = args[i + 1];
-        i++;
+        if (i + 1 >= args.length) return false;
+        password = args[++i];
         break;
       case '--request-approval':
         loginMethod = 'request-approval';
         break;
       case '--switch_uuid':
-        switchUuid = args[i + 1];
-        i++;
+        if (i + 1 >= args.length) return false;
+        switchUuid = args[++i];
         break;
       case '--relay':
         forceRelay = true;
@@ -2351,7 +2357,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
     switch (type) {
       case UriLinkType.remoteDesktop:
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newRemoteDesktop(id!,
+          iDeskWinManager.newRemoteDesktop(id!,
               loginMethod: loginMethod,
               password: password,
               switchUuid: switchUuid,
@@ -2360,35 +2366,36 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         break;
       case UriLinkType.fileTransfer:
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newFileTransfer(id!,
+          iDeskWinManager.newFileTransfer(id!,
               loginMethod: loginMethod,
               password: password, forceRelay: forceRelay);
         });
         break;
       case UriLinkType.viewCamera:
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newViewCamera(id!,
+          iDeskWinManager.newViewCamera(id!,
               loginMethod: loginMethod,
               password: password, forceRelay: forceRelay);
         });
         break;
       case UriLinkType.portForward:
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newPortForward(id!, false,
+          iDeskWinManager.newPortForward(id!, false,
               loginMethod: loginMethod,
               password: password, forceRelay: forceRelay);
         });
         break;
       case UriLinkType.rdp:
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newPortForward(id!, true,
+          iDeskWinManager.newPortForward(id!, true,
               loginMethod: loginMethod,
               password: password, forceRelay: forceRelay);
         });
         break;
       case UriLinkType.terminal:
+        if (terminalAdmin) setEnvTerminalAdmin();
         Future.delayed(Duration.zero, () {
-          rustDeskWinManager.newTerminal(id!,
+          iDeskWinManager.newTerminal(id!,
               loginMethod: loginMethod,
               password: password, forceRelay: forceRelay);
         });
@@ -2402,18 +2409,9 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
 }
 
 List<String>? urlLinkToCmdArgs(Uri uri) {
+  if (uri.scheme != 'idesk') return null;
   String? command;
   String? id;
-  final options = [
-    "connect",
-    "play",
-    "file-transfer",
-    "view-camera",
-    "port-forward",
-    "rdp",
-    "terminal",
-    "terminal-admin",
-  ];
   if (uri.authority.isEmpty &&
       uri.path.split('').every((char) => char == '/')) {
     return [];
@@ -2422,13 +2420,14 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     command = '--connect';
     id = uri.path.substring("/new/".length);
   } else if (uri.authority == "config") {
+    if (uri.path.length <= 1) return null;
     if (isAndroid || isIOS) {
       final allowDeepLinkServerSettings =
           bind.mainGetBuildinOption(key: kOptionAllowDeepLinkServerSettings) ==
               'Y';
       if (!allowDeepLinkServerSettings) {
         debugPrint(
-            "Ignore rustdesk://config because $kOptionAllowDeepLinkServerSettings is not enabled.");
+            "Ignore idesk://config because $kOptionAllowDeepLinkServerSettings is not enabled.");
         // Keep the user-facing error generic; detailed rejection reason is in debug logs.
         // Delay toast to avoid missing overlay during cold-start deeplink handling.
         Timer(Duration(seconds: 1), () {
@@ -2444,12 +2443,13 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     }
     return null;
   } else if (uri.authority == "password") {
+    if (uri.path.length <= 1) return null;
     if (isAndroid || isIOS) {
       final allowDeepLinkPassword =
           bind.mainGetBuildinOption(key: kOptionAllowDeepLinkPassword) == 'Y';
       if (!allowDeepLinkPassword) {
         debugPrint(
-            "Ignore rustdesk://password because $kOptionAllowDeepLinkPassword is not enabled.");
+            "Ignore idesk://password because $kOptionAllowDeepLinkPassword is not enabled.");
         // Keep the user-facing error generic; detailed rejection reason is in debug logs.
         // Delay toast to avoid missing overlay during cold-start deeplink handling.
         Timer(Duration(seconds: 1), () {
@@ -2457,26 +2457,29 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
         });
         return null;
       }
-      final password = uri.path.substring("/".length);
-      if (password.isNotEmpty) {
-        Timer(Duration(seconds: 1), () async {
-          final ok =
-              await bind.mainSetPermanentPasswordWithResult(password: password);
-          showToast(translate(ok ? 'Successful' : 'Failed'));
-        });
-      }
+      final password = uri.path.substring(1);
+      Timer(Duration(seconds: 1), () async {
+        final ok =
+            await bind.mainSetPermanentPasswordWithResult(password: password);
+        showToast(translate(ok ? 'Successful' : 'Failed'));
+      });
     }
-  } else if (options.contains(uri.authority)) {
+    return null;
+  } else if (_uriConnectionTypes.containsKey('--${uri.authority}')) {
     command = '--${uri.authority}';
     if (uri.path.length > 1) {
-      id = uri.path.substring(1);
+      try {
+        id = Uri.decodeComponent(uri.path.substring(1));
+      } on FormatException {
+        return null;
+      }
     }
   } else if (uri.authority.length > 2 &&
       (uri.path.length <= 1 ||
           (uri.path == '/r' || uri.path.startsWith('/r@')))) {
-    // rustdesk://<connect-id>
-    // rustdesk://<connect-id>/r
-    // rustdesk://<connect-id>/r@<server>
+    // idesk://<connect-id>
+    // idesk://<connect-id>/r
+    // idesk://<connect-id>/r@<server>
     command = '--connect';
     id = uri.authority;
     if (uri.path.length > 1) {
@@ -2484,21 +2487,36 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     }
   }
 
-  var queryParameters =
-      uri.queryParameters.map((k, v) => MapEntry(k.toLowerCase(), v));
+  if (command == null || id == null || id.isEmpty || id.startsWith('--')) {
+    return null;
+  }
+  final Map<String, String> queryParameters;
+  try {
+    queryParameters = uri.queryParameters.map((k, v) => MapEntry(k.toLowerCase(), v));
+    // Legacy server keys are raw Base64. Decode literal + as data for this
+    // field alone, retaining normal form decoding for passwords and flags.
+    if (queryParameters.containsKey('key') && uri.query.contains('+')) {
+      final escaped = Uri.splitQueryString(uri.query.replaceAll('+', '%2B'));
+      for (final entry in escaped.entries) {
+        if (entry.key.toLowerCase() == 'key') queryParameters['key'] = entry.value;
+      }
+    }
+  } on FormatException {
+    // A syntactically valid URI can still contain invalid UTF-8 query data.
+    return null;
+  }
   final requestApproval = queryParameters['request-approval'] == 'true';
   if (requestApproval) {
     queryParameters.remove('password');
   }
 
-  var key = queryParameters["key"];
-  if (id != null) {
-    if (key != null) {
-      id = "$id?key=$key";
-    }
+  final key = queryParameters["key"];
+  if (key != null) {
+    if (id.contains('?')) return null;
+    id = "$id?key=$key";
   }
 
-  if (isMobile && id != null) {
+  if (isMobile) {
     final forceRelay = queryParameters["relay"] != null;
     final password = queryParameters["password"];
     final loginMethod = requestApproval ? 'request-approval' : '';
@@ -2529,21 +2547,17 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
     return null;
   }
 
-  List<String> args = List.empty(growable: true);
-  if (command != null && id != null) {
-    args.add(command);
-    args.add(id);
-    var param = queryParameters;
-    String? password = param["password"];
-    if (password != null) args.addAll(['--password', password]);
-    if (requestApproval) args.add('--request-approval');
-    String? switch_uuid = param["switch_uuid"];
-    if (switch_uuid != null) args.addAll(['--switch_uuid', switch_uuid]);
-    if (param["relay"] != null) args.add("--relay");
-    return args;
+  final args = <String>[command, id];
+  final password = queryParameters["password"];
+  if (password != null) args.addAll(['--password', password]);
+  if (requestApproval) args.add('--request-approval');
+  final switchUuid = queryParameters["switch_uuid"];
+  if (switchUuid != null) {
+    if (switchUuid.startsWith('--')) return null;
+    args.addAll(['--switch_uuid', switchUuid]);
   }
-
-  return null;
+  if (queryParameters["relay"] != null) args.add("--relay");
+  return args;
 }
 
 connectMainDesktop(String id,
@@ -2558,35 +2572,35 @@ connectMainDesktop(String id,
     bool? isSharedPassword,
     String loginMethod = ''}) async {
   if (isFileTransfer) {
-    await rustDeskWinManager.newFileTransfer(id,
+    await iDeskWinManager.newFileTransfer(id,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
         forceRelay: forceRelay);
   } else if (isViewCamera) {
-    await rustDeskWinManager.newViewCamera(id,
+    await iDeskWinManager.newViewCamera(id,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
         forceRelay: forceRelay);
   } else if (isTcpTunneling || isRDP) {
-    await rustDeskWinManager.newPortForward(id, isRDP,
+    await iDeskWinManager.newPortForward(id, isRDP,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
         forceRelay: forceRelay);
   } else if (isTerminal) {
-    await rustDeskWinManager.newTerminal(id,
+    await iDeskWinManager.newTerminal(id,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
         forceRelay: forceRelay);
   } else {
-    await rustDeskWinManager.newRemoteDesktop(id,
+    await iDeskWinManager.newRemoteDesktop(id,
         loginMethod: loginMethod,
         password: password,
         isSharedPassword: isSharedPassword,
@@ -2645,7 +2659,7 @@ connect(BuildContext context, String id,
         forceRelay: forceRelay,
       );
     } else {
-      await rustDeskWinManager.call(WindowType.Main, kWindowConnect, {
+      await iDeskWinManager.call(WindowType.Main, kWindowConnect, {
         'id': id,
         'isFileTransfer': isFileTransfer,
         'isViewCamera': isViewCamera,
@@ -2766,6 +2780,10 @@ connect(BuildContext context, String id,
   }
 }
 
+// Native Rust resolves both endpoints from one settings snapshot.
+String get accountScope =>
+    isWeb ? '' : bind.mainGetLocalOption(key: 'account-scope');
+
 Map<String, String> getHttpHeaders() {
   return {
     'Authorization': 'Bearer ${bind.mainGetLocalOption(key: 'access_token')}'
@@ -2868,22 +2886,22 @@ bool isRunningInPortableMode() {
 /// Window status callback
 Future<void> onActiveWindowChanged() async {
   print(
-      "[MultiWindowHandler] active window changed: ${rustDeskWinManager.getActiveWindows()}");
-  if (rustDeskWinManager.getActiveWindows().isEmpty) {
+      "[MultiWindowHandler] active window changed: ${iDeskWinManager.getActiveWindows()}");
+  if (iDeskWinManager.getActiveWindows().isEmpty) {
     // close all sub windows
     try {
       if (isLinux) {
         await Future.wait([
           saveWindowPosition(WindowType.Main),
-          rustDeskWinManager.closeAllSubWindows()
+          iDeskWinManager.closeAllSubWindows()
         ]);
       } else {
-        await rustDeskWinManager.closeAllSubWindows();
+        await iDeskWinManager.closeAllSubWindows();
       }
     } catch (err) {
       debugPrintStack(label: "$err");
     } finally {
-      debugPrint("Start closing RustDesk...");
+      debugPrint("Start closing iDesk...");
       await windowManager.setPreventClose(false);
       await windowManager.close();
       if (isMacOS) {
@@ -2972,7 +2990,7 @@ class ServerConfig {
     this.key = key?.trim() ?? '';
   }
 
-  /// decode from shared string (from user shared or rustdesk-server generated)
+  /// decode from shared string (from user shared or idesk-server generated)
   /// also see [encode]
   /// throw when decoding failure
   ServerConfig.decode(String msg) {
@@ -3100,7 +3118,7 @@ Future<void> updateSystemWindowTheme() async {
 ///
 /// Note: not found a general solution for rust based AVFoundation bingding.
 /// [AVFoundation] crate has compile error.
-const kMacOSPermChannel = MethodChannel("org.rustdesk.rustdesk/host");
+const kMacOSPermChannel = MethodChannel("org.idesk.idesk/host");
 
 enum PermissionAuthorizeType {
   undetermined,
@@ -3378,7 +3396,7 @@ Future<List<Rect>> getScreenListWayland() async {
       screenRectList.add(rect);
     }
   } else {
-    final screenList = await rustDeskWinManager.call(
+    final screenList = await iDeskWinManager.call(
         WindowType.Main, kWindowGetScreenList, '');
     try {
       for (var screen in jsonDecode(screenList.result) as List<dynamic>) {
@@ -3665,19 +3683,39 @@ Future<bool> setServerConfig(
       return false;
     }
   }
-  final oldApiServer = await bind.mainGetApiServer();
-
-  // should set one by one
-  await bind.mainSetOption(
-      key: 'custom-rendezvous-server', value: config.idServer);
-  await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
-  await bind.mainSetOption(key: 'api-server', value: config.apiServer);
-  await bind.mainSetOption(key: 'key', value: config.key);
-  final newApiServer = await bind.mainGetApiServer();
-  if (oldApiServer.isNotEmpty &&
-      oldApiServer != newApiServer &&
-      gFFI.userModel.isLogin) {
-    gFFI.userModel.logOut(apiServer: oldApiServer);
+  try {
+    if (isWeb) {
+      // Native clients revoke the previous scoped login in Rust after a
+      // confirmed switch, including when only the ID server changes.
+      final oldApiServer = await bind.mainGetApiServer();
+      if (oldApiServer.isNotEmpty &&
+          (gFFI.userModel.isLogin ||
+              bind.mainGetLocalOption(key: 'access_token').isNotEmpty) &&
+          oldApiServer !=
+              resolveServerApi(api: config.apiServer, custom: config.idServer)) {
+        await gFFI.userModel.logOut(apiServer: oldApiServer);
+      }
+      // The legacy JS bridge only understands individual option names.
+      await bind.mainSetOption(
+          key: 'custom-rendezvous-server', value: config.idServer);
+      await bind.mainSetOption(key: 'relay-server', value: config.relayServer);
+      await bind.mainSetOption(key: 'api-server', value: config.apiServer);
+      await bind.mainSetOption(key: 'key', value: config.key);
+    } else {
+      await bind.mainSetOption(
+          key: 'server-config',
+          value: jsonEncode({
+            'host': config.idServer,
+            'relay': config.relayServer,
+            'api': config.apiServer,
+            'key': config.key,
+          }));
+    }
+  } catch (_) {
+    if (errMsgs != null) {
+      errMsgs[0].value = translate('Invalid server configuration');
+    }
+    return false;
   }
   return true;
 }
@@ -3774,22 +3812,12 @@ Widget loadPowered(BuildContext context) {
   if (bind.mainGetBuildinOption(key: "hide-powered-by-me") == 'Y') {
     return SizedBox.shrink();
   }
-  return MouseRegion(
-    cursor: SystemMouseCursors.click,
-    child: GestureDetector(
-      onTap: () {
-        launchUrl(Uri.parse('https://rustdesk.com'));
-      },
-      child: Opacity(
-          opacity: 0.5,
-          child: Text(
-            translate("powered_by_me"),
-            overflow: TextOverflow.clip,
-            style: Theme.of(context)
-                .textTheme
-                .bodySmall
-                ?.copyWith(fontSize: 9, decoration: TextDecoration.underline),
-          )),
+  return Opacity(
+    opacity: 0.5,
+    child: Text(
+      translate("powered_by_me"),
+      overflow: TextOverflow.clip,
+      style: Theme.of(context).textTheme.bodySmall?.copyWith(fontSize: 9),
     ),
   ).marginOnly(top: 6);
 }
@@ -4021,9 +4049,6 @@ bool isChangePermanentPasswordDisabled() =>
     bind.mainGetBuildinOption(key: kOptionDisableChangePermanentPassword) ==
     'Y';
 
-bool isChangeIdDisabled() =>
-    bind.mainGetBuildinOption(key: kOptionDisableChangeId) == 'Y';
-
 bool isUnlockPinDisabled() =>
     bind.mainGetBuildinOption(key: kOptionDisableUnlockPin) == 'Y';
 
@@ -4114,21 +4139,21 @@ void earlyAssert() {
   assert('\1' == '1');
 }
 
+bool get onlineUpdatesEnabled =>
+    !isWeb && bind.mainGetBuildinOption(key: 'idesk-online-updates') == 'Y';
+
 void checkUpdate() {
-  if (!isWeb) {
-    if (!bind.isCustomClient()) {
-      platformFFI.registerEventHandler(
-          kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
-          (Map<String, dynamic> evt) async {
-        if (evt['url'] is String) {
-          stateGlobal.updateUrl.value = evt['url'];
-        }
-      });
-      Timer(const Duration(seconds: 1), () async {
-        bind.mainGetSoftwareUpdateUrl();
-      });
+  if (!onlineUpdatesEnabled) return;
+  platformFFI.registerEventHandler(
+      kCheckSoftwareUpdateFinish, kCheckSoftwareUpdateFinish,
+      (Map<String, dynamic> evt) async {
+    if (evt['url'] is String) {
+      stateGlobal.updateUrl.value = evt['url'];
     }
-  }
+  });
+  Timer(const Duration(seconds: 1), () async {
+    bind.mainGetSoftwareUpdateUrl();
+  });
 }
 
 // https://github.com/flutter/flutter/issues/153560#issuecomment-2497160535

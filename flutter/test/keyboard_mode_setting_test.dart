@@ -1,9 +1,9 @@
-import 'package:flutter_hbb/desktop/pages/desktop_setting_page.dart';
-import 'package:flutter_hbb/generated_bridge.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:idesk/desktop/pages/desktop_setting_page.dart';
+import 'package:idesk/generated_bridge.dart';
+import 'package:idesk/models/platform_model.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-class _Binding extends Fake implements RustdeskImpl {
+class _Binding extends Fake implements IDeskImpl {
   final String sources;
   _Binding(this.sources);
 

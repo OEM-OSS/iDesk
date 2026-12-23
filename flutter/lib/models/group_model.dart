@@ -1,10 +1,10 @@
 import 'package:flutter/widgets.dart';
-import 'package:flutter_hbb/common.dart';
-import 'package:flutter_hbb/common/hbbs/hbbs.dart';
-import 'package:flutter_hbb/common/widgets/peers_view.dart';
-import 'package:flutter_hbb/models/model.dart';
-import 'package:flutter_hbb/models/peer_model.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:idesk/common.dart';
+import 'package:idesk/common/hbbs/hbbs.dart';
+import 'package:idesk/common/widgets/peers_view.dart';
+import 'package:idesk/models/model.dart';
+import 'package:idesk/models/peer_model.dart';
+import 'package:idesk/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'dart:convert';
 import '../utils/http_service.dart' as http;
@@ -22,6 +22,7 @@ class GroupModel {
   var initialized = false;
   var _cacheLoadOnceFlag = false;
   var _statusCode = 200;
+  int _sessionRevision = 0;
 
   final Map<String, VoidCallback> _peerIdUpdateListeners = {};
 
@@ -45,12 +46,15 @@ class GroupModel {
       groupLoading.value = true;
       groupLoadError.value = "";
     }
+    final revision = _sessionRevision;
     try {
-      await _pull();
+      await _pull(revision);
+      if (revision != _sessionRevision) return;
       _tryHandlePullError();
     } catch (e) {
       print("pull accessibles error: $e");
     }
+    if (revision != _sessionRevision) return;
     groupLoading.value = false;
     initialized = true;
     platformFFI.tryHandle({'name': LoadEvent.group});
@@ -61,19 +65,20 @@ class GroupModel {
     }
   }
 
-  Future<void> _pull() async {
+  Future<void> _pull(int revision) async {
     List<DeviceGroupPayload> tmpDeviceGroups = List.empty(growable: true);
     if (!await _getDeviceGroups(tmpDeviceGroups)) {
       // old hbbs doesn't support this api
       // return;
     }
+    if (revision != _sessionRevision) return;
     tmpDeviceGroups.sort((a, b) => a.name.compareTo(b.name));
     List<UserPayload> tmpUsers = List.empty(growable: true);
-    if (!await _getUsers(tmpUsers)) {
+    if (!await _getUsers(tmpUsers) || revision != _sessionRevision) {
       return;
     }
     List<Peer> tmpPeers = List.empty(growable: true);
-    if (!await _getPeers(tmpPeers)) {
+    if (!await _getPeers(tmpPeers) || revision != _sessionRevision) {
       return;
     }
     deviceGroups.value = tmpDeviceGroups;
@@ -182,14 +187,15 @@ class GroupModel {
         Map<String, dynamic> json =
             _jsonDecodeResp(decode_http_response(resp), resp.statusCode);
         if (json.containsKey('error')) {
-          if (json['error'] == 'Admin required!' ||
-              json['error']
-                  .toString()
-                  .contains('ambiguous column name: status')) {
-            throw translate('upgrade_rustdesk_server_pro_to_{1.1.10}_tip');
-          } else {
-            throw json['error'];
+          if (json['error'] == 'Admin required!') {
+            throw translate('The user is not an administrator.');
           }
+          if (json['error']
+              .toString()
+              .contains('ambiguous column name: status')) {
+            throw translate('Unsupported');
+          }
+          throw json['error'];
         }
         if (resp.statusCode != 200) {
           throw 'HTTP ${resp.statusCode}';
@@ -296,8 +302,11 @@ class GroupModel {
 
   void _saveCache() {
     try {
+      final token = bind.mainGetLocalOption(key: 'access_token');
+      if (token.isEmpty) return;
       final map = (<String, dynamic>{
-        "access_token": bind.mainGetLocalOption(key: 'access_token'),
+        "access_token": token,
+        "account_scope": accountScope,
         "device_groups": deviceGroups.map((e) => e.toGroupCacheJson()).toList(),
         "users": users.map((e) => e.toGroupCacheJson()).toList(),
         'peers': peers.map((e) => e.toGroupCacheJson()).toList()
@@ -317,7 +326,10 @@ class GroupModel {
       final cache = await bind.mainLoadGroup();
       if (groupLoading.value) return;
       final data = jsonDecode(cache);
-      if (data == null || data['access_token'] != access_token) return;
+      if (data == null ||
+          data['access_token'] != access_token ||
+          access_token != bind.mainGetLocalOption(key: 'access_token') ||
+          (!isWeb && data['account_scope'] != accountScope)) return;
       deviceGroups.clear();
       users.clear();
       peers.clear();
@@ -342,14 +354,17 @@ class GroupModel {
     }
   }
 
-  reset() async {
+  Future<void> reset({bool clearDisk = true}) async {
+    _sessionRevision++;
+    _statusCode = 200;
+    groupLoading.value = false;
     initialized = false;
     groupLoadError.value = '';
     deviceGroups.clear();
     users.clear();
     peers.clear();
     selectedAccessibleItemName.value = '';
-    await bind.mainClearGroup();
+    if (clearDisk) await bind.mainClearGroup();
   }
 
   void _callbackPeerUpdate() {

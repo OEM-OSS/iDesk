@@ -1,9 +1,5 @@
-# Polityka bezpieczeństwa
+# Zgłaszanie luk w zabezpieczeniach iDesk
 
-## Zgłaszanie podatności
+Jeśli w tym repozytorium włączono prywatne zgłoszenia, wybierz **Report a vulnerability** na karcie [Security](https://github.com/OEM-OSS/iDesk/security). W przeciwnym razie poproś opiekunów projektu iDesk o prywatny kanał kontaktu, zanim przekażesz szczegóły.
 
-Bardzo cenimy sobie bezpieczeństwo projektu. Zachęcamy wszystkich użytkowników do zgłaszania nam wszelkich wykrytych luk.
-Jeżeli znajdziesz lukę w projekcie RustDesk, proszę zgłosić ją jak najszybciej wysyłając e-mail na adres info@rustdesk.com.
-
-W tym momencie, nie mamy uruchomionego programu nagradzania za wykryte błędy. Jesteśmy małym zespołem próbującym rozwiązywać duże problemy.
-Prosimy o odpowidzialne zgłaszanie wszelkich podatności w zabezpieczeniach, abyśmy mogli kontynuować tworzenie bezpiecznej aplikacji dla całej społeczności.
+Nie publikuj poufnych informacji w publicznych zgłoszeniach, pull requestach ani komentarzach. W prywatnym zgłoszeniu podaj wersję, platformę i skutki problemu. Usuń z załączników hasła, klucze, tokeny i dane osobowe.

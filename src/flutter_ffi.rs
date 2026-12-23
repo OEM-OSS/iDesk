@@ -1025,6 +1025,15 @@ pub fn main_get_error() -> String {
 }
 
 pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result<()> {
+    if key == "server-config" {
+        return crate::common::set_server_config(serde_json::from_str(&value)?);
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if crate::ipc::is_server_option(&key) {
+        crate::ipc::try_set_option(&key, &value)?;
+        ui_interface::refresh_options();
+        return Ok(());
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -1074,6 +1083,7 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
     if is_allow_tls_fallback
         || key.eq("custom-rendezvous-server")
         || key.eq(keys::OPTION_ALLOW_WEBSOCKET)
+        || key.eq(keys::OPTION_WEBSOCKET_PORT)
         || key.eq(keys::OPTION_DISABLE_UDP)
         || key.eq("api-server")
     {
@@ -1200,6 +1210,10 @@ pub fn main_get_connect_status() -> String {
 pub fn main_check_connect_status() {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     start_option_status_sync(); // avoid multi calls
+    // Only mobile owns its configuration directly. On desktop the first
+    // host snapshot determines which account belongs to this installation.
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    ui_interface::reconcile_account();
 }
 
 pub fn main_is_using_public_server() -> bool {
@@ -2862,7 +2876,7 @@ fn verified_update_artifact_for_release_page_url(
     release_page_url: &str,
 ) -> ResultType<crate::update_metadata::VerifiedUpdateArtifact> {
     #[cfg(target_os = "windows")]
-    let update_msi = crate::platform::windows::is_msi_installed()? && !crate::is_custom_client();
+    let update_msi = crate::platform::windows::is_msi_installed()?;
     #[cfg(target_os = "macos")]
     let update_msi = false;
     let query = crate::updater::current_update_artifact_query(update_msi);

@@ -1,7 +1,7 @@
 use std::{
     collections::HashSet,
     fs::{self},
-    io::{Cursor, Read},
+    io::{self, Cursor, Read},
     path::Path,
 };
 
@@ -16,8 +16,8 @@ const PACKAGE_RESOURCE_NAME: &str = "RDPKG";
 
 // 4bytes
 const LENGTH: usize = 4;
-const IDENTIFIER: &[u8] = b"rustdesk";
-const IDENTIFIER_LENGTH: usize = 8;
+const IDENTIFIER: &[u8] = b"idesk";
+const IDENTIFIER_LENGTH: usize = IDENTIFIER.len();
 const MD5_LENGTH: usize = 32;
 const BUF_SIZE: usize = 4096;
 
@@ -201,36 +201,34 @@ fn read_resource(name: &str) -> Option<&'static [u8]> {
 }
 
 impl BinaryData {
-    fn decompress(&self) -> Vec<u8> {
+    fn matches(&self, data: &[u8]) -> bool {
+        format!("{:x}", md5::compute(data)).as_bytes() == self.md5_code
+    }
+
+    fn decompress(&self) -> io::Result<Vec<u8>> {
         let cursor = Cursor::new(self.raw);
         let mut decoder = brotli::Decompressor::new(cursor, BUF_SIZE);
         let mut buf = Vec::new();
-        decoder.read_to_end(&mut buf).ok();
-        buf
+        decoder.read_to_end(&mut buf)?;
+        if !self.matches(&buf) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Payload checksum mismatch"));
+        }
+        Ok(buf)
     }
 
-    pub fn write_to_file(&self, prefix: &Path) {
+    pub fn write_to_file(&self, prefix: &Path) -> io::Result<()> {
         let p = prefix.join(&self.path);
+        if p.try_exists()? && self.matches(&fs::read(&p)?) {
+            return Ok(());
+        }
         if let Some(parent) = p.parent() {
-            if !parent.exists() {
-                let _ = fs::create_dir_all(parent);
-            }
+            fs::create_dir_all(parent)?;
         }
-        if p.exists() {
-            // check md5
-            let f = fs::read(p.clone()).unwrap_or_default();
-            let digest = format!("{:x}", md5::compute(&f));
-            let md5_record = String::from_utf8_lossy(self.md5_code);
-            if digest == md5_record {
-                // same, skip this file
-                println!("skip {}", &self.path);
-                return;
-            } else {
-                println!("writing {}", p.display());
-                println!("{} -> {}", md5_record, digest)
-            }
+        fs::write(&p, self.decompress()?)?;
+        if !self.matches(&fs::read(&p)?) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Extracted file checksum mismatch"));
         }
-        let _ = fs::write(p, self.decompress());
+        Ok(())
     }
 }
 
@@ -287,19 +285,30 @@ mod tests {
     }
 
     #[test]
+    fn extraction_rejects_invalid_payloads() {
+        let file = BinaryData {
+            path: "invalid.dll".into(),
+            md5_code: b"00000000000000000000000000000000",
+            raw: b"not a valid package",
+        };
+        assert!(!file.matches(b"wrong file"));
+        assert!(file.decompress().is_err());
+    }
+
+    #[test]
     fn without_a_package_the_stock_payload_is_untouched() {
-        let embedded = parse(blob(&[("./rustdesk.exe", b"app")], "./rustdesk.exe")).unwrap();
+        let embedded = parse(blob(&[("./idesk.exe", b"app")], "./idesk.exe")).unwrap();
         let (files, exe) = merge(embedded, Default::default());
-        assert_eq!(exe, "./rustdesk.exe");
-        assert!(entry(&files, "./rustdesk.exe").is_some());
+        assert_eq!(exe, "./idesk.exe");
+        assert!(entry(&files, "./idesk.exe").is_some());
     }
 
     #[test]
     fn renames_the_stock_executable_to_the_package_name() {
         // x86: the big executable stays in the generic payload and only gets renamed.
         let embedded = parse(blob(
-            &[("./rustdesk.exe", b"app"), ("./sciter.dll", b"dll")],
-            "./rustdesk.exe",
+            &[("./idesk.exe", b"app"), ("./sciter.dll", b"dll")],
+            "./idesk.exe",
         ))
         .unwrap();
         let package = parse(blob(&[("./custom.txt", b"cfg")], "./acme.exe")).unwrap();
@@ -308,7 +317,7 @@ mod tests {
 
         assert_eq!(exe, "./acme.exe");
         assert!(entry(&files, "./acme.exe").is_some());
-        assert!(entry(&files, "./rustdesk.exe").is_none());
+        assert!(entry(&files, "./idesk.exe").is_none());
         // Untouched neighbours survive.
         assert_eq!(entry(&files, "./sciter.dll").unwrap().raw, b"dll");
         assert_eq!(entry(&files, "./custom.txt").unwrap().raw, b"cfg");
@@ -320,9 +329,9 @@ mod tests {
         let embedded = parse(blob(
             &[
                 ("./data/flutter_assets/assets/icon.ico", b"stock-icon"),
-                ("./librustdesk.dll", b"core"),
+                ("./libidesk.dll", b"core"),
             ],
-            "./rustdesk.exe",
+            "./idesk.exe",
         ))
         .unwrap();
         let package = parse(blob(
@@ -350,6 +359,6 @@ mod tests {
                 .count(),
             1
         );
-        assert_eq!(entry(&files, "./librustdesk.dll").unwrap().raw, b"core");
+        assert_eq!(entry(&files, "./libidesk.dll").unwrap().raw, b"core");
     }
 }

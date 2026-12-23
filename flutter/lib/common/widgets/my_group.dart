@@ -1,12 +1,12 @@
 import 'dart:math';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/common/hbbs/hbbs.dart';
-import 'package:flutter_hbb/common/widgets/login.dart';
-import 'package:flutter_hbb/common/widgets/peers_view.dart';
-import 'package:flutter_hbb/common/widgets/resizable_side_panel.dart';
-import 'package:flutter_hbb/consts.dart';
-import 'package:flutter_hbb/models/state_model.dart';
+import 'package:idesk/common/hbbs/hbbs.dart';
+import 'package:idesk/common/widgets/login.dart';
+import 'package:idesk/common/widgets/peers_view.dart';
+import 'package:idesk/common/widgets/resizable_side_panel.dart';
+import 'package:idesk/consts.dart';
+import 'package:idesk/models/state_model.dart';
 import 'package:get/get.dart';
 
 import '../../common.dart';

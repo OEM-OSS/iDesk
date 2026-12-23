@@ -1,7 +1,7 @@
 use super::ResultType;
 use hbb_common::{bail, log};
 use std::{
-    io::{self, Write},
+    io,
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     sync::OnceLock,
@@ -19,7 +19,7 @@ fn get_update_temp_dir() -> PathBuf {
 fn new_update_temp_dir() -> PathBuf {
     let euid = unsafe { hbb_common::libc::geteuid() };
     Path::new("/tmp").join(format!(
-        ".rustdeskupdate-{}-{}-{}",
+        ".ideskupdate-{}-{}-{}",
         euid,
         std::process::id(),
         hbb_common::rand::random::<u64>()
@@ -28,12 +28,12 @@ fn new_update_temp_dir() -> PathBuf {
 
 fn legacy_update_temp_dir() -> PathBuf {
     let euid = unsafe { hbb_common::libc::geteuid() };
-    Path::new("/tmp").join(format!(".rustdeskupdate-{}", euid))
+    Path::new("/tmp").join(format!(".ideskupdate-{}", euid))
 }
 
 fn stale_update_temp_dir_prefix() -> String {
     let euid = unsafe { hbb_common::libc::geteuid() };
-    format!(".rustdeskupdate-{}-", euid)
+    format!(".ideskupdate-{}-", euid)
 }
 
 fn is_stale_update_temp_dir_name(name: &str) -> bool {
@@ -49,11 +49,6 @@ fn is_stale_update_temp_dir_name(name: &str) -> bool {
                 && pid.bytes().all(|byte| byte.is_ascii_digit())
                 && random.bytes().all(|byte| byte.is_ascii_digit())
     )
-}
-
-#[inline]
-pub(super) fn get_update_temp_dir_string() -> String {
-    get_update_temp_dir().to_string_lossy().into_owned()
 }
 
 fn ensure_real_update_temp_dir(path: &Path) -> ResultType<()> {
@@ -167,24 +162,6 @@ fn remove_temp_update_dir(path: &Path) {
     }
 }
 
-pub(super) fn copy_dmg_to_update_temp_file(dmg_path: &str) -> ResultType<PathBuf> {
-    let metadata = std::fs::symlink_metadata(dmg_path)?;
-    if !metadata.file_type().is_file() {
-        bail!("Update DMG path is not a regular file: {}", dmg_path);
-    }
-    let mut source_file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(hbb_common::libc::O_NOFOLLOW | hbb_common::libc::O_NONBLOCK)
-        .open(dmg_path)?;
-    if !source_file.metadata()?.is_file() {
-        bail!("Update DMG path is not a regular file: {}", dmg_path);
-    }
-    let (mut dmg_file, file_path) = create_update_temp_dmg_file()?;
-    io::copy(&mut source_file, &mut dmg_file)?;
-    dmg_file.flush()?;
-    Ok(file_path)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,7 +169,7 @@ mod tests {
     #[test]
     fn temp_dir_cleanup_does_not_follow_symlink() {
         let test_dir = std::env::temp_dir().join(format!(
-            "rustdesk-macos-cleanup-symlink-test-{}-{}",
+            "idesk-macos-cleanup-symlink-test-{}-{}",
             std::process::id(),
             hbb_common::rand::random::<u64>()
         ));
@@ -213,7 +190,7 @@ mod tests {
     #[test]
     fn update_temp_dir_rejects_symlink() {
         let test_dir = std::env::temp_dir().join(format!(
-            "rustdesk-macos-temp-dir-symlink-test-{}-{}",
+            "idesk-macos-temp-dir-symlink-test-{}-{}",
             std::process::id(),
             hbb_common::rand::random::<u64>()
         ));

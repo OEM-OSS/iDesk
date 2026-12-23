@@ -312,10 +312,39 @@ pub fn get_exe_time() -> SystemTime {
     })
 }
 
+/// The ID server and API must see the same device identity, distinct from
+/// other clients on this host. Keep local credential storage independent.
+pub fn get_uuid() -> Vec<u8> {
+    idesk_device_uuid(&local_device_id())
+}
+
+fn idesk_device_uuid(local_id: &[u8]) -> Vec<u8> {
+    use sha2::{Digest, Sha256};
+
+    if local_id.is_empty() {
+        return Vec::new();
+    }
+    Sha256::new()
+        .chain_update(b"com.idesk.tunnel\0")
+        .chain_update(local_id)
+        .finalize()
+        .to_vec()
+}
+
+#[test]
+fn device_uuid_is_stable_and_scoped_to_idesk() {
+    let first = idesk_device_uuid(b"host-a");
+    assert_eq!(first.len(), 32);
+    assert_eq!(first, idesk_device_uuid(b"host-a"));
+    assert_ne!(first, idesk_device_uuid(b"host-b"));
+    assert_ne!(first.as_slice(), b"host-a");
+    assert!(idesk_device_uuid(b"").is_empty());
+}
+
 /// Known cases where machine_uid::get() may fail:
 /// - Windows shutdown: "The media is write protected. (os error 19)"
 /// - macOS (hard to reproduce, reproduced at login screen): "No matching IOPlatformUUID in `ioreg -rd1 -c IOPlatformExpertDevice` command"
-pub fn get_uuid() -> Vec<u8> {
+fn local_device_id() -> Vec<u8> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -502,31 +531,6 @@ pub struct VersionCheckRequest {
 pub struct VersionCheckResponse {
     #[serde(default)]
     pub url: String,
-}
-
-pub const VER_TYPE_RUSTDESK_CLIENT: &str = "rustdesk-client";
-pub const VER_TYPE_RUSTDESK_SERVER: &str = "rustdesk-server";
-
-pub fn version_check_request(typ: String) -> (VersionCheckRequest, String) {
-    const URL: &str = "https://api.rustdesk.com/version/latest";
-
-    use sysinfo::System;
-    let system = System::new();
-    let os = system.distribution_id();
-    let os_version = system.os_version().unwrap_or_default();
-    let arch = std::env::consts::ARCH.to_string();
-    #[allow(deprecated)]
-    let device_id = fingerprint::get_fingerprint(None, None);
-    (
-        VersionCheckRequest {
-            os,
-            os_version,
-            arch,
-            device_id,
-            typ,
-        },
-        URL.to_string(),
-    )
 }
 
 pub fn time_based_rand() -> u32 {

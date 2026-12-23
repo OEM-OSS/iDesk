@@ -1,7 +1,7 @@
-Name:       rustdesk
+Name:       idesk
 Version:    1.1.9
 Release:    0
-Summary:    RPM package
+Summary:    iDesk remote desktop client
 License:    GPL-3.0
 Requires:   gtk3 libxcb1 libXfixes3 alsa-utils libXtst6 libva2 gstreamer-plugins-base gstreamer-plugin-pipewire
 Recommends: libayatana-appindicator3-1 xdotool
@@ -9,7 +9,7 @@ Recommends: libayatana-appindicator3-1 xdotool
 # https://docs.fedoraproject.org/en-US/packaging-guidelines/Scriptlets/
 
 %description
-The best open-source remote desktop client software, written in Rust.
+iDesk is an open-source remote desktop client.
 
 %prep
 # we have no source, so nothing here
@@ -21,26 +21,26 @@ The best open-source remote desktop client software, written in Rust.
 
 %install
 mkdir -p %{buildroot}/usr/bin/
-mkdir -p %{buildroot}/usr/share/rustdesk/
-mkdir -p %{buildroot}/usr/share/rustdesk/files/
+mkdir -p %{buildroot}/usr/share/idesk/
+mkdir -p %{buildroot}/usr/share/idesk/files/
 mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps/
 mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps/
-install -m 755 $HBB/target/release/rustdesk %{buildroot}/usr/bin/rustdesk
-install $HBB/libsciter-gtk.so %{buildroot}/usr/share/rustdesk/libsciter-gtk.so
-install $HBB/res/rustdesk.service %{buildroot}/usr/share/rustdesk/files/
-install $HBB/res/128x128@2x.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/rustdesk.png
-install $HBB/res/scalable.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/rustdesk.svg
-install $HBB/res/rustdesk.desktop %{buildroot}/usr/share/rustdesk/files/
-install $HBB/res/rustdesk-link.desktop %{buildroot}/usr/share/rustdesk/files/
+install -m 755 $HBB/target/release/idesk %{buildroot}/usr/bin/idesk
+install $HBB/libsciter-gtk.so %{buildroot}/usr/share/idesk/libsciter-gtk.so
+install $HBB/res/idesk.service %{buildroot}/usr/share/idesk/files/
+install $HBB/res/128x128@2x.png %{buildroot}/usr/share/icons/hicolor/256x256/apps/idesk.png
+install $HBB/res/scalable.svg %{buildroot}/usr/share/icons/hicolor/scalable/apps/idesk.svg
+install $HBB/res/idesk.desktop %{buildroot}/usr/share/idesk/files/
+install $HBB/res/idesk-link.desktop %{buildroot}/usr/share/idesk/files/
 
 %files
-/usr/bin/rustdesk
-/usr/share/rustdesk/libsciter-gtk.so
-/usr/share/rustdesk/files/rustdesk.service
-/usr/share/icons/hicolor/256x256/apps/rustdesk.png
-/usr/share/icons/hicolor/scalable/apps/rustdesk.svg
-/usr/share/rustdesk/files/rustdesk.desktop
-/usr/share/rustdesk/files/rustdesk-link.desktop
+/usr/bin/idesk
+/usr/share/idesk/libsciter-gtk.so
+/usr/share/idesk/files/idesk.service
+/usr/share/icons/hicolor/256x256/apps/idesk.png
+/usr/share/icons/hicolor/scalable/apps/idesk.svg
+/usr/share/idesk/files/idesk.desktop
+/usr/share/idesk/files/idesk-link.desktop
 
 %changelog
 # let's skip this for now
@@ -53,26 +53,26 @@ case "$1" in
   ;;
   2)
     # for upgrade
-    systemctl stop rustdesk || true
+    systemctl stop idesk || true
   ;;
 esac
 
 %post
-cp /usr/share/rustdesk/files/rustdesk.service /etc/systemd/system/rustdesk.service
-cp /usr/share/rustdesk/files/rustdesk.desktop /usr/share/applications/
-cp /usr/share/rustdesk/files/rustdesk-link.desktop /usr/share/applications/
+cp /usr/share/idesk/files/idesk.service /etc/systemd/system/idesk.service
+cp /usr/share/idesk/files/idesk.desktop /usr/share/applications/
+cp /usr/share/idesk/files/idesk-link.desktop /usr/share/applications/
 systemctl daemon-reload
-systemctl enable rustdesk
-systemctl start rustdesk
+systemctl enable idesk
+systemctl start idesk
 update-desktop-database
 
 %preun
 case "$1" in
   0)
     # for uninstall
-    systemctl stop rustdesk || true
-    systemctl disable rustdesk || true
-    rm /etc/systemd/system/rustdesk.service || true
+    systemctl stop idesk || true
+    systemctl disable idesk || true
+    rm /etc/systemd/system/idesk.service || true
   ;;
   1)
     # for upgrade
@@ -83,8 +83,8 @@ esac
 case "$1" in
   0)
     # for uninstall
-    rm /usr/share/applications/rustdesk.desktop || true
-    rm /usr/share/applications/rustdesk-link.desktop || true
+    rm /usr/share/applications/idesk.desktop || true
+    rm /usr/share/applications/idesk-link.desktop || true
     update-desktop-database
   ;;
   1)

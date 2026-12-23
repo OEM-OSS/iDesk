@@ -13,7 +13,7 @@ use hbb_common::{
     config::{self, Config},
     libc::{c_int, wchar_t},
     log, sleep,
-    sysinfo::{Pid, System},
+    sysinfo::System,
     timeout, tokio,
 };
 use std::{
@@ -102,7 +102,9 @@ use winreg::{enums::*, RegKey};
 mod acl;
 pub(crate) mod installer_files;
 mod installer_handoff;
+mod installer_manifest;
 mod installer_shell;
+mod installer_transaction;
 pub(crate) mod keyboard;
 mod verified_update;
 mod msi_registry;
@@ -114,7 +116,7 @@ pub use acl::{
 };
 use installer_handoff::{run_cmds, InstallCommands};
 use installer_shell::{
-    escape_nested_cmd_ampersands, shortcut_bytes, staged_shortcut_commands,
+    escape_nested_cmd_ampersands, get_system_executable, shortcut_bytes, staged_shortcut_commands,
     staged_tray_shortcut_commands, validate_install_value,
 };
 pub use verified_update::{
@@ -122,7 +124,9 @@ pub use verified_update::{
     update_to_verified, VerifiedUpdateFile,
 };
 
-pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
+pub const FLUTTER_RUNNER_WIN32_WINDOW_CLASS: &'static str = "IDESK_FLUTTER_RUNNER_WIN32_WINDOW"; // main window, install window
+const SERVICE_NAME: &str = "iDeskSvc";
+const SERVICE_DISPLAY_NAME: &str = "iDesk Service";
 pub const EXPLORER_EXE: &'static str = "explorer.exe";
 pub const SET_FOREGROUND_WINDOW: &'static str = "SET_FOREGROUND_WINDOW";
 
@@ -132,6 +136,7 @@ pub const REG_NAME_INSTALL_PRINTER: &str = "PRINTER";
 const REG_NAME_MSI_PRODUCT_CODE: &str = "MsiProductCode";
 const REG_NAME_UNINSTALL_STRING: &str = "UninstallString";
 const REG_NAME_WINDOWS_INSTALLER: &str = "WindowsInstaller";
+const TOAST_APP_ID: &str = "com.idesk.tunnel";
 const MSI_WINDOWS_INSTALLER_VALUE: u32 = 1;
 const MSI_EXIT_SUCCESS_REBOOT_INITIATED: u32 = 1641;
 const MSI_EXIT_SUCCESS_REBOOT_REQUIRED: u32 = 3010;
@@ -554,7 +559,7 @@ fn service_main(arguments: Vec<OsString>) {
 
 pub fn start_os_service() {
     if let Err(e) =
-        windows_service::service_dispatcher::start(crate::get_app_name(), ffi_service_main)
+        windows_service::service_dispatcher::start(SERVICE_NAME, ffi_service_main)
     {
         log::error!("start_service failed: {}", e);
     }
@@ -674,7 +679,7 @@ async fn run_service(_arguments: Vec<OsString>) -> ResultType<()> {
     };
 
     // Register system service event handler
-    let status_handle = service_control_handler::register(crate::get_app_name(), event_handler)?;
+    let status_handle = service_control_handler::register(SERVICE_NAME, event_handler)?;
 
     let next_status = ServiceStatus {
         // Should match the one from system service registry
@@ -942,89 +947,88 @@ async fn send_close_async(postfix: &str) -> ResultType<()> {
     Ok(())
 }
 
-// https://docs.microsoft.com/en-us/windows/win32/api/sas/nf-sas-sendsas
-// https://www.cnblogs.com/doutu/p/4892726.html
+const SAS_POLICY: &str = "SoftwareSASGeneration";
+
+fn read_sas_policy(key: &RegKey) -> io::Result<Option<u32>> {
+    match key.get_raw_value(SAS_POLICY) {
+        Ok(value) if value.vtype == RegType::REG_DWORD && value.bytes.len() == 4 => {
+            Ok(Some(u32::from_le_bytes(value.bytes.try_into().unwrap())))
+        }
+        Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, SAS_POLICY)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+// An explicit setting belongs to the administrator, including 0 (disabled)
+// and 2 (accessibility applications only). Never change or delete it.
+fn with_sas_policy(root: &RegKey, path: &str, send: impl FnOnce()) -> io::Result<()> {
+    let key = root.open_subkey_with_flags(path, KEY_QUERY_VALUE)?;
+    if let Some(value) = read_sas_policy(&key)? {
+        if matches!(value, 1 | 3) {
+            send();
+        } else {
+            log::warn!("Service SAS is disabled by policy ({value})");
+        }
+        return Ok(());
+    }
+
+    // Request write access only if unconfigured. Recheck after reopening
+    // and leave any intervening policy change in place.
+    let key = root.open_subkey_with_flags(path, KEY_QUERY_VALUE | KEY_SET_VALUE)?;
+    if read_sas_policy(&key)?.is_none() {
+        key.set_value(SAS_POLICY, &1u32)?;
+        if read_sas_policy(&key)? == Some(1) {
+            send();
+            if read_sas_policy(&key)? == Some(1) {
+                key.delete_value(SAS_POLICY)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+// https://learn.microsoft.com/windows/win32/api/sas/nf-sas-sendsas
 pub fn send_sas() {
     #[link(name = "sas")]
     extern "system" {
         pub fn SendSAS(AsUser: BOOL);
     }
-    unsafe {
-        log::info!("SAS received");
-
-        // Check and temporarily set SoftwareSASGeneration if needed
-        let mut original_value: Option<u32> = None;
-        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-
-        if let Ok(policy_key) = hklm.open_subkey_with_flags(
-            "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-            KEY_READ | KEY_WRITE,
-        ) {
-            // Read current value
-            match policy_key.get_value::<u32, _>("SoftwareSASGeneration") {
-                Ok(value) => {
-                    /*
-                    - 0 = None (disabled)
-                    - 1 = Services
-                    - 2 = Ease of Access applications
-                    - 3 = Services and Ease of Access applications (Both)
-                                      */
-                    if value != 1 && value != 3 {
-                        original_value = Some(value);
-                        log::info!("SoftwareSASGeneration is {}, setting to 1", value);
-                        // Set to 1 for SendSAS to work
-                        if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &1u32) {
-                            log::error!("Failed to set SoftwareSASGeneration: {}", e);
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::info!(
-                        "SoftwareSASGeneration not found or error reading: {}, setting to 1",
-                        e
-                    );
-                    original_value = Some(0); // Mark that we need to restore (delete) it
-                                              // Create and set to 1
-                    if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &1u32) {
-                        log::error!("Failed to set SoftwareSASGeneration: {}", e);
-                    }
-                }
-            }
-        } else {
-            log::error!("Failed to open registry key for SoftwareSASGeneration");
-        }
-
-        // Send SAS
-        SendSAS(FALSE);
-
-        // Restore original value if we changed it
-        if let Some(original) = original_value {
-            if let Ok(policy_key) = hklm.open_subkey_with_flags(
-                "Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System",
-                KEY_WRITE,
-            ) {
-                if original == 0 {
-                    // It didn't exist before, delete it
-                    if let Err(e) = policy_key.delete_value("SoftwareSASGeneration") {
-                        log::error!("Failed to delete SoftwareSASGeneration: {}", e);
-                    } else {
-                        log::info!("Deleted SoftwareSASGeneration (restored to original state)");
-                    }
-                } else {
-                    // Restore the original value
-                    if let Err(e) = policy_key.set_value("SoftwareSASGeneration", &original) {
-                        log::error!(
-                            "Failed to restore SoftwareSASGeneration to {}: {}",
-                            original,
-                            e
-                        );
-                    } else {
-                        log::info!("Restored SoftwareSASGeneration to {}", original);
-                    }
-                }
-            }
-        }
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _guard = LOCK.lock().unwrap_or_else(|err| err.into_inner());
+    if let Err(err) = with_sas_policy(
+        &RegKey::predef(HKEY_LOCAL_MACHINE),
+        r"Software\Microsoft\Windows\CurrentVersion\Policies\System",
+        || unsafe { SendSAS(FALSE) },
+    ) {
+        log::error!("Failed to process SAS policy: {err}");
     }
+}
+
+#[test]
+fn sas_only_removes_its_unchanged_temporary_value() {
+    let root = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    let path = format!(r"Software\iDesk-SAS-Test-{}", uuid::Uuid::new_v4());
+    let (key, _) = root.create_subkey(&path).unwrap();
+    for policy in [0u32, 1, 2, 3, 4] {
+        key.set_value(SAS_POLICY, &policy).unwrap();
+        let mut sent = false;
+        with_sas_policy(&root, &path, || sent = true).unwrap();
+        assert_eq!(sent, matches!(policy, 1 | 3));
+        assert_eq!(read_sas_policy(&key).unwrap(), Some(policy));
+    }
+    key.set_value(SAS_POLICY, &"invalid").unwrap();
+    assert!(with_sas_policy(&root, &path, || panic!()).is_err());
+    assert_eq!(key.get_value::<String, _>(SAS_POLICY).unwrap(), "invalid");
+    key.delete_value(SAS_POLICY).unwrap();
+    with_sas_policy(&root, &path, || {
+        assert_eq!(read_sas_policy(&key).unwrap(), Some(1));
+    })
+    .unwrap();
+    assert_eq!(read_sas_policy(&key).unwrap(), None);
+    with_sas_policy(&root, &path, || key.set_value(SAS_POLICY, &0u32).unwrap()).unwrap();
+    assert_eq!(read_sas_policy(&key).unwrap(), Some(0));
+    root.delete_subkey(&path).unwrap();
 }
 
 lazy_static::lazy_static! {
@@ -1251,8 +1255,8 @@ pub fn portable_service_logon_helper_paths() -> Option<(PathBuf, PathBuf)> {
         .home_dir()
         .join("AppData")
         .join("Local")
-        .join("rustdesk-sciter");
-    let dst = dir.join("rustdesk.exe");
+        .join("idesk-sciter");
+    let dst = dir.join("idesk.exe");
     Some((dir, dst))
 }
 
@@ -1336,8 +1340,6 @@ pub fn lock_screen() {
     }
 }
 
-const IS1: &str = "{54E86BC2-6C85-41F3-A9EB-1A94AC9B1F93}_is1";
-
 fn get_subkey(name: &str, wow: bool) -> String {
     let tmp = format!(
         "HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\{}",
@@ -1356,14 +1358,7 @@ fn get_valid_subkey() -> String {
     if !get_reg_of(&subkey, "InstallLocation").is_empty() {
         return subkey;
     }
-    let subkey = get_subkey(IS1, false);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
-    }
-    let subkey = get_subkey(IS1, true);
-    if !get_reg_of(&subkey, "InstallLocation").is_empty() {
-        return subkey;
-    }
+    // Only this product owns these keys. Never fall back to another installer GUID.
     let subkey = get_subkey(&app_name, true);
     if !get_reg_of(&subkey, "InstallLocation").is_empty() {
         return subkey;
@@ -1496,6 +1491,49 @@ pub fn check_update_broker_process() -> ResultType<()> {
     Ok(())
 }
 
+fn installed_exe_name() -> String {
+    format!("{}.exe", crate::get_app_name().to_lowercase())
+}
+
+pub fn show_install_notification(text: &str) {
+    use tauri_winrt_notification::{Duration, Sound, Toast};
+
+    let app = crate::get_app_name();
+    let path = format!(r"Software\Classes\AppUserModelId\{TOAST_APP_ID}");
+    let user = RegKey::predef(winreg::enums::HKEY_CURRENT_USER);
+    // An interrupted first installation may fail before the machine-wide
+    // registration exists. Give that notification a temporary per-user name.
+    let temporary = if RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey(&path).is_err() {
+        user.create_subkey(&path).ok().and_then(|(key, state)| {
+            if matches!(state, RegDisposition::REG_CREATED_NEW_KEY) {
+                let _ = key.set_value("DisplayName", &app);
+                Some(key)
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+    if let Err(err) = Toast::new(TOAST_APP_ID)
+        .title(&app)
+        .text1(text)
+        .sound(Some(Sound::Default))
+        .duration(Duration::Short)
+        .show()
+    {
+        log::warn!("Failed to show installer notification: {err:?}");
+    }
+    if let Some(key) = temporary {
+        if key.get_value::<String, _>("DisplayName").ok().as_ref() == Some(&app) {
+            let _ = key.delete_value("DisplayName");
+        }
+        if key.enum_values().next().is_none() {
+            let _ = user.delete_subkey(&path);
+        }
+    }
+}
+
 fn get_install_info_with_subkey(subkey: String) -> (String, String, String, String) {
     let mut path = get_reg_of(&subkey, "InstallLocation");
     if path.is_empty() {
@@ -1506,65 +1544,8 @@ fn get_install_info_with_subkey(subkey: String) -> (String, String, String, Stri
         "%ProgramData%\\Microsoft\\Windows\\Start Menu\\Programs\\{}",
         crate::get_app_name()
     );
-    let exe = format!("{}\\{}.exe", path, crate::get_app_name());
+    let exe = format!("{}\\{}", path, installed_exe_name());
     (subkey, path, start_menu, exe)
-}
-
-pub fn copy_raw_cmd(src_raw: &str, _raw: &str, _path: &str) -> ResultType<String> {
-    let main_raw = format!(
-        "XCOPY \"{}\" \"{}\" /Y /E /H /C /I /K /R /Z",
-        PathBuf::from(src_raw)
-            .parent()
-            .ok_or(anyhow!("Can't get parent directory of {src_raw}"))?
-            .to_string_lossy()
-            .to_string(),
-        _path
-    );
-    return Ok(main_raw);
-}
-
-pub fn copy_exe_cmd(src_exe: &str, exe: &str, path: &str) -> ResultType<String> {
-    let main_exe = copy_raw_cmd(src_exe, exe, path)?;
-    Ok(format!(
-        "
-        {main_exe}
-        copy /Y \"{ORIGIN_PROCESS_EXE}\" \"{path}\\{broker_exe}\"
-        ",
-        ORIGIN_PROCESS_EXE = win_topmost_window::ORIGIN_PROCESS_EXE,
-        broker_exe = win_topmost_window::INJECTED_PROCESS_EXE,
-    ))
-}
-
-#[inline]
-pub fn rename_exe_cmd(src_exe: &str, path: &str) -> ResultType<String> {
-    let src_exe_filename = PathBuf::from(src_exe)
-        .file_name()
-        .ok_or(anyhow!("Can't get file name of {src_exe}"))?
-        .to_string_lossy()
-        .to_string();
-    let app_name = crate::get_app_name();
-    if src_exe_filename == format!("{app_name}.exe") {
-        Ok("".to_owned())
-    } else {
-        Ok(format!(
-            "
-        move /Y \"{path}\\{src_exe_filename}\" \"{path}\\{app_name}.exe\"
-        ",
-        ))
-    }
-}
-
-#[inline]
-pub fn remove_meta_toml_cmd(is_msi: bool, path: &str) -> String {
-    if is_msi && crate::is_custom_client() {
-        format!(
-            "
-        del /F /Q \"{path}\\meta.toml\"
-        ",
-        )
-    } else {
-        "".to_owned()
-    }
 }
 
 fn resolve_firewall_rules(
@@ -1597,6 +1578,7 @@ fn get_after_install(
     reg_value_start_menu_shortcuts: Option<String>,
     reg_value_desktop_shortcuts: Option<String>,
     reg_value_printer: Option<String>,
+    create_service: bool,
 ) -> String {
     let app_name = crate::get_app_name();
     let ext = app_name.to_lowercase();
@@ -1660,25 +1642,79 @@ fn get_after_install(
     netsh advfirewall firewall add rule name=\"{app_name} Service\" dir=in action=allow program=\"{exe}\" enable=yes
     )
     {create_service}
-    reg add HKEY_LOCAL_MACHINE\\Software\\Microsoft\\Windows\\CurrentVersion\\Policies\\System /f /v SoftwareSASGeneration /t REG_DWORD /d 1
-    ", create_service=get_create_service(&exe))
+    ", create_service = if create_service { get_create_service(exe) } else { String::new() })
+}
+
+// A failed status query or a pending transition is not a stopped service.
+// Refuse to replace files if we cannot determine the state to restore.
+fn installed_service_running() -> ResultType<Option<bool>> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
+    let service = match manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS) {
+        Ok(service) => service,
+        Err(windows_service::Error::Winapi(err))
+            if err.raw_os_error() == Some(ERROR_SERVICE_DOES_NOT_EXIST.0 as i32) =>
+        {
+            return Ok(None);
+        }
+        Err(err) => return Err(err.into()),
+    };
+    match service.query_status()?.current_state {
+        ServiceState::Running => Ok(Some(true)),
+        ServiceState::Stopped => Ok(Some(false)),
+        _ => bail!("iDesk service is changing state. Retry in a moment."),
+    }
+}
+
+fn prevent_exe_downgrade() -> ResultType<()> {
+    if crate::ui_interface::installed_build_order() == Some(std::cmp::Ordering::Greater) {
+        bail!("A newer iDesk build is already installed. Use the same or a newer EXE to repair it.");
+    }
+    Ok(())
+}
+
+fn service_path(exe: &str, failure: &str) -> String {
+    let exe = escape_nested_cmd_ampersands(exe);
+    format!("sc config {SERVICE_NAME} binpath= \"\\\"{exe}\\\" --service\" || {failure}\n")
+}
+
+fn checked_registration(commands: &str) -> String {
+    let mut checked = String::new();
+    for line in commands.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        checked.push_str(line);
+        checked.push_str(" || exit /b 1\n");
+    }
+    checked
 }
 
 pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> ResultType<()> {
     // MSI and EXE installations use different registry layouts, so MSI-to-EXE upgrades are not supported.
-    let (installed_subkey, _, _, _) = get_install_info();
-    if get_windows_installer_state(&installed_subkey)? == Some(true) {
-        bail!("Cannot install the EXE package over an existing MSI installation");
-    }
-    let uninstall_str = get_uninstall(false, false)?;
-    let mut path = path.trim_end_matches('\\').to_owned();
-    let (subkey, _path, start_menu, exe) = get_default_install_info();
-    let mut exe = exe;
-    if path.is_empty() {
-        path = _path;
+    let (installed_subkey, installed_path, _, _) = get_install_info();
+    let mut previous = match get_windows_installer_state(&installed_subkey)? {
+        Some(true) => bail!("Cannot install the EXE package over an existing MSI installation"),
+        Some(false) => Some(installer_manifest::load(&installed_subkey, &installed_path)?),
+        None => {
+            if get_msi_product_code(&installed_subkey, None)?.is_some() {
+                bail!("Cannot install the EXE package over an existing MSI installation");
+            }
+            None
+        }
+    };
+    let (mut subkey, _, start_menu, _) = get_default_install_info();
+    let path = if path.is_empty() {
+        if previous.is_some() {
+            installed_path.clone()
+        } else {
+            get_default_install_path()
+        }
     } else {
-        exe = exe.replace(&_path, &path);
+        path.trim_end_matches('\\').to_owned()
+    };
+    if previous.is_some() {
+        prevent_exe_downgrade()?;
+        subkey = installed_subkey;
     }
+    let same_path = installed_path.eq_ignore_ascii_case(&path);
+    let exe = format!("{}\\{}", path, installed_exe_name());
     let mut version_major = "0";
     let mut version_minor = "0";
     let mut version_build = "0";
@@ -1702,6 +1738,13 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     for value in [&path, &exe, &cur_exe] {
         validate_install_value(value)?;
     }
+    let mut prepared = installer_manifest::prepare(
+        &current_exe,
+        &path,
+        &subkey,
+        previous.as_ref().filter(|_| same_path),
+        false,
+    )?;
     let config_path = Config::file();
     validate_install_value(
         config_path
@@ -1714,7 +1757,7 @@ pub fn install_me(options: &str, path: String, silent: bool, debug: bool) -> Res
     }
     // The elevated runner expands this to `%~f0.dir`, beside its protected copy.
     // Do not stage privileged shortcut artifacts in the user-writable `%TEMP%`.
-    let tmp_path = "%RUSTDESK_OUTPUT_DIR%".to_owned();
+    let tmp_path = "%IDESK_OUTPUT_DIR%".to_owned();
     let (mk_shortcut_commands, mk_shortcut_file) = staged_shortcut_commands(
         shortcut_bytes(&exe, None, shortcut_icon_location.as_deref())?,
         &format!("{app_name}.lnk"),
@@ -1772,18 +1815,24 @@ if exist \"{tmp_path}\\{app_name} Tray.lnk\" del /f /q \"{tmp_path}\\{app_name} 
     );
     let src_exe = cur_exe.clone();
 
-    // potential bug here: if run_cmd cancelled, but config file is changed.
-    if let Some(lic) = get_license() {
-        Config::set_option("key".into(), lic.key);
-        Config::set_option("custom-rendezvous-server".into(), lic.host);
-        Config::set_option("api-server".into(), lic.api);
+    // A legacy preset may seed a fresh installation only.
+    if previous.is_none()
+        && ["custom-rendezvous-server", "relay-server", "api-server", "key"]
+            .iter()
+            .all(|k| Config::get_option(k).is_empty())
+    {
+        if let Some(lic) = get_license() {
+            Config::set_option("key".into(), lic.key);
+            Config::set_option("custom-rendezvous-server".into(), lic.host);
+            Config::set_option("api-server".into(), lic.api);
+            Config::set_option("relay-server".into(), lic.relay);
+        }
     }
 
-    let tray_shortcuts = if config::is_outgoing_only() {
+    let tray_shortcuts = if config::is_outgoing_only() || Config::get_option("stop-service") == "Y" {
         "".to_owned()
     } else {
         format!("
-{tray_shortcut_commands}
 copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
 ")
     };
@@ -1803,22 +1852,23 @@ copy /Y \"{tmp_path}\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\
         Some(reg_value_start_menu_shortcuts),
         Some(reg_value_desktop_shortcuts),
         Some(reg_value_printer),
+        false,
     );
-    let after_install = native_after_install_commands(
-        format!("{after_install}\r\n{install_remote_printer}"),
-        &exe,
-        true,
-    )?;
-    // Remember to check if `update_me` need to be changed if changing the `cmds`.
-    // No need to merge the existing dup code, because the code in these two functions are too critical.
-    // New code should be written in a common function.
-    let cmds = format!(
+    // Register shell integration only once the service and files are usable.
+    let mut payload = prepared.commands;
+    let tx = &mut prepared.tx;
+    if let Some(old) = previous.as_mut().filter(|_| !same_path) {
+        old.retain_policy();
+        let dir = tx.volume(&installed_path);
+        prepared.cleanup.push_str(&old.retire(tx, &installed_path, &dir, None)?);
+    }
+    tx.stage.push_str(&format!(
+        "{mk_shortcut_commands}\n{uninstall_shortcut_commands}\n{tray_shortcut_commands}\n"
+    ));
+    let existing = previous.is_some();
+    let cleanup_key = installer_transaction::checkpoint(tx, &subkey, existing);
+    let registration = format!(
         "
-{uninstall_str}
-chcp 65001
-md \"{path}\"
-{copy_exe}
-reg add {subkey} /f
 reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
 reg add {subkey} /f /v DisplayName /t REG_SZ /d \"{app_name}\"
 reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
@@ -1832,33 +1882,92 @@ reg add {subkey} /f /v VersionBuild /t REG_DWORD /d {version_build}
 reg add {subkey} /f /v UninstallString /t REG_SZ /d \"\\\"{nested_exe}\\\" --uninstall\"
 reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
 reg add {subkey} /f /v WindowsInstaller /t REG_DWORD /d 0
-{mk_shortcut_commands}
-{uninstall_shortcut_commands}
-{tray_shortcuts}
-{shortcuts}
-copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
-{dels}
-{import_config}
-{after_install}
-{sleep}
-    ",
+",
         display_icon = shortcut_icon_location.as_deref().unwrap_or(exe.as_str()),
         nested_exe = escape_nested_cmd_ampersands(&exe),
         version = crate::VERSION.replace("-", "."),
         build_date = crate::BUILD_DATE,
+    );
+    tx.apply.push_str(&checked_registration(&registration));
+    let service = installed_service_running()?;
+    let service_exists = service.is_some();
+    let was_running = service == Some(true);
+    if !existing && service_exists {
+        bail!("An iDesk service already exists without a confirmed EXE installation");
+    }
+    let mut stop = String::new();
+    let mut activate = String::new();
+    let mut before_undo = String::new();
+    let mut resume = String::new();
+    if existing {
+        if service_exists {
+            stop = installer_transaction::service(&src_exe, "stop", "exit /b 1");
+        }
+        stop.push_str(&installer_transaction::close_apps(false));
+    }
+    if service_exists {
+        // Preserve the original SCM account, startup type and installed identity.
+        // Never import a portable profile over an installed service on upgrade.
+        if !same_path {
+            let old_exe = format!("{}\\{}", installed_path, installed_exe_name());
+            activate.push_str(&service_path(&exe, "exit /b 1"));
+            resume.push_str(&service_path(&old_exe, "set \"IDESK_ROLLBACK_FAILED=1\""));
+        }
+        if was_running {
+            activate.push_str(&installer_transaction::service(&src_exe, "start", "exit /b 1"));
+            before_undo = installer_transaction::service(
+                &src_exe, "stop", "set \"IDESK_ROLLBACK_FAILED=1\"",
+            );
+            resume.push_str(&installer_transaction::service(
+                &src_exe, "start", "set \"IDESK_ROLLBACK_FAILED=1\"",
+            ));
+        }
+    } else if !config::is_outgoing_only() {
+        if !existing {
+            activate.push_str(&get_import_config(&exe));
+        }
+        if Config::get_option("stop-service") != "Y" {
+            activate.push_str(&service_control_command("create-service-with-rollback", &exe, true)?);
+            activate.push('\n');
+            activate.push_str(&installer_transaction::service(&src_exe, "start", "exit /b 1"));
+            before_undo = installer_transaction::service(
+                &src_exe, "remove", "set \"IDESK_ROLLBACK_FAILED=1\"",
+            );
+        }
+    }
+    let after_commit = format!(
+        r#"{cleanup}
+reg delete {subkey} /v {pending} /f
+{assets}
+{remove_links}
+netsh advfirewall firewall delete rule name="{app_name} Service"
+{tray_shortcuts}
+{shortcuts}
+copy /Y "{tmp_path}\Uninstall {app_name}.lnk" "{path}\"
+{dels}
+{after_install}
+{install_remote_printer}
+{sleep}
+"#,
+        cleanup = prepared.cleanup,
+        assets = payload.script,
+        remove_links = installer_manifest::remove_shortcuts(&start_menu),
         sleep = if debug { "timeout 300" } else { "" },
         dels = if debug { "" } else { &dels },
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
-        import_config = get_import_config(&exe),
+        pending = installer_manifest::PENDING,
     );
-    run_cmds(
-        InstallCommands {
-            script: cmds,
-            files: vec![mk_shortcut_file, uninstall_shortcut_file, tray_shortcut_file],
-        },
-        debug,
-        "install",
-    )?;
+    if !before_undo.is_empty() {
+        before_undo.push_str(&installer_transaction::close_apps(false));
+    }
+    payload.script = prepared.tx.script(
+        &stop, &activate, &before_undo, &resume, &after_commit, &cleanup_key,
+    );
+    payload.files.extend([
+        mk_shortcut_file,
+        uninstall_shortcut_file,
+        tray_shortcut_file,
+    ]);
+    run_cmds(payload, debug, "install")?;
     run_after_run_cmds(silent);
     Ok(())
 }
@@ -1866,7 +1975,7 @@ copy /Y \"{tmp_path}\\Uninstall {app_name}.lnk\" \"{path}\\\"
 pub fn run_after_install() -> ResultType<()> {
     let (_, _, _, exe) = get_install_info();
     run_cmds(
-        native_after_install_commands(get_after_install(&exe, None, None, None), &exe, false)?,
+        native_after_install_commands(get_after_install(&exe, None, None, None, true), &exe, false)?,
         true,
         "after_install",
     )
@@ -1891,11 +2000,13 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
     chcp 65001
     {remove_service}
     taskkill /F /IM {broker_exe}
-    taskkill /F /IM {app_name}.exe{filter}
+    taskkill /F /IM {app_exe}{filter}
     reg delete HKEY_CLASSES_ROOT\\.{ext} /f
     reg delete HKEY_CLASSES_ROOT\\{ext} /f
+    reg delete HKEY_LOCAL_MACHINE\\Software\\Classes\\AppUserModelId\\{TOAST_APP_ID} /f
     netsh advfirewall firewall delete rule name=\"{app_name} Service\"
     ",
+        app_exe = installed_exe_name(),
         broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
     ))
 }
@@ -1913,44 +2024,83 @@ fn get_before_uninstall(kill_self: bool) -> ResultType<String> {
 /// is included in the generated uninstall script. If `uninstall_printer` is `false`, the printer
 /// related command is omitted from the script.
 fn get_uninstall(kill_self: bool, uninstall_printer: bool) -> ResultType<String> {
-    let (subkey, path, start_menu, _) = get_install_info();
+    let (subkey, path, _, _) = get_install_info();
     let installer_state = get_windows_installer_state(&subkey)?;
     if let Some(product_code) = get_msi_product_code(&subkey, installer_state)? {
         return Ok(build_msi_uninstall_command(&product_code));
     }
-    if installer_state == Some(true) {
-        bail!("MSI product code was not found in {subkey}");
+    if installer_state != Some(false) {
+        bail!("No confirmed EXE or MSI installation in {subkey}");
     }
+    let files = installer_manifest::load(&subkey, &path)?;
+    get_exe_uninstall(kill_self, uninstall_printer, &subkey, &path, &files)
+}
 
-    let mut uninstall_cert_cmd = "".to_string();
-    let mut uninstall_printer_cmd = "".to_string();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(exe_path) = exe.to_str() {
-            uninstall_cert_cmd = format!("\"{}\" --uninstall-cert", exe_path);
-            if uninstall_printer {
-                uninstall_printer_cmd = format!("\"{}\" --uninstall-remote-printer", &exe_path);
-            }
-        }
+fn get_exe_uninstall(
+    kill_self: bool,
+    uninstall_printer: bool,
+    subkey: &str,
+    path: &str,
+    files: &installer_manifest::InstalledFiles,
+) -> ResultType<String> {
+    let (_, _, start_menu, _) = get_install_info_with_subkey(subkey.to_owned());
+    let mut tx = installer_transaction::Transaction::default();
+    let dir = tx.volume(path);
+    let cleanup = files.retire(&mut tx, path, &dir, None)?;
+    let cleanup_key = installer_transaction::checkpoint(&mut tx, subkey, true);
+    let runner = std::env::current_exe()?;
+    let runner = installer_shell::path_for_cmd_environment(&runner)?;
+    let service = installed_service_running()?;
+    let app_name = crate::get_app_name();
+    let restore_printer = uninstall_printer
+        && remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
+    let mut stop = String::from("set \"IDESK_PRINTER_REMOVED=\"\n");
+    stop.push_str(&installer_transaction::service(runner, "stop", "exit /b 1"));
+    if uninstall_printer {
+        stop.push_str(&format!(
+            "\"{runner}\" --uninstall-remote-printer\nset \"IDESK_PRINTER_REMOVED=1\"\n"
+        ));
     }
-    Ok(format!(
-        "
-    {before_uninstall}
-    {uninstall_printer_cmd}
-    {uninstall_cert_cmd}
-    reg delete {subkey} /f
-    {uninstall_amyuni_idd}
-    if exist \"{path}\" rd /s /q \"{path}\"
-    if exist \"{start_menu}\" rd /s /q \"{start_menu}\"
-    if exist \"%PUBLIC%\\Desktop\\{app_name}.lnk\" del /f /q \"%PUBLIC%\\Desktop\\{app_name}.lnk\"
-    if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
-    ",
-        before_uninstall=get_before_uninstall(kill_self)?,
-        uninstall_amyuni_idd=get_uninstall_amyuni_idd(),
-        app_name = crate::get_app_name(),
-    ))
+    stop.push_str(&installer_transaction::close_apps(kill_self));
+    // Keep the uninstall entry until every owned file, including the manifest,
+    // is off the live path. Restore the entry if SCM refuses the removal.
+    let mut commit = format!("reg delete {subkey} /f || exit /b 1\n");
+    if service.is_some() {
+        commit.push_str(&format!("sc delete {SERVICE_NAME} || exit /b 1\n"));
+    }
+    let mut resume = if service == Some(true) {
+        format!("sc start {SERVICE_NAME} || set \"IDESK_ROLLBACK_FAILED=1\"\n")
+    } else {
+        String::new()
+    };
+    if restore_printer {
+        resume.push_str(&format!(
+            "if defined IDESK_PRINTER_REMOVED if not defined IDESK_ROLLBACK_FAILED if exist \"{runner}\" \"{runner}\" --install-remote-printer\n"
+        ));
+    }
+    let ext = app_name.to_lowercase();
+    let after_commit = format!(
+        r#"{cleanup}
+{shortcuts}
+reg delete HKEY_CLASSES_ROOT\.{ext} /f
+reg delete HKEY_CLASSES_ROOT\{ext} /f
+reg delete HKEY_LOCAL_MACHINE\Software\Classes\AppUserModelId\{TOAST_APP_ID} /f
+netsh advfirewall firewall delete rule name="{app_name} Service"
+"#,
+        shortcuts = installer_manifest::remove_shortcuts(&start_menu),
+    );
+    // taskkill can already have terminated the UI. Keep the console visible
+    // for an interactive uninstall so the user can see the retry instruction.
+    let on_error = format!(
+        "{cleanup_key}echo iDesk uninstall failed. Close applications using iDesk files and retry.\n\
+         if defined IDESK_ROLLBACK_FAILED echo Recovery incomplete. Keep the .idesk-* folder and repair with the same installer.\n{}",
+        if kill_self { "pause\n" } else { "" }
+    );
+    Ok(tx.script(&stop, &commit, "", &resume, &after_commit, &on_error))
 }
 
 pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
+    let cmds = get_uninstall(kill_self, true)?;
     if is_self_service_running() {
         // This CLI entry is synchronous. Portable builds reuse the retained user configuration.
         let result = tokio::runtime::Builder::new_current_thread()
@@ -1969,7 +2119,7 @@ pub fn uninstall_me(kill_self: bool) -> ResultType<()> {
             }
         }
     }
-    run_cmds(get_uninstall(kill_self, true)?, true, "uninstall")
+    run_cmds(cmds, true, "uninstall")
 }
 
 fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {
@@ -1983,8 +2133,17 @@ fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {
             tmp = dir;
         }
     }
-    tmp.push(format!("{}_{}.vbs", crate::get_app_name(), tip));
-    let mut file = fs::File::create(&tmp)?;
+    // A fallback directory may be shared. Never run a script opened over an existing file.
+    tmp.push(format!(
+        "{}_{}_{}.vbs",
+        crate::get_app_name(),
+        tip,
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)?;
     let cmds = cmds.replace("\r\n", "\n").replace('\n', "\r\n");
     let mut utf16: Vec<u16> = cmds.encode_utf16().collect();
     file.write_all(UTF16LE_BOM)?;
@@ -2076,8 +2235,8 @@ fn get_public_base_dir() -> PathBuf {
 #[inline]
 pub fn get_custom_client_staging_dir() -> PathBuf {
     get_public_base_dir()
-        .join("RustDesk")
-        .join("RustDeskCustomClientStaging")
+        .join("iDesk")
+        .join("iDeskCustomClientStaging")
 }
 
 /// Removes the custom client staging directory.
@@ -2086,7 +2245,7 @@ pub fn get_custom_client_staging_dir() -> PathBuf {
 ///
 /// Rationale
 /// - The staging directory only contains a small `custom.txt`, leaving it is harmless.
-/// - Deleting directories under a public location (e.g., C:\\ProgramData\\RustDesk) is
+/// - Deleting directories under a public location (e.g., C:\\ProgramData\\iDesk) is
 ///   susceptible to TOCTOU attacks if an unprivileged user can replace the path with a
 ///   symlink/junction between checks and deletion.
 ///
@@ -2119,7 +2278,7 @@ pub fn remove_custom_client_staging_dir(staging_dir: &Path) -> ResultType<bool> 
     Ok(false)
 }
 
-// Prepare custom client update by copying staged custom.txt to current directory and loading it.
+// Validate the exact staged file in memory, without replacing an existing custom.txt.
 // Returns:
 // 1. Ok(true) if preparation was successful or no staging directory exists.
 // 2. Ok(false) if custom.txt file exists but has invalid contents or fails security checks
@@ -2127,13 +2286,15 @@ pub fn remove_custom_client_staging_dir(staging_dir: &Path) -> ResultType<bool> 
 // 3. Err if any unexpected error occurs during file operations.
 pub fn prepare_custom_client_update() -> ResultType<bool> {
     let custom_client_staging_dir = get_custom_client_staging_dir();
-    let current_exe = std::env::current_exe()?;
-    let current_exe_dir = current_exe
-        .parent()
-        .ok_or(anyhow!("Cannot get parent directory of current exe"))?;
+    let custom_txt_path = custom_client_staging_dir.join("custom.txt");
+    let metadata = match fs::symlink_metadata(&custom_txt_path) {
+        Ok(metadata) => metadata,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(err) => return Err(err.into()),
+    };
 
     let staging_dir = custom_client_staging_dir.clone();
-    let clear_staging_on_exit = crate::SimpleCallOnReturn {
+    let _clear_staging_on_exit = crate::SimpleCallOnReturn {
         b: true,
         f: Box::new(
             move || match remove_custom_client_staging_dir(&staging_dir) {
@@ -2153,61 +2314,12 @@ pub fn prepare_custom_client_update() -> ResultType<bool> {
         ),
     };
 
-    if custom_client_staging_dir.exists() {
-        let custom_txt_path = custom_client_staging_dir.join("custom.txt");
-        if !custom_txt_path.exists() {
-            return Ok(true);
-        }
-
-        let metadata = std::fs::symlink_metadata(&custom_txt_path)?;
-        if metadata.is_symlink() {
-            log::error!(
-                "custom.txt is a symlink. Refusing to load custom client for security reasons."
-            );
-            drop(clear_staging_on_exit);
-            return Ok(false);
-        }
-        if metadata.is_file() {
-            // Copy custom.txt to current directory
-            let local_custom_file_path = current_exe_dir.join("custom.txt");
-            log::debug!(
-                "Copying staged custom file from {:?} to {:?}",
-                custom_txt_path,
-                local_custom_file_path
-            );
-
-            // No need to check symlink before copying.
-            // `load_custom_client()` will fail if the file is not valid.
-            fs::copy(&custom_txt_path, &local_custom_file_path)?;
-            log::info!("Staged custom client file copied to current directory.");
-
-            // Load custom client
-            let is_custom_file_exists =
-                local_custom_file_path.exists() && local_custom_file_path.is_file();
-            crate::load_custom_client();
-
-            // Remove the copied custom.txt file
-            allow_err!(fs::remove_file(&local_custom_file_path));
-
-            // Check if loaded successfully
-            if is_custom_file_exists && !crate::common::is_custom_client() {
-                // The custom.txt file existed, but its contents are invalid.
-                log::error!("Failed to load custom client from custom.txt.");
-                drop(clear_staging_on_exit);
-                // ERROR_INVALID_DATA
-                return Ok(false);
-            }
-        } else {
-            log::info!("No custom client files found in staging directory.");
-        }
-    } else {
-        log::info!(
-            "Custom client staging directory {:?} does not exist.",
-            custom_client_staging_dir
-        );
+    if metadata.is_symlink() || !metadata.is_file() {
+        log::error!("Staged custom.txt is not a regular file.");
+        return Ok(false);
     }
-
-    Ok(true)
+    let config = fs::read_to_string(&custom_txt_path)?;
+    Ok(crate::common::read_custom_client(config.trim()))
 }
 
 pub fn get_license_from_exe_name() -> ResultType<CustomServer> {
@@ -2258,7 +2370,7 @@ pub fn bootstrap() -> bool {
     }
     #[cfg(not(debug_assertions))]
     {
-        // This function will cause `'sciter.dll' was not found neither in PATH nor near the current executable.` when debugging RustDesk.
+        // This function will cause `'sciter.dll' was not found neither in PATH nor near the current executable.` when debugging iDesk.
         // Only call set_safe_load_dll() on Windows 10 or greater
         if is_win_10_or_greater() {
             set_safe_load_dll()
@@ -2394,7 +2506,7 @@ oLink.Save
     .to_str()
     .unwrap_or("")
     .to_owned();
-    std::process::Command::new("cscript")
+    std::process::Command::new(get_system_executable("cscript.exe")?)
         .arg(&shortcut)
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
@@ -3220,25 +3332,6 @@ pub fn user_accessible_folder() -> ResultType<PathBuf> {
 }
 
 #[inline]
-pub fn uninstall_cert() -> ResultType<()> {
-    cert::uninstall_cert()
-}
-
-mod cert {
-    use hbb_common::ResultType;
-
-    extern "C" {
-        fn DeleteRustDeskTestCertsW();
-    }
-    pub fn uninstall_cert() -> ResultType<()> {
-        unsafe {
-            DeleteRustDeskTestCertsW();
-        }
-        Ok(())
-    }
-}
-
-#[inline]
 pub fn get_char_from_vk(vk: u32) -> Option<char> {
     get_char_from_unicode(get_unicode_from_vk(vk)?)
 }
@@ -3288,11 +3381,15 @@ pub fn get_unicode_from_vk(vk: u32) -> Option<u16> {
 }
 
 pub fn is_process_consent_running() -> ResultType<bool> {
-    let output = std::process::Command::new("cmd")
-        .args(&["/C", "tasklist | findstr consent.exe"])
+    let output = std::process::Command::new(get_system_executable("tasklist.exe")?)
+        .args(["/FI", "IMAGENAME eq consent.exe", "/FO", "CSV", "/NH"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
-    Ok(output.status.success() && !output.stdout.is_empty())
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split(',').next())
+            .any(|name| name.trim_matches('"').eq_ignore_ascii_case("consent.exe")))
 }
 
 pub struct WakeLock(u32);
@@ -3337,7 +3434,7 @@ impl Drop for WakeLock {
 // and every miss spawns one more tray icon.
 //
 // The case confirmed in #15689: `run_after_run_cmds()` spawns the tray in the
-// caller's own context, so installing or toggling the service from a RustDesk
+// caller's own context, so installing or toggling the service from a iDesk
 // that was itself started elevated leaves a high integrity tray behind. A main
 // window started normally afterwards runs at medium integrity and cannot open
 // that process with `PROCESS_QUERY_INFORMATION | PROCESS_VM_READ`. sysinfo then
@@ -3429,8 +3526,9 @@ pub fn uninstall_service(show_new_window: bool, _: bool) -> bool {
     {remove_service}
     if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\" del /f /q \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{app_name} Tray.lnk\"
     taskkill /F /IM {broker_exe}
-    taskkill /F /IM {app_name}.exe{filter}
+    taskkill /F /IM {app_exe}{filter}
     ",
+        app_exe = installed_exe_name(),
         app_name = crate::get_app_name(),
         broker_exe = WIN_TOPMOST_INJECTED_PROCESS_EXE,
     );
@@ -3464,12 +3562,13 @@ fn get_install_service_commands(path: &str, exe: &str) -> ResultType<InstallComm
     let script = format!(
         "
 chcp 65001
-taskkill /F /IM {app_name}.exe{filter}
+taskkill /F /IM {app_exe}{filter}
 {tray_shortcut_commands}
-copy /Y \"%RUSTDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
+copy /Y \"%IDESK_OUTPUT_DIR%\\{app_name} Tray.lnk\" \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\\"
 {import_config}
 {create_service}
     ",
+        app_exe = installed_exe_name(),
         import_config = get_import_config(exe),
         create_service = service_control_command("create-service-with-rollback", exe, false)?,
     );
@@ -3553,10 +3652,23 @@ pub fn update_me(debug: bool) -> ResultType<()> {
     if !is_installed {
         bail!("{} is not installed.", &app_name);
     }
-    let is_msi = is_msi_installed().ok();
-    let reg_msi_key = get_reg_msi_key(&subkey, is_msi)?;
+    // --update replaces files directly. MSI installations must go through
+    // Windows Installer, even if this executable has a signed custom.txt.
+    if get_windows_installer_state(&subkey)? != Some(false) {
+        bail!("EXE update requires a confirmed EXE installation");
+    }
+    let previous = installer_manifest::load(&subkey, &path)?;
+    prevent_exe_downgrade()?;
+    let mut prepared = installer_manifest::prepare(
+        Path::new(&src_exe),
+        &path,
+        &subkey,
+        Some(&previous),
+        true,
+    )?;
 
-    let app_exe_name = &format!("{}.exe", &app_name);
+    let is_service_running = installed_service_running()? == Some(true);
+    let app_exe_name = installed_exe_name();
     // NOTE: The pids below are matched by command line, which can silently come
     // back empty even while the processes are running:
     // - a 32-bit build cannot read the command line of a 64-bit process, so it
@@ -3576,15 +3688,12 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         .map(|pid| get_session_id_of_process(pid.as_u32()))
         .flatten()
         .collect::<Vec<_>>();
-    kill_process_by_pids(&app_exe_name, main_window_pids)?;
     let tray_pids = crate::platform::get_pids_of_process_with_args(&app_exe_name, &["--tray"]);
     let tray_sessions = tray_pids
         .iter()
         .map(|pid| get_session_id_of_process(pid.as_u32()))
         .flatten()
         .collect::<Vec<_>>();
-    kill_process_by_pids(&app_exe_name, tray_pids)?;
-    let is_service_running = is_self_service_running();
 
     let mut version_major = "0";
     let mut version_minor = "0";
@@ -3607,7 +3716,6 @@ pub fn update_me(debug: bool) -> ResultType<()> {
 
     fn get_reg_cmd(
         subkey: &str,
-        is_msi: Option<bool>,
         display_icon: &str,
         version: &str,
         build_date: &str,
@@ -3616,17 +3724,9 @@ pub fn update_me(debug: bool) -> ResultType<()> {
         version_build: &str,
         size: u64,
     ) -> String {
-        let reg_display_icon = if is_msi.unwrap_or(false) {
-            "".to_string()
-        } else {
-            format!(
-                "reg add {} /f /v DisplayIcon /t REG_SZ /d \"{}\"",
-                subkey, display_icon
-            )
-        };
         format!(
             "
-{reg_display_icon}
+reg add {subkey} /f /v DisplayIcon /t REG_SZ /d \"{display_icon}\"
 reg add {subkey} /f /v DisplayVersion /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v Version /t REG_SZ /d \"{version}\"
 reg add {subkey} /f /v BuildDate /t REG_SZ /d \"{build_date}\"
@@ -3638,34 +3738,16 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
         )
     }
 
-    let reg_cmd = {
-        let reg_cmd_main = get_reg_cmd(
-            &subkey,
-            is_msi,
-            &display_icon,
-            &version,
-            &build_date,
-            &version_major,
-            &version_minor,
-            &version_build,
-            size,
-        );
-        let reg_cmd_msi = if let Some(reg_msi_key) = &reg_msi_key {
-            // This is best-effort: failure may leave a stale version in the Windows app list,
-            // but should not interrupt the update.
-            format!("reg add {reg_msi_key} /f /v DisplayVersion /t REG_SZ /d \"{version}\"")
-        } else {
-            "".to_owned()
-        };
-        format!("{}{}", reg_cmd_main, reg_cmd_msi)
-    };
-
-    let filter = format!(" /FI \"PID ne {}\"", get_current_pid());
-    let restore_service_cmd = if is_service_running {
-        format!("sc start {}", &app_name)
-    } else {
-        "".to_owned()
-    };
+    let reg_cmd = get_reg_cmd(
+        &subkey,
+        &display_icon,
+        &version,
+        &build_date,
+        &version_major,
+        &version_minor,
+        &version_build,
+        size,
+    );
 
     // No need to check the install option here, `is_rd_printer_installed` rarely fails.
     let is_printer_installed = remote_printer::is_rd_printer_installed(&app_name).unwrap_or(false);
@@ -3679,37 +3761,36 @@ reg add {subkey} /f /v EstimatedSize /t REG_DWORD /d {size}
         ("".to_owned(), "".to_owned())
     };
 
-    // We do not try to remove all files in the old version.
-    // Because I don't know whether additional files will be installed here after installation, such as drivers.
-    // Just copy files to the installation directory works fine.
-    //if exist \"{path}\" rd /s /q \"{path}\"
-    // md \"{path}\"
-    //
-    // We need `taskkill` because:
-    // 1. There may be some other processes like `rustdesk --connect` are running.
-    // 2. Sometimes, the main window and the tray icon are showing
-    // while I cannot find them by `tasklist` or the methods above.
-    // There's should be 4 processes running: service, server, tray and main window.
-    // But only 2 processes are shown in the tasklist.
-    let cmds = format!(
-        "
-chcp 65001
-sc stop {app_name}
-taskkill /F /IM {app_name}.exe{filter}
-{reg_cmd}
-{copy_exe}
-{rename_exe}
-{remove_meta_toml}
-{restore_service_cmd}
-{uninstall_printer_cmd}
-{install_printer_cmd}
-{sleep}
-    ",
-        app_name = app_name,
-        copy_exe = copy_exe_cmd(&src_exe, &exe, &path)?,
-        rename_exe = rename_exe_cmd(&src_exe, &path)?,
-        remove_meta_toml = remove_meta_toml_cmd(is_msi.unwrap_or(true), &path),
+    let mut payload = prepared.commands;
+    let cleanup_key = installer_transaction::checkpoint(&mut prepared.tx, &subkey, true);
+    prepared.tx.apply.push_str(&checked_registration(&reg_cmd));
+    let stop = installer_transaction::service(&src_exe, "stop", "exit /b 1")
+        + &installer_transaction::close_apps(false);
+    let mut activate = String::new();
+    let mut resume = String::new();
+    let mut before_undo = String::new();
+    if is_service_running {
+        activate = installer_transaction::service(&src_exe, "start", "exit /b 1");
+        before_undo = installer_transaction::service(
+            &src_exe, "stop", "set \"IDESK_ROLLBACK_FAILED=1\"",
+        );
+        resume = installer_transaction::service(
+            &src_exe, "start", "set \"IDESK_ROLLBACK_FAILED=1\"",
+        );
+    }
+    let after_commit = format!(
+        "{cleanup}\nreg delete {subkey} /v {pending} /f\n{assets}\n\
+         {uninstall_printer_cmd}\n{install_printer_cmd}\n{sleep}\n",
+        cleanup = prepared.cleanup,
+        assets = payload.script,
+        pending = installer_manifest::PENDING,
         sleep = if debug { "timeout 300" } else { "" },
+    );
+    if !before_undo.is_empty() {
+        before_undo.push_str(&installer_transaction::close_apps(false));
+    }
+    let cmds = prepared.tx.script(
+        &stop, &activate, &before_undo, &resume, &after_commit, &cleanup_key,
     );
 
     let _restore_session_guard = crate::common::SimpleCallOnReturn {
@@ -3769,7 +3850,8 @@ taskkill /F /IM {app_name}.exe{filter}
         }),
     };
 
-    run_cmds(cmds, debug, "update")?;
+    payload.script = cmds;
+    run_cmds(payload, debug, "update")?;
 
     std::thread::sleep(std::time::Duration::from_millis(2000));
     log::info!("Update completed.");
@@ -3786,12 +3868,12 @@ fn normalize_msi_product_code(value: &str) -> Option<String> {
 
 fn build_msi_uninstall_command(product_code: &str) -> String {
     format!(
-        "set \"RUSTDESK_MSI_EXIT_CODE=\"\n\
+        "set \"IDESK_MSI_EXIT_CODE=\"\n\
 MsiExec.exe /X {product_code} /norestart REBOOT=ReallySuppress\n\
-set \"RUSTDESK_MSI_EXIT_CODE=%ERRORLEVEL%\"\n\
-if \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{MSI_EXIT_SUCCESS_REBOOT_REQUIRED}\" echo MSI uninstall succeeded with a reboot recommendation; continuing without reboot.\n\
-if \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{MSI_EXIT_SUCCESS_REBOOT_INITIATED}\" echo MSI uninstall succeeded with a reboot request; continuing without forcing reboot.\n\
-if not \"%RUSTDESK_MSI_EXIT_CODE%\"==\"0\" if not \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{MSI_EXIT_SUCCESS_REBOOT_REQUIRED}\" if not \"%RUSTDESK_MSI_EXIT_CODE%\"==\"{MSI_EXIT_SUCCESS_REBOOT_INITIATED}\" exit /b %RUSTDESK_MSI_EXIT_CODE%\n\
+set \"IDESK_MSI_EXIT_CODE=%ERRORLEVEL%\"\n\
+if \"%IDESK_MSI_EXIT_CODE%\"==\"{MSI_EXIT_SUCCESS_REBOOT_REQUIRED}\" echo MSI uninstall succeeded with a reboot recommendation; continuing without reboot.\n\
+if \"%IDESK_MSI_EXIT_CODE%\"==\"{MSI_EXIT_SUCCESS_REBOOT_INITIATED}\" echo MSI uninstall succeeded with a reboot request; continuing without forcing reboot.\n\
+if not \"%IDESK_MSI_EXIT_CODE%\"==\"0\" if not \"%IDESK_MSI_EXIT_CODE%\"==\"{MSI_EXIT_SUCCESS_REBOOT_REQUIRED}\" if not \"%IDESK_MSI_EXIT_CODE%\"==\"{MSI_EXIT_SUCCESS_REBOOT_INITIATED}\" exit /b %IDESK_MSI_EXIT_CODE%\n\
 ver > nul"
     )
 }
@@ -3820,7 +3902,9 @@ fn get_windows_installer_state(subkey: &str) -> ResultType<Option<bool>> {
         Err(err) => bail!("Failed to open registry key {subkey}: {err}"),
     };
     match key.get_value::<u32, _>(REG_NAME_WINDOWS_INSTALLER) {
-        Ok(value) => Ok(Some(value == MSI_WINDOWS_INSTALLER_VALUE)),
+        Ok(0) => Ok(Some(false)),
+        Ok(MSI_WINDOWS_INSTALLER_VALUE) => Ok(Some(true)),
+        Ok(value) => bail!("Invalid {REG_NAME_WINDOWS_INSTALLER} in {subkey}: {value}"),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(err) => bail!("Failed to read {REG_NAME_WINDOWS_INSTALLER} from {subkey}: {err}"),
     }
@@ -3872,73 +3956,6 @@ fn get_msi_product_code(subkey: &str, installer_state: Option<bool>) -> ResultTy
         }
         None => Ok(None),
     }
-}
-
-fn is_msi_uninstall_entry_in_view(subkey: &str, wow: bool, app_name: &str) -> ResultType<bool> {
-    let flags = KEY_READ
-        | if wow {
-            KEY_WOW64_32KEY
-        } else {
-            KEY_WOW64_64KEY
-        };
-    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
-    let path = subkey.strip_prefix(HKLM_PREFIX).unwrap_or(subkey);
-    let key = match hklm.open_subkey_with_flags(path, flags) {
-        Ok(key) => key,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => return Err(anyhow!("Failed to open registry key {subkey}: {err}")),
-    };
-    msi_registry::is_matching_entry(&key, app_name, subkey)
-}
-
-fn get_msi_uninstall_subkey(product_code: &str) -> ResultType<String> {
-    let app_name = crate::get_app_name();
-    let subkey = get_subkey(product_code, false);
-    if is_msi_uninstall_entry_in_view(&subkey, false, &app_name)? {
-        return Ok(subkey);
-    }
-    if is_msi_uninstall_entry_in_view(&subkey, true, &app_name)? {
-        return Ok(get_subkey(product_code, true));
-    }
-    bail!("Matching native MSI uninstall entry {product_code} was not found")
-}
-
-fn get_reg_msi_key(subkey: &str, is_msi: Option<bool>) -> ResultType<Option<String>> {
-    // Only proceed if it's a custom client and MSI is installed.
-    // `is_msi.unwrap_or(true)` is intentional: subsequent code validates the registry,
-    // hence no early return is required upon MSI detection failure.
-    if !(crate::common::is_custom_client() && is_msi.unwrap_or(true)) {
-        return Ok(None);
-    }
-
-    let Some(product_code) = get_msi_product_code(subkey, is_msi)? else {
-        if is_msi == Some(true) {
-            bail!("MSI product code was not found in {subkey}");
-        }
-        return Ok(None);
-    };
-    Ok(Some(get_msi_uninstall_subkey(&product_code)?))
-}
-
-// Double confirm the process name
-fn kill_process_by_pids(name: &str, pids: Vec<Pid>) -> ResultType<()> {
-    let name = name.to_lowercase();
-    let s = System::new_all();
-    // No need to check all names of `pids` first, and kill them then.
-    // It's rare case that they're not matched.
-    for pid in pids {
-        if let Some(process) = s.process(pid) {
-            if process.name().to_lowercase() != name {
-                bail!("Failed to kill the process, the names are mismatched.");
-            }
-            if !process.kill() {
-                bail!("Failed to kill the process");
-            }
-        } else {
-            bail!("Failed to kill the process, the pid is not found");
-        }
-    }
-    Ok(())
 }
 
 pub fn handle_custom_client_staging_dir_before_update(
@@ -4064,7 +4081,7 @@ pub fn handle_service_control() -> Option<std::process::ExitCode> {
         std::process::ExitCode::SUCCESS
     } else {
         eprintln!(
-            "RustDesk service control failed: {}",
+            "iDesk service control failed: {}",
             std::io::Error::from_raw_os_error(error as i32)
         );
         std::process::ExitCode::FAILURE
@@ -4072,11 +4089,10 @@ pub fn handle_service_control() -> Option<std::process::ExitCode> {
 }
 
 fn service_control_command(operation: &str, exe: &str, installed_now: bool) -> ResultType<String> {
-    let app_name = crate::get_app_name();
     let is_create = matches!(operation, "create-service" | "create-service-with-rollback");
     let legacy = match operation {
         "create-service" | "create-service-with-rollback" => get_create_service(exe),
-        "remove" => format!("sc stop {app_name}\r\nsc delete {app_name}"),
+        "remove" => format!("sc stop {SERVICE_NAME}\r\nsc delete {SERVICE_NAME}"),
         _ => bail!("Unsupported service operation: {operation}"),
     };
     if legacy.is_empty() || (is_create && Config::get_option("stop-service") == "Y") {
@@ -4102,7 +4118,7 @@ fn service_control_command(operation: &str, exe: &str, installed_now: bool) -> R
         String::new()
     };
     Ok(format!(
-        "start \"\" /b /wait \"{exe}\" --service-control {operation} \"{app_name}\"{executable_argument}\r\n\
+        "start \"\" /b /wait \"{exe}\" --service-control {operation} \"{SERVICE_NAME}\"{executable_argument}\r\n\
          if not \"%errorlevel%\"==\"0\" exit /b %errorlevel%"
     ))
 }
@@ -4118,15 +4134,13 @@ fn get_import_config(exe: &str) -> String {
     let config_path = Config::file();
     let config_path = escape_nested_cmd_ampersands(config_path.to_str().unwrap_or(""));
     format!("
-sc stop {app_name}
-sc delete {app_name}
-sc create {app_name} binpath= \"\\\"{exe}\\\" --import-config \\\"{config_path}\\\"\" start= auto DisplayName= \"{app_name} Service\"
-sc start {app_name}
-sc stop {app_name}
-sc delete {app_name}
-",
-    app_name = crate::get_app_name(),
-)
+sc stop {SERVICE_NAME}
+sc delete {SERVICE_NAME}
+sc create {SERVICE_NAME} binpath= \"\\\"{exe}\\\" --import-config \\\"{config_path}\\\"\" start= auto DisplayName= \"{SERVICE_DISPLAY_NAME}\"
+sc start {SERVICE_NAME}
+sc stop {SERVICE_NAME}
+sc delete {SERVICE_NAME}
+")
 }
 
 fn get_create_service(exe: &str) -> String {
@@ -4141,10 +4155,9 @@ if exist \"%PROGRAMDATA%\\Microsoft\\Windows\\Start Menu\\Programs\\Startup\\{ap
     } else {
         let exe = escape_nested_cmd_ampersands(exe);
         format!("
-sc create {app_name} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{app_name} Service\"
-sc start {app_name}
-",
-    app_name = crate::get_app_name())
+sc create {SERVICE_NAME} binpath= \"\\\"{exe}\\\" --service\" start= auto DisplayName= \"{SERVICE_DISPLAY_NAME}\"
+sc start {SERVICE_NAME}
+")
     }
 }
 
@@ -4152,10 +4165,19 @@ fn run_after_run_cmds(silent: bool) {
     let (_, _, _, exe) = get_install_info();
     if !silent {
         log::debug!("Spawn new window");
-        allow_err!(std::process::Command::new("cmd")
-            .args(&["/c", "timeout", "/t", "2", "&", &format!("{exe}")])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .spawn());
+        // Keep the delayed launch independent of the lifetime of this process.
+        allow_err!((|| -> ResultType<()> {
+            let shell = get_system_executable("cmd.exe")?;
+            let timeout = get_system_executable("timeout.exe")?;
+            validate_install_value(&exe)?;
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new(shell)
+                .args(["/d", "/s", "/c"])
+                .raw_arg(format!(r#"""{}" /t 2 & "{}"""#, timeout.display(), exe))
+                .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+                .spawn()?;
+            Ok(())
+        })());
     }
     if Config::get_option("stop-service") != "Y" {
         allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
@@ -4177,9 +4199,9 @@ pub fn try_remove_temp_update_files() {
             let path = entry.path();
             if let Some(file_name) = path.file_name().and_then(|n| n.to_str()) {
                 // Match downloaded installers, verified copies, and abandoned handoff scripts.
-                if (file_name.starts_with("rustdesk-")
+                if (file_name.starts_with("idesk-")
                     && (file_name.ends_with(".msi") || file_name.ends_with(".exe")))
-                    || (file_name.starts_with("rustdesk_install_") && file_name.ends_with(".bat"))
+                    || (file_name.starts_with("idesk_install_") && file_name.ends_with(".bat"))
                 {
                     // Skip files modified within the last hour to avoid deleting files being downloaded
                     if let Ok(metadata) = std::fs::metadata(&path) {
@@ -4204,14 +4226,12 @@ pub fn try_remove_temp_update_files() {
 
 #[inline]
 pub fn try_kill_broker() {
-    allow_err!(std::process::Command::new("cmd")
-        .arg("/c")
-        .arg(&format!(
-            "taskkill /F /IM {}",
-            WIN_TOPMOST_INJECTED_PROCESS_EXE
-        ))
-        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-        .spawn());
+    if let Ok(taskkill) = get_system_executable("taskkill.exe") {
+        allow_err!(std::process::Command::new(taskkill)
+            .args(["/F", "/IM", WIN_TOPMOST_INJECTED_PROCESS_EXE])
+            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+            .spawn());
+    }
 }
 
 pub fn message_box(text: &str) {
@@ -4244,7 +4264,7 @@ pub fn message_box(text: &str) {
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
-    let caption = "RustDesk Output"
+    let caption = "iDesk Output"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect::<Vec<u16>>();
@@ -4342,19 +4362,9 @@ impl Drop for WallPaperRemover {
     }
 }
 
-fn get_uninstall_amyuni_idd() -> String {
-    match std::env::current_exe() {
-        Ok(path) => format!("\"{}\" --uninstall-amyuni-idd", path.to_str().unwrap_or("")),
-        Err(e) => {
-            log::warn!("Failed to get current exe path, cannot get command of uninstalling idd, Zzerror: {:?}", e);
-            "".to_string()
-        }
-    }
-}
-
 #[inline]
 pub fn is_self_service_running() -> bool {
-    is_service_running(&crate::get_app_name())
+    is_service_running(SERVICE_NAME)
 }
 
 pub fn is_service_running(service_name: &str) -> bool {
@@ -4366,9 +4376,8 @@ pub fn is_service_running(service_name: &str) -> bool {
 
 pub fn is_installed_daemon() -> bool {
     const SERVICE_QUERY_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(30);
-    let service_name = crate::get_app_name();
     let service = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .and_then(|manager| manager.open_service(&service_name, ServiceAccess::QUERY_STATUS));
+        .and_then(|manager| manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS));
     match service {
         Ok(_) => true,
         Err(windows_service::Error::Winapi(error))
@@ -4380,7 +4389,7 @@ pub fn is_installed_daemon() -> bool {
             hbb_common::throttled_log!(
                 SERVICE_QUERY_LOG_INTERVAL,
                 error,
-                "Failed to query service registration for {service_name}; suppressing installation tip: {error:?}"
+                "Failed to query service registration for {SERVICE_NAME}; suppressing installation tip: {error:?}"
             );
             true
         }
@@ -4397,8 +4406,8 @@ pub fn is_x64() -> bool {
     unsafe { sys_info.u.s().wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64 }
 }
 
-pub fn try_kill_rustdesk_main_window_process() -> ResultType<()> {
-    // Kill rustdesk.exe without extra arg, should only be called by --server
+pub fn try_kill_idesk_main_window_process() -> ResultType<()> {
+    // Kill idesk.exe without extra arg, should only be called by --server
     // We can find the exact process which occupies the ipc, see more from https://github.com/winsiderss/systeminformer
     let app_name = crate::get_app_name().to_lowercase();
     log::info!("try kill main window process");
@@ -4446,7 +4455,7 @@ pub fn try_kill_rustdesk_main_window_process() -> ResultType<()> {
         log::info!("kill process success: {:?}, pid = {:?}", p.cmd(), p.pid());
         return Ok(());
     }
-    bail!("failed to find rustdesk main window process");
+    bail!("failed to find idesk main window process");
 }
 
 fn nt_terminate_process(process_id: DWORD) -> ResultType<()> {
@@ -4629,7 +4638,7 @@ pub mod reg_display_settings {
         fn registry_recovery_rejects_external_targets_before_access() {
             for force in [false, true] {
                 let recovery = RegRecovery {
-                    path: format!("SOFTWARE\\RustDesk\\{}", uuid::Uuid::new_v4()),
+                    path: format!("SOFTWARE\\iDesk\\{}", uuid::Uuid::new_v4()),
                     key: "Recent".to_owned(),
                     old: (vec![0x22; 4], RegType::REG_DWORD as isize),
                     new: (vec![0x11; 4], RegType::REG_DWORD as isize),
@@ -4765,7 +4774,7 @@ pub fn send_raw_data_to_printer(printer_name: Option<String>, data: Vec<u8>) -> 
             data.len() as c_ulong,
         );
         if res != 0 {
-            bail!("Failed to send data to the printer, see logs in C:\\Windows\\temp\\test_rustdesk.log for more details.");
+            bail!("Failed to send data to the printer, see logs in C:\\Windows\\temp\\test_idesk.log for more details.");
         } else {
             log::info!("Successfully sent data to the printer");
         }
@@ -4875,10 +4884,10 @@ fn get_pids_with_args_from_wmic_output<S2: AsRef<str>>(
     // CommandLine=
     // ProcessId=34668
     //
-    // CommandLine="C:\Program Files\RustDesk\RustDesk.exe" --tray
+    // CommandLine="C:\Program Files\iDesk\idesk.exe" --tray
     // ProcessId=13728
     //
-    // CommandLine="C:\Program Files\RustDesk\RustDesk.exe"
+    // CommandLine="C:\Program Files\iDesk\idesk.exe"
     // ProcessId=10136
     let mut pids = Vec::new();
     let mut proc_found = false;
@@ -4914,7 +4923,10 @@ pub(super) fn get_pids_with_args_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
     args: &[S2],
 ) -> Vec<hbb_common::sysinfo::Pid> {
     let name = name.as_ref().to_lowercase();
-    std::process::Command::new("wmic.exe")
+    let Ok(wmic) = get_system_executable(r"wbem\wmic.exe") else {
+        return Vec::new();
+    };
+    std::process::Command::new(wmic)
         .args([
             "process",
             "where",
@@ -4989,7 +5001,10 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 ) -> Vec<hbb_common::sysinfo::Pid> {
     let name = name.as_ref().to_lowercase();
     let arg = arg.as_ref().to_lowercase();
-    std::process::Command::new("wmic.exe")
+    let Ok(wmic) = get_system_executable(r"wbem\wmic.exe") else {
+        return Vec::new();
+    };
+    std::process::Command::new(wmic)
         .args([
             "process",
             "where",
@@ -5013,6 +5028,16 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_scripts_have_distinct_paths_for_the_same_tip() {
+        let tip = format!("vbs_path_{}", uuid::Uuid::new_v4().simple());
+        let first = write_vbs("first".to_owned(), &tip).unwrap();
+        let second = write_vbs("second".to_owned(), &tip).unwrap();
+        let _ = fs::remove_file(&first);
+        let _ = fs::remove_file(&second);
+        assert_ne!(first, second);
+    }
 
     #[test]
     fn vbs_files_use_utf16le_with_bom_and_crlf() {

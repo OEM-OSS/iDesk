@@ -758,7 +758,7 @@ pub mod server {
                     return;
                 }
                 let mut timer =
-                    crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
+                    crate::idesk_interval(tokio::time::interval(Duration::from_secs(1)));
                 let mut nack = 0;
                 loop {
                     if *EXIT.lock().unwrap() {
@@ -1366,7 +1366,7 @@ pub mod client {
                                     let postfix = postfix.to_owned();
                                     tokio::spawn(async move {
                                         let mut stream = stream;
-                                        let mut timer = crate::rustdesk_interval(tokio::time::interval(Duration::from_secs(1)));
+                                        let mut timer = crate::idesk_interval(tokio::time::interval(Duration::from_secs(1)));
                                         let mut nack = 0;
                                         let mut rx = rx_clone.lock().await;
                                         loop {

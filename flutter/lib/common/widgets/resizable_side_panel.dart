@@ -1,7 +1,7 @@
 import 'dart:math';
 
 import 'package:flutter/material.dart';
-import 'package:flutter_hbb/models/platform_model.dart';
+import 'package:idesk/models/platform_model.dart';
 
 const double _kDividerWidth = 12;
 const double _kMinContentWidth = 120;

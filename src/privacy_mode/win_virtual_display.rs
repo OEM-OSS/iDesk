@@ -255,11 +255,7 @@ impl PrivacyModeImpl {
     }
 
     fn restore_plug_out_monitor(&mut self) {
-        let _ = virtual_display_manager::plug_out_monitor_indices(
-            &self.virtual_displays_added,
-            true,
-            false,
-        );
+        let _ = virtual_display_manager::plug_out_monitor_indices(&self.virtual_displays_added, true);
         self.virtual_displays_added.clear();
     }
 
@@ -449,7 +445,7 @@ impl PrivacyModeImpl {
             self.set_displays();
             // No physical displays, no need to use the privacy mode.
             if self.displays.is_empty() {
-                virtual_display_manager::plug_out_monitor_indices(&displays, false, false)?;
+                virtual_display_manager::plug_out_monitor_indices(&displays, false)?;
                 bail!(NO_PHYSICAL_DISPLAYS);
             }
 
@@ -520,7 +516,7 @@ impl PrivacyModeImpl {
             // This function changes the user behavior of the virtual displays.
             // But it makes the privacy mode more stable.
             // No need to restore the virtual displays. It's easy to notice that the virtual displays are plugged out.
-            let _ = virtual_display_manager::plug_out_monitor(-1, true, false);
+            let _ = virtual_display_manager::plug_out_monitor(-1, true);
 
             // We can't replug the virtual displays here.
             // TODO: plug out + plug in the virtual displays (`IDD_IMPL_AMYUNI`) in a short time makes the server side crash.
@@ -582,6 +578,9 @@ impl PrivacyMode for PrivacyModeImpl {
             bail!(NO_PHYSICAL_DISPLAYS);
         }
 
+        if virtual_display_manager::is_amyuni_idd() {
+            virtual_display_manager::amyuni_idd::check_privacy_displays()?;
+        }
         let is_async_mode = self.is_async_privacy_mode();
         let mut guard = TurnOnGuard {
             privacy_mode: self,
@@ -589,6 +588,9 @@ impl PrivacyMode for PrivacyModeImpl {
         };
 
         guard.ensure_virtual_display(is_async_mode)?;
+        if virtual_display_manager::is_amyuni_idd() {
+            virtual_display_manager::amyuni_idd::check_privacy_displays()?;
+        }
         if guard.virtual_displays.is_empty() {
             log::debug!("No virtual displays");
             bail!("No virtual displays.");
@@ -716,7 +718,7 @@ pub fn restore_reg_connectivity(plug_out_monitors: bool, force: bool) {
         return;
     }
     if plug_out_monitors {
-        let _ = virtual_display_manager::plug_out_monitor(-1, true, false);
+        let _ = virtual_display_manager::plug_out_monitor(-1, true);
         if let Err(err) = recover_added_display(&config_recovery_value) {
             log::error!("Failed to recover the privacy mode display: {err}");
         }

@@ -37,8 +37,7 @@ Exemple de reprezentare a comunității includ utilizarea unei adrese de e-mail 
 
 ## Aplicare
 
-Cazurile de comportament abuziv, hărțuitor sau altfel inacceptabil pot fi raportate liderilor comunității responsabili pentru aplicare la [info@rustdesk.com](mailto:info@rustdesk.com).  
-Toate plângerile vor fi revizuite și investigate prompt și corect.
+Pentru a semnala un abuz, hărțuirea sau alt comportament inacceptabil, cereți echipei iDesk o modalitate de contact privată. Nu publicați nume, date personale sau dovezi. Toate sesizările vor fi analizate și investigate prompt și imparțial.
 
 Toți liderii comunității sunt obligați să respecte confidențialitatea și securitatea persoanei care raportează orice incident.
 

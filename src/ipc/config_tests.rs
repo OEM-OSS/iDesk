@@ -12,6 +12,26 @@ fn assert_synced(record: Option<&str>) {
 }
 
 async fn check_writes(client: &mut ConnectionTmpl<ConnClient>, base: &Config2) -> ResultType<()> {
+    let original = Config::get();
+    let mut changed = original.clone();
+    changed.id = format!("{}-override", original.id);
+    for request in [
+        Data::Config(("id".into(), Some(changed.id.clone()))),
+        Data::Config(("id".into(), Some(String::new()))),
+        Data::SyncConfig(Some((changed, base.clone()).into())),
+    ] {
+        client.send(&request).await?;
+        assert!(matches!(
+            client.next_timeout(TIMEOUT_MS).await?,
+            Some(Data::SecurityConfigError(_))
+        ));
+        assert_eq!(Config::get(), original);
+    }
+    client.send(&Data::Config(("id".into(), None))).await?;
+    assert!(matches!(
+        client.next_timeout(TIMEOUT_MS).await?,
+        Some(Data::Config((name, Some(id)))) if name == "id" && id == original.id
+    ));
     for supplied in [None, Some(""), Some("active"), Some("old")] {
         let mut cfg = base.clone();
         if let Some(value) = supplied {

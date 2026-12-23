@@ -24,7 +24,7 @@ namespace RemotePrinter
     // app name, and that arrives at runtime so one dll serves every custom client.
     LPCWCH RD_DRIVER_INF_PATH = L"drivers\\RustDeskPrinterDriver\\RustDeskPrinterDriver.inf";
     LPCWCH RD_PRINTER_DRIVER_NAME = L"RustDesk v4 Printer Driver";
-    LPCWCH RD_DEFAULT_APP_NAME = L"RustDesk";
+    LPCWCH RD_DEFAULT_APP_NAME = L"iDesk";
     LPCWCH XCV_MONITOR_LOCAL_PORT = L",XcvMonitor Local Port";
 
     static std::wstring printerNameOf(const std::wstring &appName)
@@ -221,98 +221,6 @@ namespace RemotePrinter
         }
     }
 
-    std::wstring findInf(LPCWSTR name)
-    {
-        auto onData = [name](const DRIVER_INFO_8W &info)
-        {
-            if (isNameEqual(name, info.pName) == TRUE)
-            {
-                return std::shared_ptr<std::wstring>(new std::wstring(info.pszInfPath));
-            }
-            else
-            {
-                return std::shared_ptr<std::wstring>(nullptr);
-            } };
-        auto onNoData = []()
-        { return nullptr; };
-        auto res = commonEnum<DRIVER_INFO_8W, std::wstring>(L"EnumPrinterDriversW", enumPrinterDriver, 8, onData, onNoData);
-        if (res == nullptr)
-        {
-            return L"";
-        }
-        else
-        {
-            return *res;
-        }
-    }
-
-    BOOL deletePrinterDriver(LPCWSTR name)
-    {
-        // If the printer is used after the spooler service is started. E.g., printing a document through RustDesk Printer.
-        // `DeletePrinterDriverExW()` may fail with `ERROR_PRINTER_DRIVER_IN_USE`(3001, 0xBB9).
-        // We can only ignore this error for now.
-        // Though restarting the spooler service is a solution, it's not a good idea to restart the service.
-        // 
-        // Deleting the printer driver after deleting the printer is a common practice.
-        // No idea why `DeletePrinterDriverExW()` fails with `ERROR_UNKNOWN_PRINTER_DRIVER` after using the printer once.
-        // https://github.com/ChromiumWebApps/chromium/blob/c7361d39be8abd1574e6ce8957c8dbddd4c6ccf7/cloud_print/virtual_driver/win/install/setup.cc#L422
-        // AnyDesk printer driver and the simplest printer driver also have the same issue.
-        BOOL res = DeletePrinterDriverExW(NULL, NULL, const_cast<LPWSTR>(name), DPD_DELETE_ALL_FILES, 0);
-        if (res == FALSE)
-        {
-            DWORD error = GetLastError();
-            if (error == ERROR_UNKNOWN_PRINTER_DRIVER)
-            {
-                return TRUE;
-            }
-            else
-            {
-                WcaLog(LOGMSG_STANDARD, "Failed to delete printer driver. Error (%d)\n", error);
-            }
-        }
-        return res;
-    }
-
-    BOOL deletePrinterDriverPackage(const std::wstring &inf)
-    {
-        // https://learn.microsoft.com/en-us/windows/win32/printdocs/deleteprinterdriverpackage
-        // This function is a blocking or synchronous function and might not return immediately.
-        // How quickly this function returns depends on run-time factors such as network status, print server configuration, and printer driver implementation factors that are difficult to predict when writing an application.
-        // Calling this function from a thread that manages interaction with the user interface could make the application appear to be unresponsive.
-        int tries = 3;
-        HRESULT result = S_FALSE;
-        while ((result = DeletePrinterDriverPackage(NULL, inf.c_str(), NULL)) != S_OK)
-        {
-            if (result == HRESULT_ERR_ELEMENT_NOT_FOUND)
-            {
-                return TRUE;
-            }
-
-            WcaLog(LOGMSG_STANDARD, "Failed to delete printer driver package. HRESULT (%d)\n", result);
-            tries--;
-            if (tries <= 0)
-            {
-                return FALSE;
-            }
-            Sleep(2000);
-        }
-        return S_OK;
-    }
-
-    BOOL uninstallDriver(LPCWSTR name)
-    {
-        auto infFile = findInf(name);
-        if (!deletePrinterDriver(name))
-        {
-            return FALSE;
-        }
-        if (infFile != L"" && !deletePrinterDriverPackage(infFile))
-        {
-            return FALSE;
-        }
-        return TRUE;
-    }
-
     BOOL installDriver(LPCWSTR name, LPCWSTR inf)
     {
         DWORD size = MAX_PATH * 10;
@@ -495,13 +403,8 @@ namespace RemotePrinter
         return (fileAttributes != INVALID_FILE_ATTRIBUTES && !(fileAttributes & FILE_ATTRIBUTE_DIRECTORY));
     }
 
-    // Steps:
-    // 1. Add the local port.
-    // 2. Check if the driver is installed.
-    //    Uninstall the existing driver if it is installed.
-    //    We should not check the driver version because the driver is deployed with the application.
-    //    It's better to uninstall the existing driver and install the driver from the application.
-    // 3. Add the printer.
+    // The signed driver can be shared with other applications. Only the queue
+    // and local port belong to this installation.
     VOID installUpdatePrinter(const std::wstring &installFolder, const std::wstring &appName)
     {
         const std::wstring printerName = printerNameOf(appName);
@@ -528,13 +431,8 @@ namespace RemotePrinter
         if (getInstalledDriverVersion(RD_PRINTER_DRIVER_NAME) > 0)
         {
             deletePrinter(RD_PRINTER_NAME);
-            if (FALSE == uninstallDriver(RD_PRINTER_DRIVER_NAME))
-            {
-                WcaLog(LOGMSG_STANDARD, "Failed to uninstall previous printer driver, error (%d)\n", GetLastError());
-            }
         }
-
-        if (FALSE == installDriver(RD_PRINTER_DRIVER_NAME, infFile.c_str()))
+        else if (FALSE == installDriver(RD_PRINTER_DRIVER_NAME, infFile.c_str()))
         {
             WcaLog(LOGMSG_STANDARD, "Driver installation failed, still try to add the printer\n");
         }
@@ -559,8 +457,6 @@ namespace RemotePrinter
 
         deletePrinter(printerName.c_str());
         WcaLog(LOGMSG_STANDARD, "Deleted the printer\n");
-        uninstallDriver(RD_PRINTER_DRIVER_NAME);
-        WcaLog(LOGMSG_STANDARD, "Uninstalled the printer driver\n");
         checkDeleteLocalPort(printerName.c_str());
         WcaLog(LOGMSG_STANDARD, "Deleted the local port\n");
     }

@@ -20,21 +20,22 @@ use artifact::{validate_artifact, validate_artifact_file_name, ArtifactUrlPolicy
 #[cfg(target_os = "macos")]
 pub(crate) use offline::{verify_offline_update_metadata, OfflineUpdateMetadataRequirements};
 
-const UPDATE_METADATA_SIGNATURE_CONTEXT: &[u8] = b"RustDesk update metadata v1\n";
-const UPDATE_APP: &str = "rustdesk";
-pub(crate) const PUBLIC_UPDATE_PACKAGE_ID: &str = "rustdesk";
+const UPDATE_METADATA_SIGNATURE_CONTEXT: &[u8] = b"iDesk update metadata v1\n";
+const UPDATE_APP: &str = "idesk";
+pub(crate) const PUBLIC_UPDATE_PACKAGE_ID: &str = "idesk";
 const METADATA_SCHEMA_VERSION: u32 = 1;
 const SIGNATURE_SCHEMA_VERSION: u32 = 1;
 const SIGNATURE_ALGORITHM: &str = "ed25519";
 
-const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[TrustedUpdateKey {
-    key_id: "2026-ed25519-main",
-    algorithm: SIGNATURE_ALGORITHM,
-    public_key: [
-        52, 214, 32, 65, 191, 134, 137, 75, 157, 74, 67, 221, 150, 161, 118, 215, 218, 35, 236,
-        156, 127, 120, 133, 156, 197, 141, 37, 22, 47, 106, 181, 177,
-    ],
-}];
+// Pin a dedicated iDesk release key before enabling signed update feeds.
+const TRUSTED_UPDATE_KEYS: &[TrustedUpdateKey] = &[];
+
+// This build has no iDesk version feed. A signed custom.txt or an offline
+// verification key alone must never turn on online updates.
+pub(crate) fn online_updates_enabled() -> bool {
+    const FEED_CONFIGURED: bool = false;
+    FEED_CONFIGURED && !TRUSTED_UPDATE_KEYS.is_empty()
+}
 
 #[derive(Deserialize)]
 struct UpdateMetadata {

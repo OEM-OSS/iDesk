@@ -1,4 +1,3 @@
-
 # Kod postępowania Contributor Covenant Code of Conduct
 
 ## Nasza przysięga
@@ -59,10 +58,7 @@ representative at an online or offline event.
 
 ## Enforcement
 
-Instances of abusive, harassing, or otherwise unacceptable behavior may be
-reported to the community leaders responsible for enforcement at
-[info@rustdesk.com](mailto:info@rustdesk.com).
-All complaints will be reviewed and investigated promptly and fairly.
+Aby zgłosić nadużycia, nękanie lub inne niedopuszczalne zachowanie, poproś opiekunów projektu iDesk o prywatny kanał kontaktu. Nie publikuj nazwisk, danych osobowych ani dowodów. Każde zgłoszenie zostanie szybko i bezstronnie rozpatrzone.
 
 All community leaders are obligated to respect the privacy and security of the
 reporter of any incident.
