@@ -162,7 +162,8 @@ pub fn refresh_options() {
     {
         *OPTIONS.lock().unwrap() = Config::get_options();
     }
-    reconcile_account();
+    // --config and --option can exit immediately after this call.
+    reconcile_account_inner(true);
 }
 
 #[inline]
@@ -267,7 +268,7 @@ pub fn set_local_option(key: String, value: String) {
         }
         "access_token" => {
             if value.is_empty() {
-                LocalConfig::clear_other_account("");
+                let _ = LocalConfig::clear_other_account("");
             }
             return;
         }
@@ -448,18 +449,18 @@ pub fn set_options(m: HashMap<String, String>) {
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        if !crate::trusted_devices::config::changes_authentication(&m) {
-            *OPTIONS.lock().unwrap() = m.clone();
-            hbb_common::allow_err!(ipc::set_options(m));
-            reconcile_account();
-            return Ok(());
-        }
-        ipc::set_options(m.clone())?;
+        let server_update = ipc::changes_server(&m);
+        ipc::set_options_with_ack(m.clone(), server_update)?;
         *OPTIONS.lock().unwrap() = m;
+        if server_update || option_synced() {
+            reconcile_account();
+        }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    crate::trusted_devices::config::set_options(m)?;
-    reconcile_account();
+    {
+        crate::trusted_devices::config::set_options(m)?;
+        reconcile_account();
+    }
     Ok(())
 }
 
@@ -519,6 +520,12 @@ pub fn set_option(key: String, value: String) {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        if ipc::is_server_option(&key) {
+            if ipc::try_set_option(&key, &value).is_ok() {
+                refresh_options();
+            }
+            return;
+        }
         let mut options = OPTIONS.lock().unwrap();
         if value.is_empty() {
             options.remove(&key);
@@ -531,8 +538,8 @@ pub fn set_option(key: String, value: String) {
     {
         let _nat = crate::CheckTestNatType::new();
         Config::set_option(key, value);
+        reconcile_account();
     }
-    reconcile_account();
 }
 
 #[inline]
@@ -1227,9 +1234,13 @@ pub(crate) fn account_token_matches(server: &str, token: &str) -> bool {
 }
 
 pub(crate) fn reconcile_account() {
-    if !LocalConfig::clear_other_account(&account_scope()) {
+    reconcile_account_inner(false);
+}
+
+fn reconcile_account_inner(wait_for_logout: bool) {
+    let Some((issuer, token)) = LocalConfig::clear_other_account(&account_scope()) else {
         return;
-    }
+    };
     #[cfg(feature = "flutter")]
     {
         let _ = crate::flutter::push_global_event(
@@ -1237,6 +1248,82 @@ pub(crate) fn reconcile_account() {
             r#"{"name":"account_invalidated"}"#.to_owned(),
         );
     }
+    if token.is_empty() {
+        return;
+    }
+    let Some(url) = previous_logout_url(&issuer) else {
+        return;
+    };
+    // The status listener runs on Tokio. Keep blocking I/O off its executor.
+    if let Ok(worker) = std::thread::Builder::new().spawn(move || {
+        if logout_previous_account(url, token).is_err() {
+            log::warn!("Could not revoke the previous server session");
+        }
+    }) {
+        if wait_for_logout {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn previous_logout_url(issuer: &str) -> Option<url::Url> {
+    // Older, unscoped credentials cannot safely be sent to any server.
+    let (api, id) = serde_json::from_str::<(String, String)>(issuer).ok()?;
+    let mut url = url::Url::parse(&api).ok()?;
+    if id.is_empty()
+        || !matches!(url.scheme(), "http" | "https")
+        || !url.has_host()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return None;
+    }
+    url.path_segments_mut()
+        .ok()?
+        .pop_if_empty()
+        .extend(["api", "logout"]);
+    Some(url)
+}
+
+fn logout_previous_account(url: url::Url, token: String) -> hbb_common::ResultType<()> {
+    // Never redirect credentials or fall back to the newly selected ID
+    // server's TCP proxy. Network failure cannot undo local invalidation.
+    let mut builder = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .use_rustls_tls()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(std::time::Duration::from_secs(2));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        builder = builder.use_preconfigured_tls(hbb_common::verifier::client_config(false)?);
+    }
+    if let Some(conf) = Config::get_socks() {
+        let address = if conf.proxy.contains("://") {
+            conf.proxy
+        } else {
+            format!("socks5://{}", conf.proxy)
+        };
+        let mut proxy = reqwest::Proxy::all(address)?;
+        if !conf.username.is_empty() && !conf.password.is_empty() {
+            proxy = proxy.basic_auth(&conf.username, &conf.password);
+        }
+        builder = builder.proxy(proxy);
+    }
+    let response = builder
+        .build()?
+        .post(url)
+        .bearer_auth(token)
+        .json(&serde_json::json!({
+            "id": Config::get_id(),
+            "uuid": crate::encode64(hbb_common::get_uuid()),
+        }))
+        .send()?;
+    if !response.status().is_success() {
+        hbb_common::bail!("Logout was not confirmed");
+    }
+    Ok(())
 }
 
 pub enum DeployResult {
@@ -1550,16 +1637,27 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                 UI_STATUS.lock().unwrap().mouse_time = v;
                             }
                             Ok(Some(ipc::Data::Options(Some(v)))) => {
+                                let first = !option_synced();
                                 let changed = {
                                     let mut options = OPTIONS.lock().unwrap();
                                     let changed = *options != v;
+                                    if (first || changed) && !crate::common::is_server_running() {
+                                        ipc::cache_ipc_options(v.clone());
+                                    }
                                     *options = v;
                                     changed
                                 };
-                                if changed || !option_synced() {
+                                if changed || first {
                                     reconcile_account();
                                 }
-                                *OPTION_SYNCED.lock().unwrap() = true;
+                                if first {
+                                    *OPTION_SYNCED.lock().unwrap() = true;
+                                    #[cfg(feature = "flutter")]
+                                    let _ = crate::flutter::push_global_event(
+                                        crate::flutter::APP_TYPE_MAIN,
+                                        r#"{"name":"account_ready"}"#.to_owned(),
+                                    );
+                                }
                             }
                             Ok(Some(ipc::Data::Config((name, Some(value))))) => {
                                 if name == "id" {
@@ -1698,8 +1796,10 @@ pub fn generate2fa() -> String {
 
 pub fn verify2fa(code: String) -> bool {
     let res = crate::auth_2fa::verify2fa(code);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if res {
-        refresh_options();
+        // A 2FA refresh is not an authoritative server switch.
+        *OPTIONS.lock().unwrap() = Config::get_options();
     }
     res
 }
@@ -1783,6 +1883,19 @@ mod tests {
         assert_ne!(original, scope("https://api.invalid", "other.invalid"));
         assert_ne!(scope("", "first.invalid"), scope("", "second.invalid"));
         assert!(super::scope_for("", "id.invalid").is_empty());
+    }
+
+    #[test]
+    fn logout_uses_only_the_saved_issuer() {
+        let issuer = super::scope_for("https://old.invalid:4443/prefix/", "id.invalid");
+        assert_eq!(
+            super::previous_logout_url(&issuer).unwrap().as_str(),
+            "https://old.invalid:4443/prefix/api/logout"
+        );
+        for api in ["", "file:///x", "https://u:p@old.invalid", "https://old.invalid/?x=y"] {
+            assert!(super::previous_logout_url(&super::scope_for(api, "id.invalid")).is_none());
+        }
+        assert!(super::previous_logout_url("unscoped").is_none());
     }
 
     #[test]

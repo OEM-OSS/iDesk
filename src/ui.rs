@@ -334,18 +334,14 @@ impl UI {
         Value::from_iter(get_sound_inputs())
     }
 
-    fn set_options(&self, v: Value) {
-        let mut m = HashMap::new();
-        for (k, v) in v.items() {
-            if let Some(k) = k.as_string() {
-                if let Some(v) = v.as_string() {
-                    if !v.is_empty() {
-                        m.insert(k, v);
-                    }
-                }
-            }
-        }
-        set_options(m);
+    fn set_server_config(&self, host: String, relay: String, api: String, key: String) -> bool {
+        crate::common::set_server_config(crate::custom_server::CustomServer {
+            host,
+            relay,
+            api,
+            key,
+        })
+        .is_ok()
     }
 
     fn set_option(&self, key: String, value: String) {
@@ -775,7 +771,7 @@ impl sciter::EventHandler for UI {
         fn get_license();
         fn test_if_valid_server(String, bool);
         fn get_sound_inputs();
-        fn set_options(Value);
+        fn set_server_config(String, String, String, String);
         fn set_option(String, String);
         fn get_software_update_url();
         fn get_new_version();

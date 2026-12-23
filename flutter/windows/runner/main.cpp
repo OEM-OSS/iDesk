@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <iostream>
+#include <string>
 
 #include "win32_desktop.h"
 #include "flutter_window.h"
@@ -27,7 +28,21 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (auto result = service_control::HandleCommand(command_line)) {
     return static_cast<int>(*result);
   }
-  HINSTANCE hInstance = LoadLibraryA("libidesk.dll");
+  // Resolve the core next to the extracted runner, never via the working directory.
+  wchar_t module[32768];
+  const DWORD length = GetModuleFileNameW(nullptr, module, ARRAYSIZE(module));
+  if (!length || length >= ARRAYSIZE(module)) return EXIT_FAILURE;
+  std::wstring core(module, length);
+  const auto last = core.find_last_of(L"\\/");
+  if (last == std::wstring::npos) return EXIT_FAILURE;
+  core.resize(last + 1);
+  core += L"libidesk.dll";
+  HINSTANCE hInstance = LoadLibraryExW(core.c_str(), nullptr,
+      LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+  // Older Windows 7 installations without KB2533623 lack the search flags.
+  if (!hInstance && GetLastError() == ERROR_INVALID_PARAMETER && SetDllDirectoryW(L"")) {
+    hInstance = LoadLibraryExW(core.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  }
   if (!hInstance)
   {
     std::cout << "Failed to load libidesk.dll." << std::endl;

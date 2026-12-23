@@ -821,6 +821,7 @@ pub struct CheckIfRestart {
     audio_input: String,
     voice_call_input: String,
     ws: String,
+    ws_port: String,
     disable_udp: String,
     allow_insecure_tls_fallback: String,
     api_server: String,
@@ -836,6 +837,7 @@ impl CheckIfRestart {
             audio_input: Config::get_option("audio-input"),
             voice_call_input: Config::get_option("voice-call-input"),
             ws: Config::get_option(OPTION_ALLOW_WEBSOCKET),
+            ws_port: Config::get_option(keys::OPTION_WEBSOCKET_PORT),
             disable_udp: Config::get_option(keys::OPTION_DISABLE_UDP),
             allow_insecure_tls_fallback: Config::get_option(
                 keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK,
@@ -857,6 +859,7 @@ impl Drop for CheckIfRestart {
             || self.stop_service != Config::get_option("stop-service")
             || self.rendezvous_servers != Config::get_rendezvous_servers()
             || self.ws != Config::get_option(OPTION_ALLOW_WEBSOCKET)
+            || self.ws_port != Config::get_option(keys::OPTION_WEBSOCKET_PORT)
             || self.disable_udp != Config::get_option(keys::OPTION_DISABLE_UDP)
             || self.api_server != Config::get_option("api-server")
             || self.relay_server != Config::get_option(keys::OPTION_RELAY_SERVER)
@@ -2113,7 +2116,7 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
     }
 }
 
-fn cache_ipc_options(options: HashMap<String, String>) {
+pub(crate) fn cache_ipc_options(options: HashMap<String, String>) {
     if crate::trusted_devices::config::uses_windows_host_profile() {
         Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
     } else {
@@ -2128,7 +2131,7 @@ async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
         cache_ipc_options(value.clone());
         Ok(value)
     } else {
-        Ok(Config::get_options())
+        bail!("The host did not return its configuration")
     }
 }
 
@@ -2141,6 +2144,18 @@ pub async fn get_options() -> HashMap<String, String> {
     get_options_async().await
 }
 
+// An installed client must not replace the service's configuration with a
+// stale local snapshot after a failed read. Standalone clients can work offline.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[tokio::main(flavor = "current_thread")]
+pub(crate) async fn get_server_options() -> ResultType<HashMap<String, String>> {
+    if crate::platform::is_installed() {
+        get_options_(1000).await
+    } else {
+        Ok(get_options_async().await)
+    }
+}
+
 pub async fn get_option_async(key: &str) -> String {
     if let Some(v) = get_options_async().await.get(key) {
         v.clone()
@@ -2150,23 +2165,86 @@ pub async fn get_option_async(key: &str) -> String {
 }
 
 pub fn set_option(key: &str, value: &str) {
+    allow_err!(try_set_option(key, value));
+}
+
+const SERVER_OPTIONS: &[&str] = &[
+    keys::OPTION_CUSTOM_RENDEZVOUS_SERVER,
+    keys::OPTION_API_SERVER,
+    keys::OPTION_RELAY_SERVER,
+    keys::OPTION_KEY,
+    keys::OPTION_WEBSOCKET_PORT,
+];
+
+pub(crate) fn is_server_option(key: &str) -> bool {
+    SERVER_OPTIONS.contains(&key)
+}
+
+pub(crate) fn changes_server(options: &HashMap<String, String>) -> bool {
+    server_options_changed(&Config::get_options(), options)
+}
+
+fn server_options_changed(
+    current: &HashMap<String, String>,
+    options: &HashMap<String, String>,
+) -> bool {
+    SERVER_OPTIONS
+        .iter()
+        .any(|&key| current.get(key) != options.get(key))
+}
+
+#[test]
+fn server_updates_and_resets_require_confirmation() {
+    let empty = HashMap::new();
+    for name in ["custom-rendezvous-server", "api-server", "relay-server", "key", "websocket-port"] {
+        let configured = HashMap::from([(name.to_owned(), "configured".to_owned())]);
+        assert!(server_options_changed(&empty, &configured));
+        assert!(server_options_changed(&configured, &empty));
+        assert!(!server_options_changed(&configured, &configured));
+    }
+    let unrelated = HashMap::from([("audio-input".to_owned(), "default".to_owned())]);
+    assert!(!server_options_changed(&empty, &unrelated));
+}
+
+pub(crate) fn try_set_option(key: &str, value: &str) -> ResultType<()> {
+    let server = is_server_option(key);
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let mut options = if server {
+        get_server_options()?
+    } else {
+        get_options()
+    };
+    #[cfg(any(target_os = "android", target_os = "ios"))]
     let mut options = get_options();
     if value.is_empty() {
         options.remove(key);
     } else {
         options.insert(key.to_owned(), value.to_owned());
     }
-    allow_err!(set_options(options));
+    set_options_with_ack(options, server)
+}
+
+pub fn set_options(value: HashMap<String, String>) -> ResultType<()> {
+    set_options_with_ack(value, false)
 }
 
 #[tokio::main(flavor = "current_thread")]
-pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
+pub(crate) async fn set_options_with_ack(
+    mut value: HashMap<String, String>,
+    server_update: bool,
+) -> ResultType<()> {
     remove_preserved_keys(&mut value);
     let _nat = CheckTestNatType::new();
     let affected = crate::trusted_devices::config::changes_authentication(&value);
+    let server_update = server_update || changes_server(&value);
+    let require_ack = affected || server_update;
     let connection = connect(1000, "").await;
     if affected && connection.is_err() {
         bail!("The host is unavailable; authentication settings were not changed");
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if server_update && connection.is_err() && crate::platform::is_installed() {
+        bail!("The host is unavailable; server settings were not changed");
     }
     if let Ok(mut c) = connection {
         c.send(&Data::Options(Some(value.clone()))).await?;
@@ -2178,8 +2256,8 @@ pub async fn set_options(mut value: HashMap<String, String>) -> ResultType<()> {
             }
             Ok(Some(Data::Options(None))) => {}
             Ok(Some(Data::SecurityConfigError(error))) => bail!(error),
-            Err(error) if affected => return Err(error),
-            _ if affected => bail!("The host did not confirm the configuration update"),
+            Err(error) if require_ack => return Err(error),
+            _ if require_ack => bail!("The host did not confirm the configuration update"),
             _ => {}
         }
         cache_ipc_options(value);

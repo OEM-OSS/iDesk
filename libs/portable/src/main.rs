@@ -486,7 +486,7 @@ mod win {
                 }
             }
         }
-        let _allow_err = Command::new("taskkill")
+        let _allow_err = Command::new(src.with_file_name("taskkill.exe"))
             .args(&["/F", "/IM", "RuntimeBroker_idesk.exe"])
             .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
             .output();

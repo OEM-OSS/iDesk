@@ -2468,13 +2468,10 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
   } else if (_uriConnectionTypes.containsKey('--${uri.authority}')) {
     command = '--${uri.authority}';
     if (uri.path.length > 1) {
-      id = uri.path.substring(1);
-      if (command == '--play') {
-        try {
-          id = Uri.decodeComponent(id);
-        } on FormatException {
-          return null;
-        }
+      try {
+        id = Uri.decodeComponent(uri.path.substring(1));
+      } on FormatException {
+        return null;
       }
     }
   } else if (uri.authority.length > 2 &&
@@ -2495,8 +2492,15 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
   }
   final Map<String, String> queryParameters;
   try {
-    queryParameters =
-        uri.queryParameters.map((k, v) => MapEntry(k.toLowerCase(), v));
+    queryParameters = uri.queryParameters.map((k, v) => MapEntry(k.toLowerCase(), v));
+    // Legacy server keys are raw Base64. Decode literal + as data for this
+    // field alone, retaining normal form decoding for passwords and flags.
+    if (queryParameters.containsKey('key') && uri.query.contains('+')) {
+      final escaped = Uri.splitQueryString(uri.query.replaceAll('+', '%2B'));
+      for (final entry in escaped.entries) {
+        if (entry.key.toLowerCase() == 'key') queryParameters['key'] = entry.value;
+      }
+    }
   } on FormatException {
     // A syntactically valid URI can still contain invalid UTF-8 query data.
     return null;
@@ -2508,6 +2512,7 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
 
   final key = queryParameters["key"];
   if (key != null) {
+    if (id.contains('?')) return null;
     id = "$id?key=$key";
   }
 
@@ -3679,16 +3684,17 @@ Future<bool> setServerConfig(
     }
   }
   try {
-    // Finish signing out against the old API before changing its destination.
-    final oldApiServer = await bind.mainGetApiServer();
-    if (oldApiServer.isNotEmpty &&
-        (gFFI.userModel.isLogin ||
-            bind.mainGetLocalOption(key: 'access_token').isNotEmpty) &&
-        oldApiServer !=
-            resolveServerApi(api: config.apiServer, custom: config.idServer)) {
-      await gFFI.userModel.logOut(apiServer: oldApiServer);
-    }
     if (isWeb) {
+      // Native clients revoke the previous scoped login in Rust after a
+      // confirmed switch, including when only the ID server changes.
+      final oldApiServer = await bind.mainGetApiServer();
+      if (oldApiServer.isNotEmpty &&
+          (gFFI.userModel.isLogin ||
+              bind.mainGetLocalOption(key: 'access_token').isNotEmpty) &&
+          oldApiServer !=
+              resolveServerApi(api: config.apiServer, custom: config.idServer)) {
+        await gFFI.userModel.logOut(apiServer: oldApiServer);
+      }
       // The legacy JS bridge only understands individual option names.
       await bind.mainSetOption(
           key: 'custom-rendezvous-server', value: config.idServer);

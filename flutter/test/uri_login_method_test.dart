@@ -51,6 +51,20 @@ void main() {
     expect(urlLinkToCmdArgs(Uri.parse('idesk://')), isEmpty);
   });
 
+  test('forwarded connections and legacy Base64 keys survive one decode', () {
+    for (final key in ['a+b/=', 'a%2Bb%2F%3D']) {
+      expect(
+          urlLinkToCmdArgs(Uri.parse('idesk://connect/123456@host?key=$key')),
+          ['--connect', '123456@host?key=a+b/=']);
+    }
+    expect(
+        urlLinkToCmdArgs(Uri.parse('idesk://connect/123456%2Fr@host%3Fkey=a+b%2F='
+            '?password=a+%2B%26%25%23%3F&relay=true')),
+        ['--connect', '123456/r@host?key=a+b/=', '--password', 'a +&%#?', '--relay']);
+    expect(urlLinkToCmdArgs(Uri.parse('idesk://connect/%2D%2Dpassword')), isNull);
+    expect(urlLinkToCmdArgs(Uri.parse('idesk://connect/%FF')), isNull);
+  });
+
   test('malformed URI query data is ignored', () {
     expect(handleUriLink(uriString: 'idesk://connect/123456789?key=%FF'),
         isFalse);

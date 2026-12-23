@@ -130,6 +130,13 @@ Future<void> initEnv(String appType) async {
   updateSystemWindowTheme();
 }
 
+Future<void>? _initialAccount;
+
+Future<void> _loadInitialAccount() async {
+  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
+  gFFI.userModel.refreshCurrentUser();
+}
+
 void runMainApp(bool startService) async {
   // register uni links
   await initEnv(kAppTypeMain);
@@ -139,8 +146,11 @@ void runMainApp(bool startService) async {
   if (startService) {
     gFFI.serverModel.startService();
   }
-  await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);
-  gFFI.userModel.refreshCurrentUser();
+  // A desktop service may own different settings from the local user. Do
+  // not load the wrong account, or hold up the window while IPC reconnects.
+  if (isWeb || !isDesktop || !bind.mainIsInstalled() || await bind.optionSynced()) {
+    await (_initialAccount ??= _loadInitialAccount());
+  }
   runApp(App());
 
   bool? alwaysOnTop;
@@ -555,6 +565,11 @@ Widget _keepScaleBuilder(BuildContext context, Widget? child) {
 
 _registerEventHandler() {
   if (!isWeb && (!isDesktop || desktopType == DesktopType.main)) {
+    if (isDesktop) {
+      platformFFI.registerEventHandler('account_ready', 'account_ready', (_) async {
+        await (_initialAccount ??= _loadInitialAccount());
+      });
+    }
     platformFFI.registerEventHandler(
         'account_invalidated', 'account_invalidated', (_) async {
       if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {

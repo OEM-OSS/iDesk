@@ -410,11 +410,10 @@ function open_custom_server_dialog() {
                         return;
                     }
                 }
-                configOptions["custom-rendezvous-server"] = id;
-                configOptions["relay-server"] = relay;
-                configOptions["api-server"] = api;
-                configOptions["key"] = key;
-                handler.set_options(configOptions);
+                if (!handler.set_server_config(id, relay, api, key)) {
+                    if (typeof show_progress === 'function') show_progress(false, translate("Invalid server configuration"));
+                    return;
+                }
                 if (typeof show_progress === 'function') show_progress(-1);
             }, 260, get_msgbox_width());
 }

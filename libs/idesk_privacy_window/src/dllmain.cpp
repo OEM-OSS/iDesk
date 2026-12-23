@@ -37,7 +37,6 @@ const TCHAR* ClassName = _T("IDeskPrivacyWindowClass");
 constexpr UINT WM_IDESK_REFRESH_WINDOWS = WM_APP + 1;
 constexpr UINT WM_IDESK_SHUTDOWN_WINDOWS = WM_APP + 2;
 constexpr UINT WM_IDESK_SHOW_WINDOWS = WM_APP + 3;
-constexpr UINT WM_IDESK_HIDE_WINDOWS = WM_APP + 4;
 
 typedef enum tagDWMWINDOWATTRIBUTE {
 	DWMWA_NCRENDERING_ENABLED = 1,
@@ -131,7 +130,6 @@ LRESULT CALLBACK PrivacyWindowProc(HWND hwnd, UINT message, WPARAM wParam, LPARA
 		break;
 	case WM_IDESK_REFRESH_WINDOWS:
 	case WM_IDESK_SHOW_WINDOWS:
-	case WM_IDESK_HIDE_WINDOWS:
 		(void)HandlePrivacyThreadMessage(message);
 		break;
 
@@ -569,9 +567,6 @@ bool HandlePrivacyThreadMessage(UINT message)
 	case WM_IDESK_SHOW_WINDOWS:
 		SetPrivacyWindowsVisible(true);
 		return true;
-	case WM_IDESK_HIDE_WINDOWS:
-		SetPrivacyWindowsVisible(false);
-		return true;
 	case WM_IDESK_SHUTDOWN_WINDOWS:
 		g_shutting_down_windows = true;
 		(void)DestroyPrivacyWindowsFrom(0);
@@ -688,13 +683,14 @@ BOOL IsWindowsVersionOrGreater(
 	/* Initialize the condition mask. */
 	VER_SET_CONDITION(condition_mask, VER_MAJORVERSION, op);
 	VER_SET_CONDITION(condition_mask, VER_MINORVERSION, op);
+	VER_SET_CONDITION(condition_mask, VER_BUILDNUMBER, op);
 	VER_SET_CONDITION(condition_mask, VER_SERVICEPACKMAJOR, op);
 	VER_SET_CONDITION(condition_mask, VER_SERVICEPACKMINOR, op);
 
 	/* Perform the test. */
 	return VerifyVersionInfo(
 		&osvi,
-		VER_MAJORVERSION | VER_MINORVERSION |
+		VER_MAJORVERSION | VER_MINORVERSION | VER_BUILDNUMBER |
 		VER_SERVICEPACKMAJOR | VER_SERVICEPACKMINOR,
 		condition_mask);
 }

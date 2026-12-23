@@ -536,7 +536,9 @@ pub fn core_main() -> Option<CoreMainAction> {
                 } else if args.len() == 3 {
                     #[cfg(all(target_os = "linux", feature = "drm"))]
                     let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
-                    crate::ipc::set_option(&args[1], &args[2]);
+                    if let Err(err) = crate::ipc::try_set_option(&args[1], &args[2]) {
+                        return Some(CoreMainAction::ExitFailure(err));
+                    }
                     if matches!(args[1].as_str(), "api-server" | "custom-rendezvous-server") {
                         crate::ui_interface::refresh_options();
                     }
@@ -765,6 +767,44 @@ fn import_config(path: &str) {
     }
 }
 
+#[cfg(feature = "flutter")]
+fn connection_link(authority: &str, id: &str, params: &[(&str, String)]) -> Option<String> {
+    let path = std::path::Path::new(id);
+    let target = if authority == "play"
+        && path.extension().and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case(&crate::get_app_name()))
+    {
+        // Flutter strips exactly one suffix on cold start and in a running instance.
+        path.file_name()?.to_str()?
+    } else {
+        id
+    };
+    let mut link = url::Url::parse(&format!("{}{authority}/", crate::get_uri_prefix())).ok()?;
+    // Keep the entire target, including /r@host?key=..., in one segment.
+    // Only actual command-line options become query parameters.
+    link.path_segments_mut().ok()?.pop_if_empty().push(target);
+    for (name, value) in params {
+        link.query_pairs_mut().append_pair(name, value);
+    }
+    Some(link.to_string())
+}
+
+#[cfg(feature = "flutter")]
+#[test]
+fn connection_link_preserves_target_and_password() {
+    let link = connection_link(
+        "connect",
+        "123456/r@host?key=a+b/=",
+        &[("password", "a +&%#?".into()), ("relay", "true".into())],
+    )
+    .unwrap();
+    let url = url::Url::parse(&link).unwrap();
+    assert_eq!(url.path(), "/123456%2Fr@host%3Fkey=a+b%2F=");
+    assert_eq!(url.query_pairs().count(), 2);
+    assert_eq!(url.query_pairs().next().unwrap().1, "a +&%#?");
+    assert!(url.fragment().is_none());
+}
+
 /// invoke a new connection
 ///
 /// [Note]
@@ -785,51 +825,25 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
             }
             "--password" => {
                 if let Some(password) = args.next() {
-                    param_array.push(format!("password={password}"));
+                    param_array.push(("password", password));
                 }
             }
             "--relay" => {
-                param_array.push(format!("relay=true"));
+                param_array.push(("relay", "true".to_owned()));
             }
             "--request-approval" => {
-                param_array.push("request-approval=true".to_owned());
+                param_array.push(("request-approval", "true".to_owned()));
             }
             // inner
             "--switch_uuid" => {
                 if let Some(switch_uuid) = args.next() {
-                    param_array.push(format!("switch_uuid={switch_uuid}"));
+                    param_array.push(("switch_uuid", switch_uuid));
                 }
             }
             _ => {}
         }
     }
-    let mut uni_links = Default::default();
-    if let Some(authority) = authority {
-        if let Some(id) = id {
-            let params = param_array.join("&");
-            let params_flag = if params.is_empty() { "" } else { "?" };
-            let prefix = crate::get_uri_prefix();
-            let path = std::path::Path::new(&id);
-            if authority == "play"
-                && path.extension().and_then(|s| s.to_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case(&crate::get_app_name()))
-            {
-                // Send only the final component. Flutter strips exactly one suffix
-                // in both the cold-start argv path and the running-instance path.
-                let mut link = url::Url::parse(&format!("{prefix}play/")).ok()?;
-                link.path_segments_mut()
-                    .ok()?
-                    .pop_if_empty()
-                    .push(path.file_name()?.to_str()?);
-                uni_links = format!("{link}{params_flag}{params}");
-            } else {
-                uni_links = format!("{prefix}{authority}/{id}{params_flag}{params}");
-            }
-        }
-    }
-    if uni_links.is_empty() {
-        return None;
-    }
+    let uni_links = connection_link(&authority?, &id?, &param_array)?;
 
     #[cfg(target_os = "linux")]
     return try_send_by_dbus(uni_links);

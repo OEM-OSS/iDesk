@@ -1228,9 +1228,9 @@ fn replace_server_options(
 pub(crate) fn set_server_config(server: crate::custom_server::CustomServer) -> ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let mut options = crate::ipc::get_options();
+        let mut options = crate::ipc::get_server_options()?;
         replace_server_options(&mut options, server);
-        crate::ipc::set_options(options)?;
+        crate::ipc::set_options_with_ack(options, true)?;
         crate::ui_interface::refresh_options();
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]

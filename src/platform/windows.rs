@@ -116,7 +116,7 @@ pub use acl::{
 };
 use installer_handoff::{run_cmds, InstallCommands};
 use installer_shell::{
-    escape_nested_cmd_ampersands, shortcut_bytes, staged_shortcut_commands,
+    escape_nested_cmd_ampersands, get_system_executable, shortcut_bytes, staged_shortcut_commands,
     staged_tray_shortcut_commands, validate_install_value,
 };
 pub use verified_update::{
@@ -2506,7 +2506,7 @@ oLink.Save
     .to_str()
     .unwrap_or("")
     .to_owned();
-    std::process::Command::new("cscript")
+    std::process::Command::new(get_system_executable("cscript.exe")?)
         .arg(&shortcut)
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
@@ -3381,11 +3381,15 @@ pub fn get_unicode_from_vk(vk: u32) -> Option<u16> {
 }
 
 pub fn is_process_consent_running() -> ResultType<bool> {
-    let output = std::process::Command::new("cmd")
-        .args(&["/C", "tasklist | findstr consent.exe"])
+    let output = std::process::Command::new(get_system_executable("tasklist.exe")?)
+        .args(["/FI", "IMAGENAME eq consent.exe", "/FO", "CSV", "/NH"])
         .creation_flags(CREATE_NO_WINDOW)
         .output()?;
-    Ok(output.status.success() && !output.stdout.is_empty())
+    Ok(output.status.success()
+        && String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .filter_map(|line| line.split(',').next())
+            .any(|name| name.trim_matches('"').eq_ignore_ascii_case("consent.exe")))
 }
 
 pub struct WakeLock(u32);
@@ -4161,10 +4165,19 @@ fn run_after_run_cmds(silent: bool) {
     let (_, _, _, exe) = get_install_info();
     if !silent {
         log::debug!("Spawn new window");
-        allow_err!(std::process::Command::new("cmd")
-            .args(&["/c", "timeout", "/t", "2", "&", &format!("{exe}")])
-            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-            .spawn());
+        // Keep the delayed launch independent of the lifetime of this process.
+        allow_err!((|| -> ResultType<()> {
+            let shell = get_system_executable("cmd.exe")?;
+            let timeout = get_system_executable("timeout.exe")?;
+            validate_install_value(&exe)?;
+            use std::os::windows::process::CommandExt;
+            std::process::Command::new(shell)
+                .args(["/d", "/s", "/c"])
+                .raw_arg(format!(r#"""{}" /t 2 & "{}"""#, timeout.display(), exe))
+                .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+                .spawn()?;
+            Ok(())
+        })());
     }
     if Config::get_option("stop-service") != "Y" {
         allow_err!(std::process::Command::new(&exe).arg("--tray").spawn());
@@ -4213,14 +4226,12 @@ pub fn try_remove_temp_update_files() {
 
 #[inline]
 pub fn try_kill_broker() {
-    allow_err!(std::process::Command::new("cmd")
-        .arg("/c")
-        .arg(&format!(
-            "taskkill /F /IM {}",
-            WIN_TOPMOST_INJECTED_PROCESS_EXE
-        ))
-        .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
-        .spawn());
+    if let Ok(taskkill) = get_system_executable("taskkill.exe") {
+        allow_err!(std::process::Command::new(taskkill)
+            .args(["/F", "/IM", WIN_TOPMOST_INJECTED_PROCESS_EXE])
+            .creation_flags(winapi::um::winbase::CREATE_NO_WINDOW)
+            .spawn());
+    }
 }
 
 pub fn message_box(text: &str) {
@@ -4912,7 +4923,10 @@ pub(super) fn get_pids_with_args_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
     args: &[S2],
 ) -> Vec<hbb_common::sysinfo::Pid> {
     let name = name.as_ref().to_lowercase();
-    std::process::Command::new("wmic.exe")
+    let Ok(wmic) = get_system_executable(r"wbem\wmic.exe") else {
+        return Vec::new();
+    };
+    std::process::Command::new(wmic)
         .args([
             "process",
             "where",
@@ -4987,7 +5001,10 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 ) -> Vec<hbb_common::sysinfo::Pid> {
     let name = name.as_ref().to_lowercase();
     let arg = arg.as_ref().to_lowercase();
-    std::process::Command::new("wmic.exe")
+    let Ok(wmic) = get_system_executable(r"wbem\wmic.exe") else {
+        return Vec::new();
+    };
+    std::process::Command::new(wmic)
         .args([
             "process",
             "where",

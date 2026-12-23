@@ -1,8 +1,8 @@
 use crate::{
     config::{
         keys::{OPTION_RELAY_SERVER, OPTION_WEBSOCKET_PORT},
-        use_ws, Config, Socks5Server, EXE_RENDEZVOUS_SERVER, PROD_RENDEZVOUS_SERVER, RELAY_PORT,
-        RENDEZVOUS_PORT,
+        is_bundled_rendezvous_server, use_ws, Config, Socks5Server, API_SERVER, RELAY_PORT,
+        RENDEZVOUS_PORT, RENDEZVOUS_SERVERS,
     },
     protobuf::Message,
     socket_client::split_host_port,
@@ -516,24 +516,19 @@ pub fn check_ws(endpoint: &str) -> String {
         (format!("{}:{}", endpoint_host, dst_port), false)
     } else {
         let domain_path = if relay { "/ws/relay" } else { "/ws/id" };
-        let port = websocket_port(&endpoint_host, &relay_server)
+        let port = websocket_port(&endpoint_host, &custom_rendezvous_server, &relay_server)
             .map(|port| format!(":{}", port))
             .unwrap_or_default();
         (format!("{}{}{}", endpoint_host, port, domain_path), true)
     };
     let protocol = if is_domain {
-        let mut api_server = Config::get_option("api-server");
-        if api_server.is_empty()
-            && crate::config::RENDEZVOUS_SERVERS.iter().any(|server| {
-                split_host_port(server)
-                    .map(|(h, _)| h)
-                    .unwrap_or_else(|| server.to_string())
-                    .eq_ignore_ascii_case(&endpoint_host)
-            })
-        {
-            api_server = crate::config::API_SERVER.to_owned();
-        }
-        if api_server.starts_with("https") {
+        if websocket_uses_tls(
+            &endpoint_host,
+            relay,
+            &custom_rendezvous_server,
+            &relay_server,
+            &Config::get_option("api-server"),
+        ) {
             "wss"
         } else {
             "ws"
@@ -547,25 +542,12 @@ pub fn check_ws(endpoint: &str) -> String {
 /// Port of the reverse proxy serving `/ws/id` and `/ws/relay` on this client's own servers, for
 /// when it cannot listen on the scheme's default port. Any other host, such as a peer's server or
 /// a relay on another machine, keeps the default port. IP endpoints never get here.
-fn websocket_port(host: &str, relay_server: &str) -> Option<u16> {
+fn websocket_port(host: &str, rendezvous: &str, relay_server: &str) -> Option<u16> {
     let port = Config::get_option(OPTION_WEBSOCKET_PORT);
     if port.is_empty() {
         return None;
     }
-    // Only servers this client is set up with, not the public fallback of get_rendezvous_server().
-    let own_servers = [
-        EXE_RENDEZVOUS_SERVER.read().unwrap().clone(),
-        Config::get_option("custom-rendezvous-server"),
-        PROD_RENDEZVOUS_SERVER.read().unwrap().clone(),
-        relay_server.to_owned(),
-    ];
-    let is_own = own_servers.iter().any(|server| {
-        split_host_port(server)
-            .map(|(h, _)| h)
-            .unwrap_or_else(|| server.to_string())
-            .eq_ignore_ascii_case(host)
-    });
-    if !is_own {
+    if !same_host(host, rendezvous) && !same_host(host, relay_server) {
         return None;
     }
     match port.parse::<u16>() {
@@ -581,6 +563,31 @@ fn websocket_port(host: &str, relay_server: &str) -> Option<u16> {
             None
         }
     }
+}
+
+fn same_host(host: &str, server: &str) -> bool {
+    split_host_port(server)
+        .map(|(name, _)| name.eq_ignore_ascii_case(host))
+        .unwrap_or_else(|| server.eq_ignore_ascii_case(host))
+}
+
+// An independent relay announced by the bundled ID server inherits its TLS
+// setting. Never change the destination, or copy a local proxy port to it.
+fn websocket_uses_tls(host: &str, is_relay: bool, rendezvous: &str, relay: &str, api: &str) -> bool {
+    let bundled = is_bundled_rendezvous_server(rendezvous);
+    let explicit_public = !bundled
+        && !same_host(host, rendezvous)
+        && !(is_relay && same_host(host, relay))
+        && RENDEZVOUS_SERVERS.iter().any(|s| same_host(host, s));
+    let uses_bundle = bundled && (is_relay || same_host(host, rendezvous));
+    let effective_api = if explicit_public || (api.is_empty() && uses_bundle) {
+        API_SERVER
+    } else {
+        api
+    };
+    effective_api
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
 }
 
 #[cfg(test)]
@@ -636,6 +643,7 @@ mod tests {
     #[test]
     fn test_check_ws() {
         let options = Config::get_options();
+        let scheme = if API_SERVER.starts_with("https://") { "wss" } else { "ws" };
         // enable websocket
         Config::set_option(keys::OPTION_ALLOW_WEBSOCKET.to_string(), "Y".to_string());
 
@@ -648,7 +656,10 @@ mod tests {
         assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
         assert_eq!(check_ws("rustdesk.com:21115"), "ws://rustdesk.com/ws/id");
         assert_eq!(check_ws("rustdesk.com:21116"), "ws://rustdesk.com/ws/id");
-        assert_eq!(check_ws("rustdesk.com:21117"), "ws://rustdesk.com/ws/relay");
+        assert_eq!(
+            check_ws("rustdesk.com:21117"),
+            format!("{scheme}://rustdesk.com/ws/relay")
+        );
         // set relay-server without port
         Config::set_option("relay-server".to_string(), "127.0.0.1".to_string());
         Config::set_option(
@@ -792,14 +803,24 @@ mod tests {
         assert_eq!(check_ws("example.com:21116"), "wss://example.com/ws/id");
         assert_eq!(check_ws("example.com:21117"), "wss://example.com/ws/relay");
         assert_eq!(check_ws("127.0.0.1:21116"), "ws://127.0.0.1:21118");
-        // with no rendezvous server set, the public fallback is not one of ours
+        // With no custom ID server, our proxy port applies to the bundled domain.
         Config::set_option("custom-rendezvous-server".to_string(), "".to_string());
         let fallback = Config::get_rendezvous_server();
         let (fallback_host, _) = split_host_port(&fallback).unwrap();
+        if !crate::is_ip_str(&fallback) {
+            assert_eq!(check_ws(&fallback), format!("wss://{fallback_host}:8443/ws/id"));
+        }
+        Config::set_option("api-server".to_owned(), String::new());
         assert_eq!(
-            check_ws(&fallback),
-            format!("wss://{}/ws/id", fallback_host)
+            check_ws("announced-relay.invalid:21117"),
+            format!("{scheme}://announced-relay.invalid/ws/relay")
         );
+        Config::set_option("custom-rendezvous-server".to_owned(), "lan.invalid".to_owned());
+        Config::set_option("api-server".to_owned(), "http://lan.invalid".to_owned());
+        assert_eq!(check_ws("lan.invalid:21116"), "ws://lan.invalid:8443/ws/id");
+        if !crate::is_ip_str(&fallback) {
+            assert_eq!(check_ws(&fallback), format!("{scheme}://{fallback_host}/ws/id"));
+        }
         Config::set_options(options);
     }
     // A server-to-client frame is unmasked, so it can be put on the wire by hand: the header alone,

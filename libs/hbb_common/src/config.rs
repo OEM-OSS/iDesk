@@ -2351,11 +2351,13 @@ impl LocalConfig {
         }
     }
 
-    pub fn clear_other_account(scope: &str) -> bool {
+    // Return the removed issuer and token from the same locked snapshot. An
+    // unrelated session written by another process must never be revoked.
+    pub fn clear_other_account(scope: &str) -> Option<(String, String)> {
         let mut config = LOCAL_CONFIG.write().unwrap();
         let keys = ["access_token", "user_info", "account-scope"];
         if config.account_matches(scope) || !keys.iter().any(|k| config.options.contains_key(*k)) {
-            return false;
+            return None;
         }
         // A long-lived window can still hold an older session after another
         // process has signed in. Do not erase that login or unrelated settings.
@@ -2363,16 +2365,19 @@ impl LocalConfig {
         let same = keys
             .iter()
             .all(|k| disk.options.get(*k) == config.options.get(*k));
-        for key in keys {
-            config.options.remove(key);
-            disk.options.remove(key);
-        }
+        let issuer = config.options.remove("account-scope").unwrap_or_default();
+        let token = config.options.remove("access_token").unwrap_or_default();
+        config.options.remove("user_info");
         if same {
+            for key in keys {
+                disk.options.remove(key);
+            }
             disk.store();
             Ab::remove();
             Group::remove();
+            return Some((issuer, token));
         }
-        true
+        Some(Default::default())
     }
 
     fn load() -> LocalConfig {
