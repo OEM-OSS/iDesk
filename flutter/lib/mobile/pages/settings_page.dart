@@ -1089,11 +1089,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
               leading: Icon(Icons.privacy_tip),
             ),
             SettingsTile(
-              title: const Text('GNU AGPL v3'),
-              onPressed: (context) => IDeskDocument.license.show(),
-              leading: const Icon(Icons.description_outlined),
-            ),
-            SettingsTile(
               title: const Text(kIDeskAttribution),
               description: const Text(kIDeskCopyright),
               leading: const Icon(Icons.copyright),

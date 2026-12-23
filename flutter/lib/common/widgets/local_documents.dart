@@ -8,16 +8,13 @@ enum IDeskDocument {
   server('ID/Relay Server'),
   mac('macOS'),
   linux('Wayland'),
-  privacy('Privacy Statement'),
-  license('GNU AGPL v3');
+  privacy('Privacy Statement');
 
   const IDeskDocument(this.title);
   final String title;
 
   Future<String> _read(bool chinese) async {
     switch (this) {
-      case IDeskDocument.license:
-        return rootBundle.loadString('assets/AGPL-3.0.txt');
       case IDeskDocument.privacy:
         return rootBundle.loadString(
             chinese ? 'assets/privacy_zh.txt' : 'assets/privacy_en.txt');

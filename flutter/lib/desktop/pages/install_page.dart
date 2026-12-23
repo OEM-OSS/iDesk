@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:idesk/common.dart';
-import 'package:idesk/common/widgets/local_documents.dart';
 import 'package:idesk/desktop/widgets/install_directory_confirmation.dart';
 import 'package:idesk/desktop/widgets/tabbar_widget.dart';
 import 'package:idesk/models/platform_model.dart';
@@ -161,7 +160,6 @@ class _InstallPageBodyState extends State<_InstallPageBody>
   @override
   Widget build(BuildContext context) {
     final double em = 13;
-    final isDarkTheme = MyTheme.currentThemeMode() == ThemeMode.dark;
     return Scaffold(
         backgroundColor: null,
         body: SingleChildScrollView(
@@ -221,42 +219,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                   .marginOnly(bottom: 7),
               Option(desktopicon, label: 'Create desktop icon')
                   .marginOnly(bottom: 7),
-              Option(printer, label: 'Install {$appName} Printer'),
-              Container(
-                  padding: EdgeInsets.all(12),
-                  decoration: BoxDecoration(
-                    color: isDarkTheme
-                        ? Color.fromARGB(135, 87, 87, 90)
-                        : Colors.grey[100],
-                    borderRadius: BorderRadius.circular(8),
-                    border: Border.all(color: Colors.grey),
-                  ),
-                  child: Row(
-                    children: [
-                      Icon(Icons.info_outline_rounded, size: 32)
-                          .marginOnly(right: 16),
-                      Column(
-                        crossAxisAlignment: CrossAxisAlignment.start,
-                        children: [
-                          Text(translate('agreement_tip'))
-                              .marginOnly(bottom: em),
-                          InkWell(
-                            hoverColor: Colors.transparent,
-                            onTap: () => IDeskDocument.license.show(),
-                            child: Row(children: [
-                              Icon(Icons.description_outlined, size: 16)
-                                  .marginOnly(right: 5),
-                              Text(
-                                translate('End-user license agreement'),
-                                style: const TextStyle(
-                                    decoration: TextDecoration.underline),
-                              )
-                            ]),
-                          ),
-                        ],
-                      )
-                    ],
-                  )).marginSymmetric(vertical: 2 * em),
+              Option(printer, label: 'Install {$appName} Printer')
+                  .marginOnly(bottom: 2 * em),
               Row(
                 children: [
                   Expanded(
@@ -278,8 +242,8 @@ class _InstallPageBodyState extends State<_InstallPageBody>
                   Obx(
                     () => ElevatedButton.icon(
                       icon: Icon(Icons.done_rounded, size: 16),
-                      label: Text(translate(
-                          upgrading ? 'Click to upgrade' : 'Accept and Install')),
+                      label: Text(
+                          translate(upgrading ? 'Click to upgrade' : 'Install')),
                       onPressed: btnEnabled.value ? install : null,
                       style: buttonStyle,
                     ),
