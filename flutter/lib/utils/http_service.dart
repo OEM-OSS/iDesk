@@ -9,6 +9,21 @@ export 'package:http/http.dart' show Response;
 enum HttpMethod { get, post, put, delete }
 
 class HttpService {
+  // A request can outlive the selected API (IPC updates, paginated pulls).
+  // Check both the destination and bearer before sending or accepting data.
+  void _checkAccount(Uri url, String? authorization) {
+    if (isWeb || authorization == null) return;
+    final scope = accountScope;
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    if (scope.isNotEmpty && token.isNotEmpty && authorization == 'Bearer $token') {
+      final api = Uri.parse('${jsonDecode(scope)[0]}/api/');
+      if (url.origin == api.origin && url.path.startsWith(api.path)) {
+        return;
+      }
+    }
+    throw StateError('Account or server changed');
+  }
+
   Future<http.Response> sendRequest(
     Uri url,
     HttpMethod method, {
@@ -28,8 +43,13 @@ class HttpService {
           !(enableFlutterHttpOnRust || await bind.mainGetProxyStatus());
     }
 
+    final auth = headers['Authorization'];
+    _checkAccount(url, auth);
     if (useFlutterHttp) {
-      return await _pollFlutterHttp(url, method, headers: headers, body: body);
+      final response = await _pollFlutterHttp(url, method,
+          headers: headers, body: body);
+      _checkAccount(url, auth);
+      return response;
     }
 
     String headersJson = jsonEncode(headers);
@@ -41,6 +61,7 @@ class HttpService {
         header: headersJson);
 
     var resJson = await _pollForResponse(url.toString());
+    _checkAccount(url, auth);
     return _parseHttpResponse(resJson);
   }
 

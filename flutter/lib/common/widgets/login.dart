@@ -721,6 +721,7 @@ Future<bool?> _openLoginDialogOnce() async {
 }
 
 Future<bool?> _openLoginDialog() async {
+  final loginScope = accountScope;
   final hideAccountPasswordLogin =
       bind.mainGetBuildinOption(key: kOptionHideAccountPasswordLogin) == 'Y';
   var username =
@@ -776,17 +777,11 @@ Future<bool?> _openLoginDialog() async {
       close(false);
     }
 
-    handleLoginResponse(LoginResponse resp, bool storeIfAccessToken,
+    handleLoginResponse(LoginResponse resp, String scope,
         void Function([dynamic])? close) async {
       switch (resp.type) {
         case HttpType.kAuthResTypeToken:
           if (resp.access_token != null) {
-            if (storeIfAccessToken) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
-              await bind.mainSetLocalOption(
-                  key: 'user_info', value: jsonEncode(resp.user ?? {}));
-            }
             if (close != null) {
               close(true);
             }
@@ -807,7 +802,7 @@ Future<bool?> _openLoginDialog() async {
             if (isMobile) {
               if (close != null) close(null);
               verificationCodeDialog(
-                  resp.user, resp.secret, isEmailVerification);
+                  resp.user, resp.secret, isEmailVerification, scope);
             } else {
               setState(() => isInProgress = false);
               // Workaround for web, close the dialog first, then show the verification code dialog.
@@ -815,7 +810,7 @@ Future<bool?> _openLoginDialog() async {
               // Not sure why this happens.
               if (isWeb && close != null) close(null);
               final res = await verificationCodeDialog(
-                  resp.user, resp.secret, isEmailVerification);
+                  resp.user, resp.secret, isEmailVerification, scope);
               if (res == true) {
                 if (!isWeb && close != null) close(false);
                 return;
@@ -851,8 +846,8 @@ Future<bool?> _openLoginDialog() async {
             id: await bind.mainGetMyId(),
             uuid: await bind.mainGetUuid(),
             autoLogin: true,
-            type: HttpType.kAuthReqTypeAccount));
-        await handleLoginResponse(resp, true, close);
+            type: HttpType.kAuthReqTypeAccount), loginScope);
+        await handleLoginResponse(resp, loginScope, close);
       } on RequestException catch (err) {
         passwordMsg = translate(err.cause);
       } catch (err) {
@@ -922,23 +917,30 @@ Future<bool?> _openLoginDialog() async {
                       .map((e) => ConfigOP(op: e['name'], icon: e['icon']))
                       .toList(),
                   curOP: curOP,
-                  startAuth: oidcAuth.start,
+                  startAuth: (op) => loginScope == accountScope
+                      ? oidcAuth.start(op)
+                      : Future.value(false),
                   cancelAuth: oidcAuth.cancelCurrent,
                   canStartAuth: oidcAuth.canStart,
                   cbLogin: (Map<String, dynamic> authBody) async {
+                    if (loginScope != accountScope) {
+                      close(false);
+                      return;
+                    }
                     LoginResponse? resp;
                     try {
                       // access_token is already stored in the rust side.
                       resp =
                           gFFI.userModel.getLoginResponseFromAuthBody(authBody);
-                    } catch (e) {
-                      debugPrint(
-                          'Failed to parse oidc login body: "$authBody"');
+                    } catch (_) {
+                      debugPrint('Failed to validate OIDC login response');
+                      close(false);
+                      return;
                     }
                     close(true);
 
                     if (resp != null) {
-                      handleLoginResponse(resp, false, null);
+                      handleLoginResponse(resp, loginScope, null);
                     }
                   },
                 ),
@@ -1017,7 +1019,7 @@ Future<bool?> _openLoginDialog() async {
 }
 
 Future<bool?> verificationCodeDialog(
-    UserPayload? user, String? secret, bool isEmailVerification) async {
+    UserPayload? user, String? secret, bool isEmailVerification, String scope) async {
   var autoLogin = true;
   var isInProgress = false;
   String? errorText;
@@ -1037,13 +1039,11 @@ Future<bool?> verificationCodeDialog(
             id: await bind.mainGetMyId(),
             uuid: await bind.mainGetUuid(),
             autoLogin: autoLogin,
-            type: HttpType.kAuthReqTypeEmailCode));
+            type: HttpType.kAuthReqTypeEmailCode), scope);
 
         switch (resp.type) {
           case HttpType.kAuthResTypeToken:
             if (resp.access_token != null) {
-              await bind.mainSetLocalOption(
-                  key: 'access_token', value: resp.access_token!);
               close(true);
               return;
             }

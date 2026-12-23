@@ -844,6 +844,14 @@ impl Client {
         }
         log::info!("rendezvous server: {}", rendezvous_server);
         let mut socket = socket?;
+        // A reconnecting tunnel can retain a token across a server change.
+        let token = if !token.is_empty()
+            && !crate::ui_interface::account_token_matches(&rendezvous_server, &token)
+        {
+            String::new()
+        } else {
+            token
+        };
         let mut my_addr = socket.local_addr();
         let mut signed_id_pk = Vec::new();
         let mut relay_server = "".to_owned();
@@ -3796,7 +3804,7 @@ impl LoginConfigHandler {
         };
         let mut avatar = get_builtin_option(keys::OPTION_AVATAR);
         if avatar.is_empty() {
-            avatar = serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option(
+            avatar = serde_json::from_str::<serde_json::Value>(&crate::get_local_option(
                 "user_info",
             ))
             .ok()
@@ -3811,7 +3819,7 @@ impl LoginConfigHandler {
         let mut display_name = get_builtin_option(keys::OPTION_DISPLAY_NAME);
         if display_name.is_empty() {
             display_name =
-                serde_json::from_str::<serde_json::Value>(&LocalConfig::get_option("user_info"))
+                serde_json::from_str::<serde_json::Value>(&crate::get_local_option("user_info"))
                     .map(|x| {
                         x.get("display_name")
                             .and_then(|x| x.as_str())
@@ -4808,9 +4816,12 @@ pub async fn handle_hash(
 
 #[inline]
 fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
-    let access_token = LocalConfig::get_option("access_token");
+    let access_token = crate::get_local_option("access_token");
     let ab = config::Ab::load();
-    if !access_token.is_empty() && access_token == ab.access_token {
+    if !access_token.is_empty()
+        && access_token == ab.access_token
+        && ab.account_scope == crate::ui_interface::account_scope()
+    {
         let id = lc.read().unwrap().id.clone();
         if let Some(ab) = ab.ab_entries.iter().find(|a| a.personal()) {
             if let Some(p) = ab
@@ -5273,7 +5284,10 @@ pub async fn hc_connection(
     rendezvous_server: String,
     token: &str,
 ) -> Option<tokio::sync::mpsc::UnboundedSender<()>> {
-    if feedback == 0 || rendezvous_server.is_empty() || token.is_empty() {
+    if feedback == 0
+        || rendezvous_server.is_empty()
+        || !crate::ui_interface::account_token_matches(&rendezvous_server, token)
+    {
         return None;
     }
     let (tx, rx) = unbounded_channel::<()>();

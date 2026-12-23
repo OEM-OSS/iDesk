@@ -537,6 +537,9 @@ pub fn core_main() -> Option<CoreMainAction> {
                     #[cfg(all(target_os = "linux", feature = "drm"))]
                     let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
                     crate::ipc::set_option(&args[1], &args[2]);
+                    if matches!(args[1].as_str(), "api-server" | "custom-rendezvous-server") {
+                        crate::ui_interface::refresh_options();
+                    }
                     #[cfg(all(target_os = "linux", feature = "drm"))]
                     crate::ipc::sync_drm_capture_to_service_blocking(drm_capture_was_on);
                 }

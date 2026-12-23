@@ -2310,6 +2310,71 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
+    // Keep the issuer and credentials in the same write. Neither a partially
+    // updated login nor an unscoped token from an older build is usable.
+    fn account_matches(&self, scope: &str) -> bool {
+        !scope.is_empty()
+            && self.options.get("account-scope").map(String::as_str) == Some(scope)
+            && self
+                .options
+                .get("access_token")
+                .is_some_and(|s| !s.is_empty())
+    }
+
+    pub fn account_option(scope: &str, key: &str) -> String {
+        let config = LOCAL_CONFIG.read().unwrap();
+        if config.account_matches(scope) {
+            return config.options.get(key).cloned().unwrap_or_default();
+        }
+        String::new()
+    }
+
+    pub fn save_account(scope: String, token: String, user: String) {
+        if scope.is_empty() || token.is_empty() {
+            return;
+        }
+        let mut config = LOCAL_CONFIG.write().unwrap();
+        config.options.insert("account-scope".into(), scope);
+        config.options.insert("access_token".into(), token);
+        config.options.insert("user_info".into(), user);
+        config.store();
+    }
+
+    pub fn update_account_user(scope: &str, token: &str, user: String) {
+        let mut config = LOCAL_CONFIG.write().unwrap();
+        if config.account_matches(scope)
+            && config.options.get("access_token").map(String::as_str) == Some(token)
+            && config.options.get("user_info") != Some(&user)
+        {
+            config.options.insert("user_info".into(), user);
+            config.store();
+        }
+    }
+
+    pub fn clear_other_account(scope: &str) -> bool {
+        let mut config = LOCAL_CONFIG.write().unwrap();
+        let keys = ["access_token", "user_info", "account-scope"];
+        if config.account_matches(scope) || !keys.iter().any(|k| config.options.contains_key(*k)) {
+            return false;
+        }
+        // A long-lived window can still hold an older session after another
+        // process has signed in. Do not erase that login or unrelated settings.
+        let mut disk = Self::load();
+        let same = keys
+            .iter()
+            .all(|k| disk.options.get(*k) == config.options.get(*k));
+        for key in keys {
+            config.options.remove(key);
+            disk.options.remove(key);
+        }
+        if same {
+            disk.store();
+            Ab::remove();
+            Group::remove();
+        }
+        true
+    }
+
     fn load() -> LocalConfig {
         Config::load_::<LocalConfig>("_local")
     }
@@ -2696,6 +2761,8 @@ impl AbEntry {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct Ab {
+    #[serde(default, deserialize_with = "deserialize_string")]
+    pub account_scope: String,
     #[serde(
         default,
         deserialize_with = "deserialize_string",
@@ -2822,6 +2889,8 @@ pub struct DeviceGroup {
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct Group {
+    #[serde(default, deserialize_with = "deserialize_string")]
+    pub account_scope: String,
     #[serde(
         default,
         deserialize_with = "deserialize_string",
@@ -3099,6 +3168,20 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
+
+    #[test]
+    fn local_account_requires_a_matching_issuer_and_a_token() {
+        let mut cfg = LocalConfig::default();
+        cfg.options.insert("access_token".into(), "example".into());
+        // A legacy token cannot be attributed to the server of a new build.
+        assert!(!cfg.account_matches("server-a"));
+        cfg.options.insert("account-scope".into(), "server-a".into());
+        assert!(cfg.account_matches("server-a"));
+        assert!(!cfg.account_matches("server-b"));
+        assert!(!cfg.account_matches(""));
+        cfg.options.remove("access_token");
+        assert!(!cfg.account_matches("server-a"));
+    }
 
     #[test]
     fn rendezvous_cache_stays_within_the_current_server_list() {

@@ -554,6 +554,14 @@ Widget _keepScaleBuilder(BuildContext context, Widget? child) {
 }
 
 _registerEventHandler() {
+  if (!isWeb && (!isDesktop || desktopType == DesktopType.main)) {
+    platformFFI.registerEventHandler(
+        'account_invalidated', 'account_invalidated', (_) async {
+      if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {
+        await gFFI.userModel.clearLocalModels(clearDisk: false);
+      }
+    });
+  }
   if (isDesktop && desktopType != DesktopType.main) {
     platformFFI.registerEventHandler('theme', 'theme', (evt) async {
       String? dark = evt['dark'];

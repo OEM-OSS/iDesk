@@ -1238,6 +1238,7 @@ pub(crate) fn set_server_config(server: crate::custom_server::CustomServer) -> R
         let mut options = Config::get_options();
         replace_server_options(&mut options, server);
         crate::trusted_devices::config::set_options(options)?;
+        crate::ui_interface::reconcile_account();
         #[cfg(target_os = "android")]
         crate::rendezvous_mediator::RendezvousMediator::restart();
         test_rendezvous_server();
@@ -1354,6 +1355,13 @@ pub fn get_webrtc_enabled(server: &str) -> bool {
 }
 
 pub fn get_local_option(key: &str) -> String {
+    match key {
+        "account-scope" => return crate::ui_interface::account_scope(),
+        "access_token" | "user_info" => {
+            return LocalConfig::account_option(&crate::ui_interface::account_scope(), key);
+        }
+        _ => {}
+    }
     let v = LocalConfig::get_option(key);
     if v.is_empty()
         && (key == keys::OPTION_ENABLE_UDP_PUNCH
@@ -1486,7 +1494,12 @@ async fn tcp_proxy_request(
     headers: Vec<HeaderEntry>,
 ) -> ResultType<HttpProxyResponse> {
     let addr = get_tcp_proxy_addr();
-    let api = ui_get_api_server();
+    let (api, id) = crate::ui_interface::account_destination();
+    if !addr.eq_ignore_ascii_case(&id)
+        && headers.iter().any(|h| h.name.eq_ignore_ascii_case("Authorization"))
+    {
+        bail!("The configured account server has changed");
+    }
     if !api_proxy_allowed(&addr, &api) || !should_use_tcp_proxy_for_api_url(url, &api) {
         bail!("The API server changed or does not use this rendezvous proxy");
     }

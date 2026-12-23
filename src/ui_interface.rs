@@ -162,6 +162,7 @@ pub fn refresh_options() {
     {
         *OPTIONS.lock().unwrap() = Config::get_options();
     }
+    reconcile_account();
 }
 
 #[inline]
@@ -250,6 +251,29 @@ pub fn get_builtin_option(key: &str) -> String {
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
+    match key.as_str() {
+        "account-session" | "account-profile" => {
+            if let Ok((scope, token, user)) = serde_json::from_str::<(String, String, String)>(&value)
+            {
+                if scope == account_scope() {
+                    if key == "account-profile" {
+                        LocalConfig::update_account_user(&scope, &token, user);
+                    } else {
+                        LocalConfig::save_account(scope, token, user);
+                    }
+                }
+            }
+            return;
+        }
+        "access_token" => {
+            if value.is_empty() {
+                LocalConfig::clear_other_account("");
+            }
+            return;
+        }
+        "account-scope" | "user_info" => return,
+        _ => {}
+    }
     #[cfg(windows)]
     if key == keys::OPTION_ALLOW_UNICODE_INPUT {
         crate::keyboard::client::set_unicode_input_enabled(value == "Y");
@@ -427,6 +451,7 @@ pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()>
         if !crate::trusted_devices::config::changes_authentication(&m) {
             *OPTIONS.lock().unwrap() = m.clone();
             hbb_common::allow_err!(ipc::set_options(m));
+            reconcile_account();
             return Ok(());
         }
         ipc::set_options(m.clone())?;
@@ -434,6 +459,7 @@ pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()>
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     crate::trusted_devices::config::set_options(m)?;
+    reconcile_account();
     Ok(())
 }
 
@@ -506,6 +532,7 @@ pub fn set_option(key: String, value: String) {
         let _nat = crate::CheckTestNatType::new();
         Config::set_option(key, value);
     }
+    reconcile_account();
 }
 
 #[inline]
@@ -1142,12 +1169,74 @@ pub fn video_save_directory(root: bool) -> String {
     Default::default()
 }
 
-#[inline]
+// Read the two endpoints from one settings snapshot. A CLI or service
+// update may arrive between any two individual option reads.
+pub(crate) fn account_destination() -> (String, String) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    let options = OPTIONS.lock().unwrap();
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    let options = Config::get_options();
+    let api = options.get(OPTION_API_SERVER).cloned().unwrap_or_default();
+    let custom = options
+        .get(OPTION_CUSTOM_RENDEZVOUS_SERVER)
+        .cloned()
+        .unwrap_or_default();
+    drop(options);
+    resolve_account_destination(api, custom)
+}
+
+fn resolve_account_destination(api: String, custom: String) -> (String, String) {
+    let api = crate::get_api_server(api, custom.clone());
+    let host = crate::get_custom_rendezvous_server(custom);
+    let host = if host.is_empty() {
+        config::RENDEZVOUS_SERVERS[0]
+    } else {
+        &host
+    };
+    let host = hbb_common::socket_client::check_port(host, config::RENDEZVOUS_PORT);
+    (api, host.to_ascii_lowercase())
+}
+
 pub fn get_api_server() -> String {
-    crate::get_api_server(
-        get_option("api-server"),
-        get_option("custom-rendezvous-server"),
-    )
+    account_destination().0
+}
+
+fn scope_for(api: &str, id: &str) -> String {
+    if api.is_empty() {
+        return String::new();
+    }
+    serde_json::json!([api, id]).to_string()
+}
+
+pub(crate) fn account_scope() -> String {
+    let (api, id) = account_destination();
+    scope_for(&api, &id)
+}
+
+// The rendezvous socket is chosen by the service, which can switch
+// destinations before the UI receives its next options notification.
+pub(crate) fn account_token_matches(server: &str, token: &str) -> bool {
+    let (api, id) = account_destination();
+    !token.is_empty()
+        && !api.is_empty()
+        && id.eq_ignore_ascii_case(&hbb_common::socket_client::check_port(
+            server,
+            config::RENDEZVOUS_PORT,
+        ))
+        && LocalConfig::account_option(&scope_for(&api, &id), "access_token") == token
+}
+
+pub(crate) fn reconcile_account() {
+    if !LocalConfig::clear_other_account(&account_scope()) {
+        return;
+    }
+    #[cfg(feature = "flutter")]
+    {
+        let _ = crate::flutter::push_global_event(
+            crate::flutter::APP_TYPE_MAIN,
+            r#"{"name":"account_invalidated"}"#.to_owned(),
+        );
+    }
 }
 
 pub enum DeployResult {
@@ -1373,7 +1462,9 @@ fn check_connect_status(reconnect: bool) -> mpsc::UnboundedSender<ipc::Data> {
 
 #[cfg(feature = "flutter")]
 pub fn account_auth(op: String, id: String, uuid: String, remember_me: bool) {
-    account::OidcSession::account_auth(get_api_server(), op, id, uuid, remember_me);
+    let (api, host) = account_destination();
+    let scope = scope_for(&api, &host);
+    account::OidcSession::account_auth(api, scope, op, id, uuid, remember_me);
 }
 
 #[cfg(feature = "flutter")]
@@ -1459,7 +1550,15 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                 UI_STATUS.lock().unwrap().mouse_time = v;
                             }
                             Ok(Some(ipc::Data::Options(Some(v)))) => {
-                                *OPTIONS.lock().unwrap() = v;
+                                let changed = {
+                                    let mut options = OPTIONS.lock().unwrap();
+                                    let changed = *options != v;
+                                    *options = v;
+                                    changed
+                                };
+                                if changed || !option_synced() {
+                                    reconcile_account();
+                                }
                                 *OPTION_SYNCED.lock().unwrap() = true;
                             }
                             Ok(Some(ipc::Data::Config((name, Some(value))))) => {
@@ -1670,6 +1769,21 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::validate_windows_service_video_save_directory;
+
+    #[test]
+    fn account_scope_follows_the_effective_api_and_id_server() {
+        let scope = |api: &str, custom: &str| {
+            let (api, id) = super::resolve_account_destination(api.into(), custom.into());
+            super::scope_for(&api, &id)
+        };
+        let original = scope("https://api.invalid", "id.invalid");
+        assert_eq!(original, scope("https://api.invalid/", "ID.INVALID:21116"));
+        assert_ne!(original, scope("https://other.invalid", "id.invalid"));
+        assert_ne!(original, scope("https://api.invalid", "id.invalid:31116"));
+        assert_ne!(original, scope("https://api.invalid", "other.invalid"));
+        assert_ne!(scope("", "first.invalid"), scope("", "second.invalid"));
+        assert!(super::scope_for("", "id.invalid").is_empty());
+    }
 
     #[test]
     fn deployment_rejects_a_requested_id_before_authentication() {

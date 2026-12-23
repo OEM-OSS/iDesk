@@ -56,6 +56,7 @@ class UserModel {
     networkErrorFromServer.value = false;
     final token = bind.mainGetLocalOption(key: 'access_token');
     if (token == '') {
+      if (isLogin) await clearLocalModels(clearDisk: false);
       await updateOtherModels();
       return;
     }
@@ -65,7 +66,9 @@ class UserModel {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
     };
-    if (refreshingUser) return;
+    if (refreshingUser || token != bind.mainGetLocalOption(key: 'access_token')) {
+      return;
+    }
     try {
       refreshingUser = true;
       final http.Response response;
@@ -77,10 +80,11 @@ class UserModel {
             },
             body: json.encode(body));
       } catch (e) {
+        if (token != bind.mainGetLocalOption(key: 'access_token')) return;
         networkError.value = e.toString();
         rethrow;
       }
-      refreshingUser = false;
+      if (token != bind.mainGetLocalOption(key: 'access_token')) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
         reset(resetOther: status == 401);
@@ -97,7 +101,7 @@ class UserModel {
       }
 
       final user = UserPayload.fromJson(data);
-      _parseAndUpdateUser(user);
+      _parseAndUpdateUser(user, refreshToken: token);
     } catch (e) {
       debugPrint('Failed to refreshCurrentUser: $e');
       // Surface failures in the address book / group tabs, which offer a
@@ -138,24 +142,37 @@ class UserModel {
   Future<void> reset({bool resetOther = false}) async {
     await bind.mainSetLocalOption(key: 'access_token', value: '');
     await bind.mainSetLocalOption(key: 'user_info', value: '');
-    if (resetOther) {
-      await gFFI.abModel.reset();
-      await gFFI.groupModel.reset();
-    }
+    await clearLocalModels(resetOther: resetOther);
+  }
+
+  Future<void> clearLocalModels({bool resetOther = true, bool clearDisk = true}) async {
     userName.value = '';
     displayName.value = '';
     avatar.value = '';
+    isAdmin.value = false;
+    networkError.value = '';
+    networkErrorFromServer.value = false;
+    if (resetOther) {
+      await Future.wait([
+        gFFI.abModel.reset(clearDisk: clearDisk),
+        gFFI.groupModel.reset(clearDisk: clearDisk),
+      ]);
+    }
   }
 
-  _parseAndUpdateUser(UserPayload user) {
+  _parseAndUpdateUser(UserPayload user, {String? refreshToken}) {
     userName.value = user.name;
     displayName.value = user.displayName;
     avatar.value = user.avatar;
     isAdmin.value = user.isAdmin;
-    bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
     if (isWeb) {
+      bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
       // ugly here, tmp solution
       bind.mainSetLocalOption(key: 'verifier', value: user.verifier ?? '');
+    } else if (refreshToken != null) {
+      bind.mainSetLocalOption(
+          key: 'account-profile',
+          value: jsonEncode([accountScope, refreshToken, jsonEncode(user)]));
     }
   }
 
@@ -190,8 +207,11 @@ class UserModel {
   }
 
   /// throw [RequestException]
-  Future<LoginResponse> login(LoginRequest loginRequest) async {
+  Future<LoginResponse> login(LoginRequest loginRequest, String scope) async {
     final url = await bind.mainGetApiServer();
+    if (!isWeb && (scope.isEmpty || scope != accountScope)) {
+      throw RequestException(0, 'Invalid server configuration');
+    }
     final resp = await http.post(Uri.parse('$url/api/login'),
         body: jsonEncode(loginRequest.toJson()));
 
@@ -213,7 +233,27 @@ class UserModel {
       throw RequestException(0, body['error']);
     }
 
-    return getLoginResponseFromAuthBody(body);
+    if (scope != accountScope) {
+      throw RequestException(0, 'Invalid server configuration');
+    }
+    final response = LoginResponse.fromJson(body);
+    final token = response.access_token;
+    if (response.type == HttpType.kAuthResTypeToken && token != null) {
+      final user = jsonEncode(response.user ?? {});
+      if (isWeb) {
+        await bind.mainSetLocalOption(key: 'access_token', value: token);
+        await bind.mainSetLocalOption(key: 'user_info', value: user);
+      } else {
+        await bind.mainSetLocalOption(
+            key: 'account-session', value: jsonEncode([scope, token, user]));
+        if (scope != accountScope ||
+            bind.mainGetLocalOption(key: 'access_token') != token) {
+          throw RequestException(0, 'Invalid server configuration');
+        }
+      }
+      if (response.user != null) _parseAndUpdateUser(response.user!);
+    }
+    return response;
   }
 
   LoginResponse getLoginResponseFromAuthBody(Map<String, dynamic> body) {
@@ -227,6 +267,10 @@ class UserModel {
 
     final isLogInDone = loginResponse.type == HttpType.kAuthResTypeToken &&
         loginResponse.access_token != null;
+    if (isLogInDone && !isWeb &&
+        bind.mainGetLocalOption(key: 'access_token') != loginResponse.access_token) {
+      throw RequestException(0, 'Invalid server configuration');
+    }
     if (isLogInDone && loginResponse.user != null) {
       _parseAndUpdateUser(loginResponse.user!);
     }

@@ -69,6 +69,7 @@ class AbModel {
   var _syncFromRecentLock = false;
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
+  int _sessionRevision = 0;
   var _pulledOnce = false;
   var listInitialized = false;
   var _maxPeerOneAb = 0;
@@ -95,14 +96,19 @@ class AbModel {
     }
   }
 
-  reset() async {
+  Future<void> reset({bool clearDisk = true}) async {
     print("reset ab model");
+    _sessionRevision++;
+    _pulling = false;
+    _personalAbGuid = null;
+    _maxPeerOneAb = 0;
+    legacyMode.value = false;
     addressbooks.clear();
     _currentName.value = '';
     _listPullError.value = '';
     _pulledOnce = false;
-    await bind.mainClearAb();
     listInitialized = false;
+    if (clearDisk) await bind.mainClearAb();
   }
 
   void clearPullErrors() {
@@ -127,20 +133,23 @@ class AbModel {
       return;
     }
     _pulling = true;
+    final revision = _sessionRevision;
     if (!quiet) {
       _listPullError.value = '';
       current.pullError.value = '';
     }
     try {
-      await _pullAb(force: force, quiet: quiet);
+      await _pullAb(force: force, quiet: quiet, revision: revision);
+      if (revision != _sessionRevision) return;
       _refreshTab();
     } catch (_) {}
+    if (revision != _sessionRevision) return;
     _pulling = false;
     _pulledOnce = true;
   }
 
   Future<void> _pullAb(
-      {required ForcePullAb? force, required bool quiet}) async {
+      {required ForcePullAb? force, required bool quiet, required int revision}) async {
     if (force == null && listInitialized && current.initialized) return;
     debugPrint("pullAb, force: $force, quiet: $quiet");
     if (!listInitialized || force == ForcePullAb.listAndCurrent) {
@@ -151,9 +160,11 @@ class AbModel {
         if (!await _getPersonalAbGuid(quiet: quiet)) {
           return;
         }
+        if (revision != _sessionRevision) return;
         legacyMode.value = _personalAbGuid == null;
         if (!legacyMode.value && _maxPeerOneAb == 0) {
           await _getAbSettings(quiet: quiet);
+          if (revision != _sessionRevision) return;
         }
         if (_personalAbGuid != null) {
           debugPrint("pull ab list");
@@ -162,6 +173,7 @@ class AbModel {
               gFFI.userModel.userName.value, null, ShareRule.read.value, null));
           // get all address book name
           await _getSharedAbProfiles(abProfiles, quiet: quiet);
+          if (revision != _sessionRevision) return;
           addressbooks.removeWhere((key, value) =>
               abProfiles.firstWhereOrNull((e) => e.name == key) == null);
           for (int i = 0; i < abProfiles.length; i++) {
@@ -192,6 +204,7 @@ class AbModel {
         }
         // pull current address book
         await current.pullAb(quiet: quiet);
+        if (revision != _sessionRevision) return;
         // try initialize personal address book
         if (!current.isPersonal()) {
           final personalAb = addressbooks[_personalAddressBookName];
@@ -200,6 +213,7 @@ class AbModel {
           }
         }
       } catch (e) {
+        if (revision != _sessionRevision) return;
         debugPrint("pull ab list error: $e");
         _setListPullError(e, quiet: quiet);
       }
@@ -211,6 +225,7 @@ class AbModel {
         debugPrint("pull current Ab error: $e");
       }
     }
+    if (revision != _sessionRevision) return;
     _callbackPeerUpdate();
     if (listInitialized && current.initialized) {
       _saveCache();
@@ -603,9 +618,12 @@ class AbModel {
 // #region cache
   _saveCache() {
     try {
+      final token = bind.mainGetLocalOption(key: 'access_token');
+      if (token.isEmpty) return;
       var ab_entries = _serializeCache();
       Map<String, dynamic> m = <String, dynamic>{
-        "access_token": bind.mainGetLocalOption(key: 'access_token'),
+        "access_token": token,
+        "account_scope": accountScope,
         "ab_entries": ab_entries,
       };
       bind.mainSaveAb(json: jsonEncode(m));
@@ -647,7 +665,10 @@ class AbModel {
       final cache = await bind.mainLoadAb();
       if (currentAbLoading.value) return;
       final data = jsonDecode(cache);
-      if (data == null || data['access_token'] != access_token) return;
+      if (data == null ||
+          data['access_token'] != access_token ||
+          access_token != bind.mainGetLocalOption(key: 'access_token') ||
+          (!isWeb && data['account_scope'] != accountScope)) return;
       _deserializeCache(data);
       legacyMode.value = addressbooks.containsKey(_legacyAddressBookName);
       trySetCurrentToLast();
@@ -658,7 +679,7 @@ class AbModel {
 
   _deserializeCache(dynamic data) {
     if (data == null) return;
-    reset();
+    reset(clearDisk: false);
     final abEntries = data['ab_entries'];
     if (abEntries is List) {
       for (var i = 0; i < abEntries.length; i++) {

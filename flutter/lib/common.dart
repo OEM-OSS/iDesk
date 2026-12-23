@@ -2775,6 +2775,10 @@ connect(BuildContext context, String id,
   }
 }
 
+// Native Rust resolves both endpoints from one settings snapshot.
+String get accountScope =>
+    isWeb ? '' : bind.mainGetLocalOption(key: 'account-scope');
+
 Map<String, String> getHttpHeaders() {
   return {
     'Authorization': 'Bearer ${bind.mainGetLocalOption(key: 'access_token')}'
