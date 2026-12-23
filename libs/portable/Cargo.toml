@@ -27,7 +27,7 @@ windows = { version = "0.61", features = [
 native-windows-gui = {version = "1.0", default-features = false, features = ["animation-timer", "image-decoder"]}
 
 [package.metadata.winres]
-LegalCopyright = "iDesk contributors. Based on RustDesk. Original software Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved."
+LegalCopyright = "iDesk contributors"
 ProductName = "iDesk"
 OriginalFilename = "idesk.exe"
 FileDescription = "iDesk Remote Desktop"

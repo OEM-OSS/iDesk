@@ -1,0 +1,5 @@
+iDesk is a modified version of RustDesk.
+Original software Copyright © 2026 Purslane Tech Pte. Ltd. All rights reserved.
+© Purslane Tech Pte. Ltd. and RustDesk contributors.
+
+See AGPL-3.0.txt for the license terms.

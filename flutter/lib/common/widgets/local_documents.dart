@@ -1,5 +1,4 @@
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:idesk/common.dart';
 import 'package:idesk/consts.dart';
 import 'package:idesk/models/platform_model.dart';
@@ -7,17 +6,13 @@ import 'package:idesk/models/platform_model.dart';
 enum IDeskDocument {
   server('ID/Relay Server'),
   mac('macOS'),
-  linux('Wayland'),
-  privacy('Privacy Statement');
+  linux('Wayland');
 
   const IDeskDocument(this.title);
   final String title;
 
-  Future<String> _read(bool chinese) async {
+  String _read(bool chinese) {
     switch (this) {
-      case IDeskDocument.privacy:
-        return rootBundle.loadString(
-            chinese ? 'assets/privacy_zh.txt' : 'assets/privacy_en.txt');
       case IDeskDocument.server:
         return chinese
             ? '在“设置”中打开“ID/中继服务器”。按管理员提供的信息填写 ID 服务器、中继服务器、API 地址和服务器公钥。请使用 HTTPS 访问 API，并在保存前核对公钥。切勿填写服务器私钥。\n\n'
@@ -61,17 +56,7 @@ enum IDeskDocument {
     (dialogManager ?? gFFI.dialogManager).show((setState, close, context) {
       return CustomAlertDialog(
         title: Text(translate(title)),
-        content: FutureBuilder<String>(
-          future: text,
-          builder: (context, snapshot) {
-            if (snapshot.hasError) {
-              return Text(chinese ? '无法读取本地文档。' : 'Cannot read this document.');
-            }
-            if (!snapshot.hasData) return const LinearProgressIndicator();
-            return SelectableText(snapshot.data!,
-                style: const TextStyle(height: 1.5));
-          },
-        ),
+        content: SelectableText(text, style: const TextStyle(height: 1.5)),
         actions: [dialogButton('Close', onPressed: close)],
         onCancel: close,
       );

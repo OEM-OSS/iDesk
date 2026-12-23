@@ -6,9 +6,6 @@ import 'package:get/get.dart';
 
 export 'common/widgets/keyboard_shortcuts/shortcut_constants.dart';
 
-const kIDeskAttribution = 'iDesk · Based on RustDesk';
-const kIDeskCopyright = '© Purslane Tech Pte. Ltd. and RustDesk contributors';
-
 const int kMaxVirtualDisplayCount = 4;
 const int kAllVirtualDisplay = -1;
 

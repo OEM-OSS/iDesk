@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
-import 'package:idesk/common/widgets/local_documents.dart';
 import 'package:idesk/common/widgets/setting_widgets.dart';
 import 'package:idesk/desktop/pages/desktop_setting_page.dart';
 import 'package:get/get.dart';
@@ -1054,7 +1053,7 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
             tiles: enhancementsTiles,
           ),
         SettingsSection(
-          title: Text(translate("About")),
+          title: Text(translate("About iDesk")),
           tiles: [
             SettingsTile(
                 title: Text('${translate('Version')}: $version'),
@@ -1083,16 +1082,6 @@ class _SettingsState extends State<SettingsPage> with WidgetsBindingObserver {
                   child: Text(_myId),
                 ),
                 leading: Icon(Icons.perm_identity)),
-            SettingsTile(
-              title: Text(translate("Privacy Statement")),
-              onPressed: (context) => IDeskDocument.privacy.show(),
-              leading: Icon(Icons.privacy_tip),
-            ),
-            SettingsTile(
-              title: const Text(kIDeskAttribution),
-              description: const Text(kIDeskCopyright),
-              leading: const Icon(Icons.copyright),
-            ),
           ],
         ),
       ],
@@ -1199,16 +1188,7 @@ void showAbout(OverlayDialogManager dialogManager) {
   dialogManager.show((setState, close, context) {
     return CustomAlertDialog(
       title: Text(translate('About iDesk')),
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text('${translate('Version')}: $version'),
-          const SizedBox(height: 12),
-          const Text(kIDeskAttribution),
-          const Text(kIDeskCopyright),
-        ],
-      ),
+      content: Text('${translate('Version')}: $version'),
       actions: [dialogButton('Close', onPressed: close)],
       onCancel: close,
     );

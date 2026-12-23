@@ -8,7 +8,6 @@ import 'package:flutter/services.dart';
 import 'package:idesk/common.dart';
 import 'package:idesk/common/widgets/audio_input.dart';
 import 'package:idesk/common/widgets/setting_widgets.dart';
-import 'package:idesk/common/widgets/local_documents.dart';
 import 'package:idesk/consts.dart';
 import 'package:idesk/desktop/pages/desktop_home_page.dart';
 import 'package:idesk/common/widgets/keyboard_shortcuts/page_body.dart';
@@ -2627,7 +2626,6 @@ class _AboutState extends State<_About> {
       final buildDate = data['buildDate'].toString();
       final fingerprint = data['fingerprint'].toString();
       final myId = data['myId'].toString();
-      const linkStyle = TextStyle(decoration: TextDecoration.underline);
       final scrollController = ScrollController();
       return SingleChildScrollView(
         controller: scrollController,
@@ -2651,12 +2649,6 @@ class _AboutState extends State<_About> {
               SelectionArea(
                   child: Text('${translate('ID')}: $myId')
                       .marginSymmetric(vertical: 4.0)),
-              InkWell(
-                  onTap: () => IDeskDocument.privacy.show(),
-                  child: Text(
-                    translate('Privacy Statement'),
-                    style: linkStyle,
-                  ).marginSymmetric(vertical: 4.0)),
               Container(
                 decoration: const BoxDecoration(color: Color(0xFF2c8cff)),
                 padding:
@@ -2669,13 +2661,11 @@ class _AboutState extends State<_About> {
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
                           const Text(
-                            kIDeskAttribution,
+                            'iDesk',
                             style: TextStyle(
                                 fontWeight: FontWeight.w800,
                                 color: Colors.white),
                           ),
-                          const Text(kIDeskCopyright,
-                              style: TextStyle(color: Colors.white)),
                           if (license.isNotEmpty)
                             Text(license,
                                 style: const TextStyle(color: Colors.white)),

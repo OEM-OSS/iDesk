@@ -597,18 +597,10 @@ class MyIdMenu: Reactor.Component {
     function showAbout() {
         var name = handler.get_app_name();
         msgbox("custom-nocancel-nook-hasclose", translate("About") + " " + name, "<div style='line-height: 2em'> \
-            <div>Version: " + handler.get_version() + " \
-            <div>Fingerprint: " + handler.get_fingerprint() + " \
-            <div .link .custom-event id='privacy'>" + translate("Privacy Statement") + "</div> \
-            <div style='background: #2c8cff; color: white; padding: 1em; margin-top: 1em;'>iDesk · Based on RustDesk\
-            <br />Original software &copy; 2026 Purslane Tech Pte. Ltd. and RustDesk contributors." + handler.get_license() + " \
-            </div>\
-        </div>", "", function(el) {
-            if (el && el.attributes && el.attributes["id"] == "privacy") {
-                msgbox("custom-nocancel", translate("Privacy Statement"),
-                    "Only share access with people you trust. The configured servers receive device identifiers and network information. Depending on your permissions, the other person may see your screen, control input, transfer files or record your session. Disconnect and revoke permissions to end access.");
-            }
-        }, 400, get_msgbox_width());
+            <div>Version: " + handler.get_version() + "</div> \
+            <div>Fingerprint: " + handler.get_fingerprint() + "</div> \
+            <div style='background: #2c8cff; color: white; padding: 1em; margin-top: 1em;'>iDesk" + handler.get_license() + "</div>\
+        </div>", "", null, 400, get_msgbox_width());
     }
 
     event click $(menu#config-options>li) (_, me) {
