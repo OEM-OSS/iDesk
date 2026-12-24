@@ -109,11 +109,7 @@ pub(crate) mod keyboard;
 mod verified_update;
 mod msi_registry;
 pub(crate) use acl::current_process_user_sid_string;
-pub use acl::{
-    set_path_permission, set_path_permission_for_portable_service_shmem_dir,
-    set_path_permission_for_portable_service_shmem_file,
-    validate_path_for_portable_service_shmem_dir,
-};
+pub use acl::set_path_permission;
 use installer_handoff::{run_cmds, InstallCommands};
 use installer_shell::{
     escape_nested_cmd_ampersands, get_system_executable, shortcut_bytes, staged_shortcut_commands,
@@ -2146,9 +2142,15 @@ fn write_vbs(cmds: String, tip: &str) -> ResultType<PathBuf> {
         .open(&tmp)?;
     let cmds = cmds.replace("\r\n", "\n").replace('\n', "\r\n");
     let mut utf16: Vec<u16> = cmds.encode_utf16().collect();
-    file.write_all(UTF16LE_BOM)?;
-    file.write_all(to_le(&mut utf16))?;
-    file.sync_all()?;
+    if let Err(err) = file
+        .write_all(UTF16LE_BOM)
+        .and_then(|_| file.write_all(to_le(&mut utf16)))
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        allow_err!(fs::remove_file(&tmp));
+        return Err(err.into());
+    }
     Ok(tmp)
 }
 
@@ -2488,6 +2490,7 @@ pub fn create_shortcut(id: &str) -> ResultType<()> {
     // https://github.com/rustdesk/hbb_common/blob/8b0e25867375ba9e6bff548acf44fe6d6ffa7c0e/src/config.rs#L1384
     let filename = id.replace(':', "_");
     let shortcut_icon_location = get_shortcut_icon_location("", &exe);
+    let cscript = get_system_executable("cscript.exe")?;
     let shortcut = write_vbs(
         format!(
             "
@@ -2503,15 +2506,13 @@ oLink.Save
         "
         ),
         "connect_shortcut",
-    )?
-    .to_str()
-    .unwrap_or("")
-    .to_owned();
-    std::process::Command::new(get_system_executable("cscript.exe")?)
+    )?;
+    let result = std::process::Command::new(cscript)
         .arg(&shortcut)
         .creation_flags(CREATE_NO_WINDOW)
-        .output()?;
-    allow_err!(std::fs::remove_file(shortcut));
+        .output();
+    allow_err!(fs::remove_file(shortcut));
+    result?;
     Ok(())
 }
 

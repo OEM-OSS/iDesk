@@ -98,7 +98,7 @@ BOOL InstallUpdate(LPCWSTR fullInfPath, PBOOL rebootRequired)
             }
             if (g_printMsg)
             {
-                printf(g_lastMsg);
+                printf("%s", g_lastMsg);
             }
             return FALSE;
         }
@@ -129,7 +129,7 @@ BOOL Uninstall(LPCWSTR fullInfPath, PBOOL rebootRequired)
             }
             if (g_printMsg)
             {
-                printf(g_lastMsg);
+                printf("%s", g_lastMsg);
             }
             return FALSE;
         }
@@ -159,7 +159,7 @@ BOOL IsDeviceCreated(PBOOL created)
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         return FALSE;
     }
@@ -197,7 +197,7 @@ BOOL IsDeviceCreated(PBOOL created)
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         ret = FALSE;
         break;
@@ -245,7 +245,7 @@ BOOL DeviceCreateWithLifetime(SW_DEVICE_LIFETIME *lifetime, PHSWDEVICE hSwDevice
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
 
         return FALSE;
@@ -290,7 +290,7 @@ BOOL DeviceCreateWithLifetime(SW_DEVICE_LIFETIME *lifetime, PHSWDEVICE hSwDevice
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
 
         return FALSE;
@@ -327,7 +327,7 @@ BOOL DeviceCreateWithLifetime(SW_DEVICE_LIFETIME *lifetime, PHSWDEVICE hSwDevice
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         return FALSE;
     }
@@ -398,7 +398,7 @@ BOOL MonitorPlugIn(UINT index, UINT edid, INT retries)
         SetLastMsg("Failed MonitorPlugIn invalid tries %d\n", retries);
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         return FALSE;
     }
@@ -434,7 +434,7 @@ BOOL MonitorPlugIn(UINT index, UINT edid, INT retries)
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         ret = FALSE;
     }
@@ -468,7 +468,7 @@ BOOL MonitorPlugIn(UINT index, UINT edid, INT retries)
             }
             if (g_printMsg)
             {
-                printf(g_lastMsg);
+                printf("%s", g_lastMsg);
             }
         }
     }
@@ -510,7 +510,7 @@ BOOL MonitorPlugOut(UINT index)
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         ret = FALSE;
     }
@@ -542,7 +542,7 @@ BOOL MonitorModesUpdate(UINT index, UINT modeCount, PMonitorMode modes)
         SetLastMsg("Failed MonitorModesUpdate CtlMonitorModes malloc\n");
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         return FALSE;
     }
@@ -574,7 +574,7 @@ BOOL MonitorModesUpdate(UINT index, UINT modeCount, PMonitorMode modes)
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         ret = FALSE;
     }
@@ -647,7 +647,7 @@ GetDevicePath(
         SetLastMsg("Failed GetDevicePath 0x%x, retrieving device interface list size.\n", cr);
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
 
         goto clean0;
@@ -659,7 +659,7 @@ GetDevicePath(
         SetLastMsg("Error: GetDevicePath No active device interfaces found. Is the sample driver loaded?\n");
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         bRet = FALSE;
         goto clean0;
@@ -671,7 +671,7 @@ GetDevicePath(
         SetLastMsg("Error GetDevicePath allocating memory for device interface list.\n");
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         bRet = FALSE;
         goto clean0;
@@ -692,7 +692,7 @@ GetDevicePath(
             SetLastMsg("Error GetDevicePath 0x%x retrieving device interface list.\n", cr);
             if (g_printMsg)
             {
-                printf(g_lastMsg);
+                printf("%s", g_lastMsg);
             }
             goto clean0;
         }
@@ -722,7 +722,7 @@ GetDevicePath(
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         bRet = FALSE;
         goto clean0;
@@ -774,7 +774,7 @@ BOOLEAN GetDevicePath2(
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         return FALSE;
     }
@@ -796,7 +796,7 @@ BOOLEAN GetDevicePath2(
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         goto Clean0;
     }
@@ -824,7 +824,7 @@ BOOLEAN GetDevicePath2(
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         goto Clean0;
     }
@@ -852,7 +852,7 @@ BOOLEAN GetDevicePath2(
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         goto Clean0;
     }
@@ -874,7 +874,7 @@ BOOLEAN GetDevicePath2(
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         goto Clean1;
     }
@@ -890,7 +890,7 @@ BOOLEAN GetDevicePath2(
         }
         if (g_printMsg)
         {
-            printf(g_lastMsg);
+            printf("%s", g_lastMsg);
         }
         status = FALSE;
         goto Clean1;
@@ -929,7 +929,7 @@ HANDLE DeviceOpenHandle()
             SetLastMsg("DeviceOpenHandle GetDevicePath got empty device path\n");
             if (g_printMsg)
             {
-                printf(g_lastMsg);
+                printf("%s", g_lastMsg);
             }
             break;
         }
@@ -956,7 +956,7 @@ HANDLE DeviceOpenHandle()
             }
             if (g_printMsg)
             {
-                printf(g_lastMsg);
+                printf("%s", g_lastMsg);
             }
         }
     } while (0);

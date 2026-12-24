@@ -162,6 +162,8 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     pub async fn io_loop(&mut self, key: &str, token: &str, round: u32) {
+        // Reconnect reuses this session. Desktop hosts may announce only a denial.
+        *self.handler.server_keyboard_enabled.write().unwrap() = true;
         #[cfg(target_os = "windows")]
         let _file_clip_context_holder = {
             // `is_port_forward()` will not reach here, but we still check it for clarity.
@@ -1503,8 +1505,17 @@ impl<T: InvokeUiSession> Remote<T> {
         if !self.peer_info.is_support_virtual_display() {
             return;
         }
-        let lc = self.handler.lc.read().unwrap();
-        let displays = lc.get_option("virtual-display");
+        // Keep the saved layout for a later connection with keyboard permission.
+        if !*self.handler.server_keyboard_enabled.read().unwrap() {
+            return;
+        }
+        let displays = {
+            let lc = self.handler.lc.read().unwrap();
+            if lc.view_only.v {
+                return;
+            }
+            lc.get_option("virtual-display")
+        };
         for d in displays.split(',') {
             if let Ok(index) = d.parse::<i32>() {
                 let mut misc = Misc::new();

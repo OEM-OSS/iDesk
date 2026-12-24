@@ -496,13 +496,96 @@ fn run_window_focus(sp: EmptyExtraFieldService, state: &mut StateWindowFocus) ->
 enum KeysDown {
     RdevKey(RawKey),
     EnigoKey(u64),
+    #[cfg(target_os = "linux")]
+    WaylandRaw(u16),
+}
+
+// A lost key-up belongs to its connection. Only lift a key once its last
+// holder has gone away. Owner zero is reserved for local, non-session input.
+#[derive(Default)]
+struct HeldKeys {
+    owners: HashMap<KeysDown, HashMap<i32, Instant>>,
+}
+
+impl HeldKeys {
+    fn update(&mut self, key: KeysDown, owner: i32, down: bool) -> bool {
+        if down {
+            self.owners
+                .entry(key)
+                .or_default()
+                .insert(owner, Instant::now());
+        } else if let Some(owners) = self.owners.get_mut(&key) {
+            owners.remove(&owner);
+            if !owners.is_empty() {
+                return false;
+            }
+            self.owners.remove(&key);
+        }
+        true
+    }
+
+    fn take_released(&mut self, release: impl Fn(i32, Instant) -> bool) -> Vec<KeysDown> {
+        let mut released = Vec::new();
+        self.owners.retain(|key, owners| {
+            owners.retain(|id, since| !release(*id, *since));
+            if owners.is_empty() {
+                released.push(*key);
+            }
+            !owners.is_empty()
+        });
+        released
+    }
+}
+
+#[cfg(test)]
+mod held_key_tests {
+    use super::{HeldKeys, KeysDown};
+
+    #[test]
+    fn disconnect_releases_only_keys_with_no_other_holder() {
+        let mut keys = HeldKeys::default();
+        let shared = KeysDown::EnigoKey(1);
+        let single = KeysDown::EnigoKey(2);
+        assert!(keys.update(shared, 10, true));
+        assert!(keys.update(shared, 20, true));
+        assert!(keys.update(single, 10, true));
+        assert!(keys.update(single, 10, true)); // auto-repeat
+        assert!(keys.take_released(|id, _| id == 30).is_empty());
+        assert!(keys.take_released(|id, _| id == 10) == [single]);
+        assert!(keys.take_released(|id, _| id == 10).is_empty());
+        assert!(keys.take_released(|id, _| id == 20) == [shared]);
+    }
+
+    #[test]
+    fn ordinary_key_up_respects_other_holders() {
+        let mut keys = HeldKeys::default();
+        let key = KeysDown::EnigoKey(1);
+        assert!(keys.update(key, 10, true));
+        assert!(keys.update(key, 20, true));
+        assert!(!keys.update(key, 10, false));
+        assert!(!keys.update(key, 30, false));
+        assert!(keys.update(key, 20, false));
+        assert!(keys.take_released(|_, _| true).is_empty());
+    }
+
+    #[test]
+    fn expiring_one_holder_preserves_local_input_until_shutdown() {
+        let mut keys = HeldKeys::default();
+        let key = KeysDown::EnigoKey(1);
+        assert!(keys.update(key, 10, true));
+        assert!(keys.update(key, 0, true));
+        assert!(keys.take_released(|id, _| id == 10).is_empty());
+        assert!(keys.take_released(|_, _| true) == [key]);
+    }
 }
 
 lazy_static::lazy_static! {
     static ref ENIGO: Arc<Mutex<Enigo>> = {
         Arc::new(Mutex::new(Enigo::new()))
     };
-    static ref KEYS_DOWN: Arc<Mutex<HashMap<KeysDown, Instant>>> = Default::default();
+    static ref KEYS_DOWN: Mutex<HeldKeys> = Default::default();
+    // Serialize changes and OS injection without holding KEYS_DOWN across calls to Enigo.
+    static ref KEY_EVENTS: Mutex<()> = Mutex::new(());
     static ref LATEST_PEER_INPUT_CURSOR: Arc<Mutex<Input>> = Default::default();
     static ref LATEST_SYS_CURSOR_POS: Arc<Mutex<(Option<Instant>, (i32, i32))>> = Arc::new(Mutex::new((None, (INVALID_CURSOR_POS, INVALID_CURSOR_POS))));
     // Track connections that are currently using relative mouse movement.
@@ -1001,38 +1084,52 @@ pub fn release_device_modifiers() {
 
 #[inline]
 fn release_record_key(record_key: KeysDown) {
-    let func = move || match record_key {
+    match record_key {
         KeysDown::RdevKey(raw_key) => {
             simulate_(&EventType::KeyRelease(RdevKey::RawKey(raw_key)));
         }
         KeysDown::EnigoKey(key) => {
             if let Some(key) = record_key_to_key(key) {
                 ENIGO.lock().unwrap().key_up(key);
-                log::debug!("Fixed {:?} timeout", key);
             }
         }
-    };
-
-    #[cfg(target_os = "macos")]
-    QUEUE.exec_async(func);
-    #[cfg(not(target_os = "macos"))]
-    func();
+        #[cfg(target_os = "linux")]
+        KeysDown::WaylandRaw(code) => ENIGO.lock().unwrap().key_up(Key::Raw(code)),
+    }
 }
 
-fn fix_key_down_timeout(force: bool) {
-    let key_down = KEYS_DOWN.lock().unwrap();
-    if key_down.is_empty() {
-        return;
-    }
-    let cloned = (*key_down).clone();
-    drop(key_down);
-
-    for (record_key, time) in cloned.into_iter() {
-        if force || time.elapsed().as_millis() >= 360_000 {
-            record_pressed_key(record_key, false);
-            release_record_key(record_key);
+fn release_held_keys(release: impl Fn(i32, Instant) -> bool + Send + 'static) {
+    let sweep = move || {
+        let _guard = KEY_EVENTS.lock().unwrap();
+        let released = KEYS_DOWN.lock().unwrap().take_released(release);
+        for key in released {
+            release_record_key(key);
         }
+    };
+    // Queue the sweep itself behind earlier key-downs on the GUI thread.
+    #[cfg(target_os = "macos")]
+    QUEUE.exec_async(sweep);
+    #[cfg(not(target_os = "macos"))]
+    sweep();
+}
+
+pub(crate) fn fix_key_down_timeout(force: bool) {
+    #[cfg(windows)]
+    crate::portable_service::client::release_keys(force);
+    release_held_keys(move |_, since| force || since.elapsed().as_secs() >= 360);
+}
+
+pub(crate) fn release_connection_keys_(id: i32) {
+    if id > 0 {
+        release_held_keys(move |owner, _| owner == id);
     }
+}
+
+pub(crate) fn release_connection_keys(id: i32) {
+    // Elevation can change during a connection. Clear both injection paths.
+    #[cfg(windows)]
+    crate::portable_service::client::release_connection_keys(id);
+    release_connection_keys_(id);
 }
 
 // e.g. current state of ctrl is down, but ctrl not in modifier, we should change ctrl to up, to make modifier state sync between remote and local
@@ -1625,7 +1722,23 @@ pub fn reset_input_ondisconn() {
     QUEUE.exec_async(reset_input);
 }
 
-fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
+pub(crate) fn handle_key_for_connection(evt: &KeyEvent, id: i32) {
+    if id <= 0 {
+        return;
+    }
+    #[cfg(windows)]
+    crate::portable_service::client::handle_key_for_connection(evt, id);
+    #[cfg(target_os = "linux")]
+    handle_key_for_connection_(evt, id);
+    #[cfg(target_os = "macos")]
+    {
+        let evt = evt.clone();
+        QUEUE.exec_async(move || handle_key_for_connection_(&evt, id));
+        key_sleep();
+    }
+}
+
+fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool, owner: i32) {
     #[cfg(target_os = "windows")]
     let rawkey = RawKey::ScanCode(code);
     #[cfg(target_os = "linux")]
@@ -1637,7 +1750,9 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
     let rawkey = RawKey::MacVirtualKeycode(code);
 
     // map mode(1): Send keycode according to the peer platform.
-    record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
+    if !record_pressed_key(KeysDown::RdevKey(rawkey), owner, keydown) {
+        return;
+    }
 
     let event_type = if keydown {
         EventType::KeyPress(RdevKey::RawKey(rawkey))
@@ -1648,9 +1763,11 @@ fn sim_rdev_rawkey_position(code: KeyCode, keydown: bool) {
 }
 
 #[cfg(target_os = "windows")]
-fn sim_rdev_rawkey_virtual(code: u32, keydown: bool) {
+fn sim_rdev_rawkey_virtual(code: u32, keydown: bool, owner: i32) {
     let rawkey = RawKey::WinVirtualKeycode(code);
-    record_pressed_key(KeysDown::RdevKey(rawkey), keydown);
+    if !record_pressed_key(KeysDown::RdevKey(rawkey), owner, keydown) {
+        return;
+    }
     let event_type = if keydown {
         EventType::KeyPress(RdevKey::RawKey(rawkey))
     } else {
@@ -1727,25 +1844,28 @@ fn char_value_to_key(value: u32) -> Key {
     Key::Layout(std::char::from_u32(value).unwrap_or('\0'))
 }
 
-fn map_keyboard_mode(evt: &KeyEvent) {
+fn map_keyboard_mode(evt: &KeyEvent, owner: i32) {
     #[cfg(windows)]
     crate::platform::windows::try_change_desktop();
 
     // Wayland
     #[cfg(target_os = "linux")]
     if !crate::platform::linux::is_x11() {
-        wayland_send_raw_key(evt.chr() as u16, evt.down);
+        wayland_send_raw_key(evt.chr() as u16, evt.down, owner);
         return;
     }
 
-    sim_rdev_rawkey_position(evt.chr() as _, evt.down);
+    sim_rdev_rawkey_position(evt.chr() as _, evt.down, owner);
 }
 
 /// Send raw keycode on Wayland via the active backend (uinput or RemoteDesktop portal).
 /// The keycode is expected to be a Linux keycode (evdev code + 8 for X11 compatibility).
 #[cfg(target_os = "linux")]
 #[inline]
-fn wayland_send_raw_key(code: u16, down: bool) {
+fn wayland_send_raw_key(code: u16, down: bool, owner: i32) {
+    if !record_pressed_key(KeysDown::WaylandRaw(code), owner, down) {
+        return;
+    }
     let mut en = ENIGO.lock().unwrap();
     if down {
         en.key_down(enigo::Key::Raw(code)).ok();
@@ -1806,8 +1926,8 @@ fn is_altgr_pressed() -> bool {
     KEYS_DOWN
         .lock()
         .unwrap()
-        .get(&KeysDown::RdevKey(altgr_rawkey))
-        .is_some()
+        .owners
+        .contains_key(&KeysDown::RdevKey(altgr_rawkey))
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -2127,13 +2247,8 @@ fn release_keys(en: &mut Enigo, to_release: &Vec<Key>) {
     }
 }
 
-fn record_pressed_key(record_key: KeysDown, down: bool) {
-    let mut key_down = KEYS_DOWN.lock().unwrap();
-    if down {
-        key_down.insert(record_key, Instant::now());
-    } else {
-        key_down.remove(&record_key);
-    }
+fn record_pressed_key(record_key: KeysDown, owner: i32, down: bool) -> bool {
+    KEYS_DOWN.lock().unwrap().update(record_key, owner, down)
 }
 
 fn is_function_key(ck: &EnumOrUnknown<ControlKey>) -> bool {
@@ -2212,7 +2327,7 @@ fn release_shift_for_char_input(en: &mut Enigo) {
     }
 }
 
-fn legacy_keyboard_mode(evt: &KeyEvent) {
+fn legacy_keyboard_mode(evt: &KeyEvent, owner: i32) {
     #[cfg(windows)]
     crate::platform::windows::try_change_desktop();
     let mut to_release: Vec<Key> = Vec::new();
@@ -2227,7 +2342,9 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
                 return;
             }
             let record_key = ck.value() as u64;
-            record_pressed_key(KeysDown::EnigoKey(record_key), down);
+            if !record_pressed_key(KeysDown::EnigoKey(record_key), owner, down) {
+                return;
+            }
             process_control_key(&mut en, &ck, down)
         }
         Some(key_event::Union::Chr(chr)) => {
@@ -2239,7 +2356,9 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
             release_shift_for_char_input(&mut en);
 
             let record_key = chr as u64 + KEY_CHAR_START;
-            record_pressed_key(KeysDown::EnigoKey(record_key), down);
+            if !record_pressed_key(KeysDown::EnigoKey(record_key), owner, down) {
+                return;
+            }
             process_chr(&mut en, chr, down, has_hotkey_modifiers(evt))
         }
         Some(key_event::Union::Unicode(chr)) => {
@@ -2258,15 +2377,15 @@ fn legacy_keyboard_mode(evt: &KeyEvent) {
 }
 
 #[cfg(target_os = "windows")]
-fn translate_process_code(code: u32, down: bool) {
+fn translate_process_code(code: u32, down: bool, owner: i32) {
     crate::platform::windows::try_change_desktop();
     match code >> 16 {
-        0 => sim_rdev_rawkey_position(code as _, down),
-        vk_code => sim_rdev_rawkey_virtual(vk_code, down),
+        0 => sim_rdev_rawkey_position(code as _, down, owner),
+        vk_code => sim_rdev_rawkey_virtual(vk_code, down, owner),
     };
 }
 
-fn translate_keyboard_mode(evt: &KeyEvent) {
+fn translate_keyboard_mode(evt: &KeyEvent, owner: i32) {
     match &evt.union {
         Some(key_event::Union::Seq(seq)) => {
             // On Wayland:
@@ -2363,18 +2482,18 @@ fn translate_keyboard_mode(evt: &KeyEvent) {
         }
         Some(key_event::Union::Chr(..)) => {
             #[cfg(target_os = "windows")]
-            translate_process_code(evt.chr(), evt.down);
+            translate_process_code(evt.chr(), evt.down, owner);
             #[cfg(target_os = "linux")]
             {
                 if !crate::platform::linux::is_x11() {
                     // Wayland: use uinput to send raw keycode
-                    wayland_send_raw_key(evt.chr() as u16, evt.down);
+                    wayland_send_raw_key(evt.chr() as u16, evt.down, owner);
                 } else {
-                    sim_rdev_rawkey_position(evt.chr() as _, evt.down);
+                    sim_rdev_rawkey_position(evt.chr() as _, evt.down, owner);
                 }
             }
             #[cfg(target_os = "macos")]
-            sim_rdev_rawkey_position(evt.chr() as _, evt.down);
+            sim_rdev_rawkey_position(evt.chr() as _, evt.down, owner);
         }
         Some(key_event::Union::Unicode(..)) => {
             // Do not handle unicode for now.
@@ -2492,6 +2611,17 @@ fn is_legacy_mode(evt: &KeyEvent) -> bool {
 }
 
 pub fn handle_key_(evt: &KeyEvent) {
+    dispatch_key(evt, 0);
+}
+
+pub(crate) fn handle_key_for_connection_(evt: &KeyEvent, id: i32) {
+    if id > 0 {
+        dispatch_key(evt, id);
+    }
+}
+
+fn dispatch_key(evt: &KeyEvent, owner: i32) {
+    let _guard = KEY_EVENTS.lock().unwrap();
     if EXITING.load(Ordering::SeqCst) {
         return;
     }
@@ -2537,19 +2667,19 @@ pub fn handle_key_(evt: &KeyEvent) {
         Ok(KeyboardMode::Map) => {
             #[cfg(target_os = "macos")]
             set_last_legacy_mode(false);
-            map_keyboard_mode(evt);
+            map_keyboard_mode(evt, owner);
         }
         Ok(KeyboardMode::Translate) => {
             #[cfg(target_os = "macos")]
             set_last_legacy_mode(false);
-            translate_keyboard_mode(evt);
+            translate_keyboard_mode(evt, owner);
         }
         _ => {
             // All key down events are started from here,
             // so we can reset the flag of last legacy mode here.
             #[cfg(target_os = "macos")]
             set_last_legacy_mode(true);
-            legacy_keyboard_mode(evt);
+            legacy_keyboard_mode(evt, owner);
         }
     }
 }

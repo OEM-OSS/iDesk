@@ -296,6 +296,17 @@ async fn wait_for_retry(delay: f32, restarted: tokio::sync::futures::Notified<'_
     }
 }
 
+// A late registration reply still establishes readiness. Bound the first
+// sample to one second and keep ignoring late samples after publication.
+fn registration_latency_us(latency: i64, published: i64) -> Option<i64> {
+    const MAX_SAMPLE_US: i64 = 1_000_000;
+    match latency {
+        0..=MAX_SAMPLE_US => Some(latency),
+        n if n > MAX_SAMPLE_US && published <= 0 => Some(MAX_SAMPLE_US),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct RendezvousMediator {
     addr: TargetAddr<'static>,
@@ -441,13 +452,13 @@ impl RendezvousMediator {
                 last_register_resp = Some(Instant::now());
                 fails = 0;
                 reg_timeout = MIN_REG_TIMEOUT;
-                let mut latency = last_register_sent
+                let elapsed = last_register_sent
+                    .take()
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
-                last_register_sent = None;
-                if latency < 0 || latency > 1_000_000 {
+                let Some(mut latency) = registration_latency_us(elapsed, old_latency) else {
                     return;
-                }
+                };
                 if ema_latency == 0 {
                     ema_latency = latency;
                 } else {
@@ -1793,6 +1804,16 @@ mod tests {
         SHOULD_EXIT, TCP_PUNCHES, UDP_PUNCHES,
     };
     use hbb_common::protobuf::Message as _;
+
+    #[test]
+    fn late_registration_reply_marks_host_ready_without_skewing_later_samples() {
+        use super::registration_latency_us as sample;
+        assert_eq!(sample(1_200_000, 0), Some(1_000_000));
+        assert_eq!(sample(1_200_000, 50_000), None);
+        assert_eq!(sample(1_000_000, 50_000), Some(1_000_000));
+        assert_eq!(sample(20_000, 0), Some(20_000));
+        assert_eq!(sample(-1, 0), None);
+    }
 
     #[tokio::test]
     async fn manual_restart_interrupts_retry_wait() {

@@ -174,6 +174,26 @@ void main() {
 
   tearDown(() => model.clear());
 
+  test('Virtual displays require keyboard permission and View Only off', () {
+    platformFFI.setBindingForTesting(_ToolbarBinding());
+    final ffiModel = session.ffiModel;
+    ffiModel.pi
+      ..platform = kPeerPlatformWindows
+      ..version = '1.3.0';
+    ffiModel.pi.platformAdditions.addAll({
+      kPlatformAdditionsIsInstalled: true,
+      kPlatformAdditionsIddImpl: 'rustdesk_idd',
+    });
+    expect(showVirtualDisplayMenu(session), isTrue);
+    ffiModel.setPermissions({'keyboard': false});
+    expect(showVirtualDisplayMenu(session), isFalse);
+    ffiModel.setPermissions({'keyboard': true});
+    ffiModel.setViewOnly(session.id, true);
+    expect(showVirtualDisplayMenu(session), isFalse);
+    ffiModel.setViewOnly(session.id, false);
+    expect(showVirtualDisplayMenu(session), isTrue);
+  });
+
   for (final peer in [
     kPeerPlatformWindows,
     kPeerPlatformLinux,

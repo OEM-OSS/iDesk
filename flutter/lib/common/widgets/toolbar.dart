@@ -1467,6 +1467,9 @@ bool showVirtualDisplayMenu(FFI ffi) {
   if (!ffi.ffiModel.pi.isInstalled) {
     return false;
   }
+  if (!ffi.ffiModel.keyboard || ffi.ffiModel.viewOnly) {
+    return false;
+  }
   if (ffi.ffiModel.pi.isIndexedIdd || ffi.ffiModel.pi.isAmyuniIdd) {
     return true;
   }

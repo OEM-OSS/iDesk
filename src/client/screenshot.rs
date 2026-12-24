@@ -55,6 +55,10 @@ pub struct Screenshot {
 
 impl Screenshot {
     fn set_screenshot(&mut self, data: bytes::Bytes) {
+        // A second session's failed reply must not discard an unsaved image.
+        if data.is_empty() {
+            return;
+        }
         self.data.replace(data);
     }
 
@@ -106,6 +110,15 @@ pub fn handle_screenshot(action: String) -> String {
 mod tests {
     use super::Screenshot;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn empty_reply_preserves_pending_image() {
+        let mut screenshot = Screenshot::default();
+        let image = bytes::Bytes::from_static(b"pending screenshot");
+        screenshot.set_screenshot(image.clone());
+        screenshot.set_screenshot(bytes::Bytes::new());
+        assert_eq!(screenshot.data, Some(image));
+    }
 
     #[test]
     fn preserves_cached_screenshot_when_save_fails() {
