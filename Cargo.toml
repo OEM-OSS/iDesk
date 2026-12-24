@@ -209,6 +209,8 @@ wayland-client = "0.31"
 xkbcommon-dl = { version = "0.4", features = ["x11"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+# Keep openssl 0.10.78 and openssl-sys 0.9.114 in Cargo.lock while Quick uses
+# Rust 1.75. The next releases of both bindings require Rust 1.80.
 openssl = { version = "0.10", features = ["vendored"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
