@@ -1008,10 +1008,6 @@ pub fn main_get_async_status() -> String {
     get_async_job_status()
 }
 
-pub fn main_get_http_status(url: String) -> Option<String> {
-    get_async_http_status(url)
-}
-
 pub fn main_get_option(key: String) -> String {
     get_option(key)
 }
@@ -1248,8 +1244,22 @@ pub fn main_resolve_avatar_url(avatar: String) -> SyncReturn<String> {
     SyncReturn(resolve_avatar_url(avatar))
 }
 
-pub fn main_http_request(url: String, method: String, body: Option<String>, header: String) {
-    http_request(url, method, body, header)
+// Each invocation owns its reply port, including concurrent requests to
+// the same URL. The blocking HTTP runtime must stay off the bridge pool.
+pub fn main_http_request(
+    sink: StreamSink<String>,
+    url: String,
+    method: String,
+    body: Option<String>,
+    header: String,
+) -> ResultType<()> {
+    std::thread::Builder::new().spawn(move || {
+        let response = crate::http_request_sync(url, method, body, header)
+            .unwrap_or_else(|err| err.to_string());
+        sink.add(response);
+        sink.close();
+    })?;
+    Ok(())
 }
 
 pub fn main_get_local_option(key: String) -> SyncReturn<String> {
@@ -1516,14 +1526,19 @@ fn load_recent_peers(
     let mut peers_next = PeerConfig::batch_peers(vec_id_modified_time_path, from, to);
     // There may be less peers than the batch size.
     // But no need to consider this case, because it is a rare case.
-    let peers = peers_next.0.drain(..).map(|(id, _, p)| peer_to_map(id, p));
+    let peers = peers_next
+        .0
+        .drain(..)
+        .map(|(id, _, p)| peer_to_map(id, p, false));
     all_peers.extend(peers);
     peers_next.1
 }
 
 pub fn main_load_recent_peers() {
+    let scope = crate::ui_interface::peer_context();
     let push_to_flutter = |peers, ids| {
         let mut data = HashMap::from([("name", "load_recent_peers".to_owned()), ("peers", peers)]);
+        data.insert("peer_scope", scope.clone());
         if let Some(ids) = ids {
             data.insert("ids", ids);
         }
@@ -1575,6 +1590,10 @@ pub fn main_load_recent_peers() {
 }
 
 pub fn main_load_recent_peers_for_ab(filter: String) -> String {
+    let source = crate::ui_interface::peer_context();
+    if source.is_empty() {
+        return String::new();
+    }
     let id_filters = serde_json::from_str::<Vec<String>>(&filter).unwrap_or_default();
     let id_filters = if id_filters.is_empty() {
         None
@@ -1584,16 +1603,25 @@ pub fn main_load_recent_peers_for_ab(filter: String) -> String {
     if peer_config_path_ready() {
         let peers: Vec<HashMap<&str, String>> = PeerConfig::peers(id_filters)
             .drain(..)
-            .map(|(id, _, p)| peer_to_map(id, p))
+            .filter(|(id, _, _)| config::PeerScope::is_server_id(id))
+            .map(|(id, _, p)| peer_to_map(id, p, true))
             .collect();
+        if source != crate::ui_interface::peer_context() {
+            return String::new();
+        }
         return serde_json::ser::to_string(&peers).unwrap_or("".to_owned());
     }
     "".to_string()
 }
 
 pub fn main_load_fav_peers() {
+    let scope = crate::ui_interface::peer_context();
     let push_to_flutter = |peers| {
-        let data = HashMap::from([("name", "load_fav_peers".to_owned()), ("peers", peers)]);
+        let data = HashMap::from([
+            ("name", "load_fav_peers".to_owned()),
+            ("peers", peers),
+            ("peer_scope", scope.clone()),
+        ]);
         let _res = flutter::push_global_event(
             flutter::APP_TYPE_MAIN,
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
@@ -1624,7 +1652,7 @@ pub fn main_load_fav_peers() {
         recent.append(&mut lan);
         let peers: Vec<HashMap<&str, String>> = recent
             .into_iter()
-            .map(|(id, _, p)| peer_to_map(id, p))
+            .map(|(id, _, p)| peer_to_map(id, p, false))
             .collect();
 
         push_to_flutter(serde_json::ser::to_string(&peers).unwrap_or("".to_owned()));

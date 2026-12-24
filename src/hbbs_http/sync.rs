@@ -34,9 +34,68 @@ fn idle_heartbeat_due(url: &str, last_sent: Option<&(String, Instant)>) -> bool 
     })
 }
 
+// Capture both the effective destination and the configuration generation:
+// even an A -> B -> A switch invalidates an outstanding request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SyncTarget {
+    epoch: u64,
+    api: String,
+    id: String,
+    scope: String,
+}
+
+impl SyncTarget {
+    fn current() -> Self {
+        Self {
+            epoch: Config::server_epoch(),
+            api: sync_api(),
+            id: Config::get_id(),
+            scope: Config::peer_scope(),
+        }
+    }
+
+    fn active(&self) -> bool {
+        !self.api.is_empty()
+            && !Config::get_bool_option("stop-service")
+            && self == &Self::current()
+            && self.epoch == Config::server_epoch()
+    }
+
+    fn endpoint(&self, route: &str) -> String {
+        format!("{}/api/{route}", self.api.trim_end_matches('/'))
+    }
+
+    // One acknowledgement for the installed policy, never a global bare timestamp.
+    fn acknowledgement(&self, version: i64) -> String {
+        json!([self.scope, self.api, self.id, version]).to_string()
+    }
+
+    fn version(&self, saved: &str) -> i64 {
+        match serde_json::from_str::<(String, String, String, i64)>(saved) {
+            Ok((scope, api, id, version))
+                if scope == self.scope && api == self.api && id == self.id => version,
+            _ => 0,
+        }
+    }
+}
+
+const STRATEGY_ACK: &str = "strategy_ack";
+
+#[derive(Clone)]
+pub(crate) struct Disconnect {
+    target: SyncTarget,
+    connections: Vec<i32>,
+}
+
+impl Disconnect {
+    pub(crate) fn contains(&self, id: &i32) -> bool {
+        self.connections.contains(id) && self.target.active()
+    }
+}
+
 #[cfg(not(any(target_os = "ios")))]
 lazy_static::lazy_static! {
-    static ref SENDER : Mutex<broadcast::Sender<Vec<i32>>> = Mutex::new(start_hbbs_sync());
+    static ref SENDER : Mutex<broadcast::Sender<Disconnect>> = Mutex::new(start_hbbs_sync());
     static ref PRO: Arc<Mutex<bool>> = Default::default();
 }
 
@@ -46,13 +105,13 @@ pub fn start() {
 }
 
 #[cfg(not(target_os = "ios"))]
-pub fn signal_receiver() -> broadcast::Receiver<Vec<i32>> {
+pub(crate) fn signal_receiver() -> broadcast::Receiver<Disconnect> {
     SENDER.lock().unwrap().subscribe()
 }
 
 #[cfg(not(any(target_os = "ios")))]
-fn start_hbbs_sync() -> broadcast::Sender<Vec<i32>> {
-    let (tx, _rx) = broadcast::channel::<Vec<i32>>(16);
+fn start_hbbs_sync() -> broadcast::Sender<Disconnect> {
+    let (tx, _rx) = broadcast::channel::<Disconnect>(16);
     std::thread::spawn(move || start_hbbs_sync_async());
     return tx;
 }
@@ -65,33 +124,18 @@ pub struct StrategyOptions {
     pub extra: HashMap<String, String>,
 }
 
+#[derive(Default)]
 struct InfoUploaded {
     uploaded: bool,
-    url: String,
     last_uploaded: Option<Instant>,
-    id: String,
     username: Option<String>,
 }
 
-impl Default for InfoUploaded {
-    fn default() -> Self {
-        Self {
-            uploaded: false,
-            url: "".to_owned(),
-            last_uploaded: None,
-            id: "".to_owned(),
-            username: None,
-        }
-    }
-}
-
 impl InfoUploaded {
-    fn uploaded(url: String, id: String, username: String) -> Self {
+    fn uploaded(username: String) -> Self {
         Self {
             uploaded: true,
-            url,
             last_uploaded: None,
-            id,
             username: Some(username),
         }
     }
@@ -106,24 +150,33 @@ async fn start_hbbs_sync_async() {
     ));
     let mut last_sent = None;
     let mut info_uploaded = InfoUploaded::default();
-    let mut sysinfo_ver = "".to_owned();
+    let mut sysinfo_ver = String::new();
+    let mut previous = None;
+    let mut modified_at = 0i64;
     loop {
         tokio::select! {
             _ = interval.tick() => {
-                let url = heartbeat_url();
-                let id = Config::get_id();
-                if url.is_empty() {
+                let target = SyncTarget::current();
+                if previous.as_ref() != Some(&target) {
+                    modified_at = if previous.is_none() {
+                        target.version(&LocalConfig::get_option(STRATEGY_ACK))
+                    } else {
+                        // Returning to an earlier server needs a fresh policy too.
+                        LocalConfig::set_option(STRATEGY_ACK.to_owned(), String::new());
+                        0
+                    };
+                    previous = Some(target.clone());
+                    last_sent = None;
+                    info_uploaded = InfoUploaded::default();
+                    sysinfo_ver.clear();
                     *PRO.lock().unwrap() = false;
+                }
+                if !target.active() {
                     continue;
                 }
-                if config::option2bool("stop-service", &Config::get_option("stop-service")) {
-                    continue;
-                }
+                let url = target.endpoint("heartbeat");
+                let id = &target.id;
                 let conns = Connection::alive_conns();
-                if info_uploaded.uploaded && (url != info_uploaded.url || id != info_uploaded.id) {
-                    info_uploaded.uploaded = false;
-                    *PRO.lock().unwrap() = false;
-                }
                 // For Windows:
                 // We can't skip uploading sysinfo when the username is empty, because the username may
                 // always be empty before login. We also need to upload the other sysinfo info.
@@ -201,7 +254,11 @@ async fn start_hbbs_sync_async() {
                         let ver = config::Status::get("sysinfo_ver"); // sysinfo_ver is the version of sysinfo on server's side
                         if hash == old_hash {
                             // When the api doesn't exist, Ok("") will be returned in test.
-                            let samever = match crate::post_request(url.replace("heartbeat", "sysinfo_ver"), "".to_owned(), "").await {
+                            let response = crate::post_request(target.endpoint("sysinfo_ver"), String::new(), "").await;
+                            if !target.active() {
+                                continue;
+                            }
+                            let samever = match response {
                                 Ok(x)  => {
                                     sysinfo_ver = x.clone();
                                     *PRO.lock().unwrap() = true;
@@ -213,16 +270,23 @@ async fn start_hbbs_sync_async() {
                                 }
                             };
                             if samever {
-                                info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username);
+                                info_uploaded = InfoUploaded::uploaded(sys_username);
                                 log::info!("sysinfo not changed, skip upload");
                                 continue;
                             }
                         }
                     }
-                    match crate::post_request(url.replace("heartbeat", "sysinfo"), v, "").await {
+                    if !target.active() {
+                        continue;
+                    }
+                    let response = crate::post_request(target.endpoint("sysinfo"), v, "").await;
+                    if !target.active() {
+                        continue;
+                    }
+                    match response {
                         Ok(x)  => {
                             if x == "SYSINFO_UPDATED" {
-                                info_uploaded = InfoUploaded::uploaded(url.clone(), id.clone(), sys_username);
+                                info_uploaded = InfoUploaded::uploaded(sys_username);
                                 log::info!("sysinfo updated");
                                 if !hash.is_empty() {
                                     config::Status::set("sysinfo_hash", hash);
@@ -251,9 +315,14 @@ async fn start_hbbs_sync_async() {
                 if !conns.is_empty() {
                     v["conns"] = json!(conns);
                 }
-                let modified_at = LocalConfig::get_option("strategy_timestamp").parse::<i64>().unwrap_or(0);
                 v["modified_at"] = json!(modified_at);
+                if !target.active() {
+                    continue;
+                }
                 let response = crate::post_request(url, v.to_string(), "").await;
+                if !target.active() {
+                    continue;
+                }
                 if let Err(err) = &response {
                     hbb_common::throttled_log!(API_LOG_INTERVAL, warn, "Heartbeat failed: {err:?}");
                 }
@@ -264,31 +333,37 @@ async fn start_hbbs_sync_async() {
                             config::Status::set("sysinfo_hash", "".to_owned());
                             log::info!("sysinfo required to forcely update");
                         }
-                        if let Some(conns)  = rsp.remove("disconnect") {
-                                if let Ok(conns) = serde_json::from_value::<Vec<i32>>(conns) {
-                                    SENDER.lock().unwrap().send(conns).ok();
-                                }
+                        if let Some(conns) = rsp.remove("disconnect") {
+                            if let Ok(connections) = serde_json::from_value::<Vec<i32>>(conns) {
+                                SENDER.lock().unwrap().send(Disconnect {
+                                    target: target.clone(),
+                                    connections,
+                                }).ok();
+                            }
                         }
                         if let Some(strategy) = rsp.remove("strategy") {
-                            if let Ok(strategy) = serde_json::from_value::<StrategyOptions>(strategy) {
+                            if !strategy.is_null() {
+                                let Ok(mut strategy) = serde_json::from_value::<StrategyOptions>(strategy) else {
+                                    continue;
+                                };
                                 #[cfg(all(target_os = "linux", feature = "drm"))]
                                 let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
-                                let result = handle_config_options(strategy.config_options).await;
-                                // Also after a rejected update: the options outside authentication are applied.
-                                #[cfg(all(target_os = "linux", feature = "drm"))]
-                                crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on).await;
-                                if let Err(error) = result {
-                                    hbb_common::throttled_log!(API_LOG_INTERVAL, error, "Strategy update rejected: {error}");
+                                // Authentication and server keys are excluded by the filter.
+                                filter_config_options(&mut strategy.config_options);
+                                if !target.active() || !Config::apply_option_patch_if_current(
+                                    target.epoch, strategy.config_options,
+                                ) {
                                     continue;
                                 }
+                                #[cfg(all(target_os = "linux", feature = "drm"))]
+                                crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on).await;
                                 log::info!("strategy updated");
                             }
                         }
-                        if let Some(rsp_modified_at) = rsp.remove("modified_at") {
-                            if let Ok(rsp_modified_at) = serde_json::from_value::<i64>(rsp_modified_at) {
-                                if rsp_modified_at != modified_at {
-                                    LocalConfig::set_option("strategy_timestamp".to_string(), rsp_modified_at.to_string());
-                                }
+                        if let Some(version) = rsp.get("modified_at").and_then(Value::as_i64) {
+                            if version != modified_at && target.active() {
+                                LocalConfig::set_option(STRATEGY_ACK.to_owned(), target.acknowledgement(version));
+                                modified_at = version;
                             }
                         }
                     }
@@ -298,7 +373,7 @@ async fn start_hbbs_sync_async() {
     }
 }
 
-fn heartbeat_url() -> String {
+fn sync_api() -> String {
     let url = crate::common::get_api_server(
         Config::get_option("api-server"),
         Config::get_option("custom-rendezvous-server"),
@@ -306,7 +381,7 @@ fn heartbeat_url() -> String {
     if url.is_empty() || crate::is_public(&url) {
         return "".to_owned();
     }
-    format!("{}/api/heartbeat", url)
+    url
 }
 
 const BLOCKED_CONFIG_OPTIONS: &[&str] = &[
@@ -355,50 +430,6 @@ fn filter_config_options(options: &mut HashMap<String, String>) {
         );
     }
     options.retain(|key, _| !BLOCKED_CONFIG_OPTIONS.contains(&key.as_str()));
-}
-
-async fn handle_config_options(
-    mut config_options: HashMap<String, String>,
-) -> hbb_common::ResultType<()> {
-    filter_config_options(&mut config_options);
-    let mut options = Config::get_options();
-    let default_settings = config::DEFAULT_SETTINGS.read().unwrap().clone();
-    config_options
-        .iter()
-        .map(|(k, v)| {
-            // Priority: user config > default advanced options.
-            // Only when default advanced options are also empty, remove user option (fallback to built-in default);
-            // otherwise insert an empty value so user config remains present.
-            if v.is_empty() && default_settings.get(k).map_or("", |v| v).is_empty() {
-                options.remove(k);
-            } else {
-                options.insert(k.to_string(), v.to_string());
-            }
-        })
-        .count();
-    if crate::trusted_devices::config::changes_authentication(&options) {
-        let current = Config::get_options();
-        let mut non_auth_options = options.clone();
-        for key in [
-            "2fa",
-            keys::OPTION_ENABLE_TRUSTED_DEVICES,
-            keys::OPTION_TRUSTED_DEVICE_EXPIRATION,
-        ] {
-            match current.get(key) {
-                Some(value) => {
-                    non_auth_options.insert(key.to_owned(), value.clone());
-                }
-                None => {
-                    non_auth_options.remove(key);
-                }
-            }
-        }
-        // Authentication update failures must not block unrelated strategy options.
-        Config::set_options(non_auth_options);
-        return crate::trusted_devices::config::update_options(options).await;
-    }
-    Config::set_options(options);
-    Ok(())
 }
 
 #[allow(unused)]
@@ -544,6 +575,39 @@ mod heartbeat_tests {
     use super::{
         config::OVERWRITE_SETTINGS, idle_heartbeat_due, idle_heartbeat_interval, keys, Instant,
     };
+
+    fn sample_target() -> super::SyncTarget {
+        super::SyncTarget {
+            epoch: 1,
+            api: "https://heartbeat.example/my-heartbeat/".into(),
+            id: "123456781".into(),
+            scope: "one".into(),
+        }
+    }
+
+    #[test]
+    fn sync_routes_preserve_hostname_and_path_prefix() {
+        let target = sample_target();
+        for route in ["heartbeat", "sysinfo", "sysinfo_ver"] {
+            assert_eq!(target.endpoint(route), format!("https://heartbeat.example/my-heartbeat/api/{route}"));
+        }
+    }
+
+    #[test]
+    fn acknowledgements_belong_to_one_server_and_device() {
+        let target = sample_target();
+        let saved = target.acknowledgement(123);
+        assert_eq!(target.version(&saved), 123);
+        assert_eq!(target.version("123"), 0);
+        for other in [
+            super::SyncTarget { api: "https://two.example".into(), ..target.clone() },
+            super::SyncTarget { scope: "two".into(), ..target.clone() },
+            super::SyncTarget { id: "123456782".into(), ..target.clone() },
+        ] {
+            assert_eq!(other.version(&saved), 0);
+        }
+        assert_ne!(target, super::SyncTarget { epoch: 3, ..target.clone() });
+    }
 
     #[tokio::test(start_paused = true)]
     async fn switching_api_bypasses_the_idle_interval() {

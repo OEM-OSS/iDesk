@@ -24,7 +24,7 @@ async fn existing_legacy_consent_is_preserved_across_upgrades() {
 
 async fn corrupt_credentials_do_not_block_password_login(login: &LoginConfigHandler) {
     use crate::trusted_devices::client::Session;
-    let path = Config::path(format!("peers/{}.toml", login.id));
+    let path = PeerConfig::path(&login.id);
     let saved = std::fs::read(&path).unwrap();
     std::fs::write(&path, b"invalid cached credential").unwrap();
     let mut trust = Session::new(login, true, Some(&[1; 32])).unwrap();

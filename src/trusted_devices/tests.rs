@@ -247,7 +247,7 @@ fn only_original_tokens_satisfy_trust_and_use_does_not_refresh_expiry() {
 fn controller_credentials_are_bound_and_storage_errors_surface() {
     initialize_config();
     let peer_id = uuid::Uuid::new_v4().to_string();
-    let path = Config::path(format!("peers/{peer_id}.toml"));
+    let path = PeerConfig::path(&peer_id);
     let mut settings = PeerConfig::default();
     settings.password = vec![5; TOKEN_BYTES];
     settings.info.platform = "Windows".into();
@@ -289,7 +289,7 @@ fn controller_credentials_are_bound_and_storage_errors_surface() {
         assert!(credentials.load().unwrap().is_none());
     }
     let blocked_peer = uuid::Uuid::new_v4().to_string();
-    fs::create_dir_all(Config::path(format!("peers/{blocked_peer}.toml"))).unwrap();
+    fs::create_dir_all(PeerConfig::path(&blocked_peer)).unwrap();
     let invalid = Credentials::new(blocked_peer, "server-a".into(), &[1; TOKEN_BYTES]).unwrap();
     assert!(invalid.save(&token, settings.info).is_err());
 }

@@ -1284,21 +1284,7 @@ fn get_api_server_(api: String, custom: String) -> String {
             }
         }
     }
-    let s0 = get_custom_rendezvous_server(custom);
-    if !s0.is_empty() && !config::is_bundled_rendezvous_server(&s0) {
-        let s = crate::increase_port(&s0, -2);
-        if s == s0 {
-            let s = if hbb_common::is_ipv6_str(&s) && !s.starts_with('[') {
-                format!("[{s}]")
-            } else {
-                s
-            };
-            return format!("http://{}:{}", s, config::RENDEZVOUS_PORT - 2);
-        } else {
-            return format!("http://{}", s);
-        }
-    }
-    config::API_SERVER.to_owned()
+    config::default_api_for(&get_custom_rendezvous_server(custom))
 }
 
 #[inline]
@@ -1357,6 +1343,7 @@ pub fn get_webrtc_enabled(server: &str) -> bool {
 pub fn get_local_option(key: &str) -> String {
     match key {
         "account-scope" => return crate::ui_interface::account_scope(),
+        "peer-scope" => return crate::ui_interface::peer_context(),
         "access_token" | "user_info" => {
             return LocalConfig::account_option(&crate::ui_interface::account_scope(), key);
         }

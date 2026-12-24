@@ -488,6 +488,23 @@ impl Client {
             }
         };
 
+        if other_server.is_empty() {
+            // A reconnect can outlive a server switch. Never authenticate using a
+            // saved credential from the old window against a different endpoint.
+            let configured = Config::get_rendezvous_servers();
+            let matches = |server: &str| {
+                configured.iter().any(|host| {
+                    check_port(host, RENDEZVOUS_PORT).eq_ignore_ascii_case(server)
+                })
+            };
+            if !interface.get_lch().read().unwrap().owns_current_server()
+                || !matches(&rendezvous_server)
+                || !servers.iter().all(|s| matches(s))
+            {
+                bail!("Server settings changed. Please reconnect.");
+            }
+        }
+
         // Same relay gate as the v6 socket below: under any forced relay the v6 punch cannot
         // be used, so probing v6 reachability is wasted work on every such connection.
         let try_ipv6 =
@@ -2833,6 +2850,8 @@ impl PasswordSource {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct ConnToken {
+    peer_id: String,
+    peer_scope: String,
     password: Vec<u8>,
     password_source: PasswordSource,
     session_id: u64,
@@ -2842,6 +2861,7 @@ struct ConnToken {
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
+    peer_epoch: u64,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -2928,6 +2948,7 @@ impl LoginConfigHandler {
         login_method: &str,
     ) {
         let mut id = id;
+        self.other_server = None;
         if id.contains("@") {
             let mut v = id.split("@");
             let raw_id: &str = v.next().unwrap_or_default();
@@ -2964,13 +2985,18 @@ impl LoginConfigHandler {
             }
         }
 
+        self.peer_epoch = Config::server_epoch();
+        let config = PeerConfig::load(&id);
+        if self.id != id || self.config.scope != config.scope {
+            self.password.clear();
+            self.password_source = Default::default();
+        }
         self.id = id;
         self.conn_type = conn_type;
         self.login_method = Default::default();
         if !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
         }
-        let config = self.load_config();
         self.remember = !config.password.is_empty();
         self.config = config;
 
@@ -2978,7 +3004,9 @@ impl LoginConfigHandler {
             .map(|x| serde_json::from_str::<ConnToken>(&x).ok())
             .flatten();
         let mut sid = 0;
-        if let Some(token) = conn_token {
+        if let Some(token) = conn_token.filter(|token| {
+            token.peer_id == self.id && token.peer_scope == self.config.scope.as_str()
+        }) {
             sid = token.session_id;
             self.password = token.password; // use as last password
             self.password_source = token.password_source;
@@ -3061,10 +3089,14 @@ impl LoginConfigHandler {
         }
     }
 
-    /// Load [`PeerConfig`].
+    fn owns_current_server(&self) -> bool {
+        self.config.scope.as_str() == Config::peer_scope()
+    }
+
+    /// Reload the settings for the original peer even if the global server changed.
     pub fn load_config(&self) -> PeerConfig {
         debug_assert!(self.id.len() > 0);
-        PeerConfig::load(&self.id)
+        PeerConfig::load_in(&self.id, &self.config.scope)
     }
 
     /// Save a [`PeerConfig`] into the handler.
@@ -3730,7 +3762,10 @@ impl LoginConfigHandler {
         #[cfg(feature = "flutter")]
         {
             // sync connected password to personal ab automatically if it is not shared password
-            if !self.skips_saved_password()
+            if config::PeerScope::is_server_id(&self.id)
+                && self.owns_current_server()
+                && self.peer_epoch == Config::server_epoch()
+                && !self.skips_saved_password()
                 && !config.password.is_empty()
                 && !self.password_source.is_shared_ab(&password, &hash)
                 && !self.password_source.is_personal_ab(&password)
@@ -3738,6 +3773,10 @@ impl LoginConfigHandler {
                 let hash = base64::encode(config.password.clone(), base64::Variant::Original);
                 let evt: HashMap<&str, String> = HashMap::from([
                     ("name", "sync_peer_hash_password_to_personal_ab".to_string()),
+                    (
+                        "peer_scope",
+                        format!("{}:{}", self.peer_epoch, self.config.scope.as_str()),
+                    ),
                     ("id", self.id.clone()),
                     ("hash", hash),
                 ]);
@@ -3966,6 +4005,8 @@ impl LoginConfigHandler {
             return None;
         }
         serde_json::to_string(&ConnToken {
+            peer_id: self.id.clone(),
+            peer_scope: self.config.scope.as_str().to_owned(),
             password: self.password.clone(),
             password_source: self.password_source.clone(),
             session_id: self.session_id,
@@ -4821,6 +4862,7 @@ fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, passwo
     if !access_token.is_empty()
         && access_token == ab.access_token
         && ab.account_scope == crate::ui_interface::account_scope()
+        && lc.read().unwrap().owns_current_server()
     {
         let id = lc.read().unwrap().id.clone();
         if let Some(ab) = ab.ab_entries.iter().find(|a| a.personal()) {

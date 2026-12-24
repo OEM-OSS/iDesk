@@ -7,12 +7,14 @@ import 'package:idesk/common/widgets/login.dart';
 import 'package:idesk/consts.dart';
 import 'package:idesk/generated_bridge.dart';
 import 'package:idesk/models/platform_model.dart';
+import 'package:idesk/utils/http_service.dart' as http;
 import 'package:flutter_test/flutter_test.dart';
 
 class _Binding extends Fake implements IDeskImpl {
   String hidePasswordLogin = '';
   String? authenticatedProvider;
   Future<String?>? loginOptionsResponse;
+  final pending = <Future<String>>[];
 
   @override
   String translate(
@@ -44,20 +46,20 @@ class _Binding extends Fake implements IDeskImpl {
       'https://example.com';
 
   @override
-  Future<void> mainHttpRequest(
+  Stream<String> mainHttpRequest(
       {required String url,
       required String method,
       String? body,
       required String header,
-      dynamic hint}) async {
+      dynamic hint}) async* {
     expectSync(Uri.parse(url).path, '/api/login-options');
+    if (pending.isNotEmpty) {
+      yield await pending.removeAt(0);
+      return;
+    }
+    yield await loginOptionsResponse ??
+        jsonEncode({'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
   }
-
-  @override
-  Future<String?> mainGetHttpStatus(
-          {required String url, dynamic hint}) async =>
-      await loginOptionsResponse ??
-      jsonEncode({'body': '["oidc/azure"]', 'headers': {}, 'status_code': 200});
 
   @override
   Future<void> mainAccountAuth(
@@ -79,6 +81,19 @@ void main() {
     isTest = true;
     platformFFI.setBindingForTesting(binding);
     await initGlobalFFI();
+  });
+
+  test('overlapping HTTP requests to one URL receive their own replies', () async {
+    final uri = Uri.parse('https://example.com/api/login-options');
+    String reply(String body) =>
+        jsonEncode({'body': body, 'headers': {}, 'status_code': 200});
+    final slow = Completer<String>();
+    binding.pending.addAll([slow.future, Future.value(reply('second'))]);
+    final first = http.get(uri);
+    final second = http.get(uri);
+    expect((await second).body, 'second');
+    slow.complete(reply('first'));
+    expect((await first).body, 'first');
   });
 
   Future<void> openLogin(WidgetTester tester) async {

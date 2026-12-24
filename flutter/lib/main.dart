@@ -571,6 +571,14 @@ _registerEventHandler() {
       });
     }
     platformFFI.registerEventHandler(
+        'peer_scope_changed', 'peer_scope_changed', (_) async {
+      gFFI.recentPeersModel.clearServerPeers();
+      gFFI.favoritePeersModel.clearServerPeers();
+      gFFI.abModel.reloadRecentPeers();
+      bind.mainLoadRecentPeers();
+      bind.mainLoadFavPeers();
+    });
+    platformFFI.registerEventHandler(
         'account_invalidated', 'account_invalidated', (_) async {
       if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {
         await gFFI.userModel.clearLocalModels(clearDisk: false);

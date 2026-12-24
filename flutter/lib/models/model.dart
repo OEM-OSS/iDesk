@@ -436,7 +436,10 @@ class FfiModel with ChangeNotifier {
         if (desktopType == DesktopType.main || isWeb || isMobile) {
           final id = evt['id'];
           final hash = evt['hash'];
-          if (id != null && hash != null) {
+          final source = evt['peer_scope'];
+          if (id != null && hash != null &&
+              (isWeb || (source is String && source.isNotEmpty &&
+                  source == bind.mainGetLocalOption(key: 'peer-scope')))) {
             gFFI.abModel
                 .changePersonalHashPassword(id.toString(), hash.toString());
           }
