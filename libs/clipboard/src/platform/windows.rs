@@ -1334,6 +1334,26 @@ mod tests {
     use super::*;
     use std::iter::once;
 
+    extern "C" {
+        fn wf_cliprdr_is_file_format(name: *const WCHAR) -> BOOL;
+    }
+
+    #[test]
+    fn file_clipboard_only_registers_file_formats() {
+        for (name, supported) in [
+            ("FileGroupDescriptorW", true),
+            ("filecontents", true),
+            ("OtherFormat", false),
+            ("FileContentsExtra", false),
+        ] {
+            let wide: Vec<_> = name.encode_utf16().chain(once(0)).collect();
+            assert_eq!(
+                unsafe { wf_cliprdr_is_file_format(wide.as_ptr()) } != FALSE,
+                supported
+            );
+        }
+    }
+
     const FILE_NAME_CODE_UNITS: usize = 260;
     const FILE_NAME_CASES: &[(&str, bool)] = &[
         ("", false),

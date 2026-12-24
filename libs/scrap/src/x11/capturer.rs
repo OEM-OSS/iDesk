@@ -19,7 +19,9 @@ impl Capturer {
 
         let pixel_width = display.pixfmt().bytes_per_pixel();
         let rect = display.rect();
-        let size = (rect.w as usize) * (rect.h as usize) * pixel_width;
+        let pad = scanline_pad_bytes(&display, pixel_width * 8);
+        let size = image_size(rect.w as usize, rect.h as usize, pixel_width, pad)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Invalid X11 image size"))?;
 
         // Create a shared memory segment.
 
@@ -111,5 +113,57 @@ impl Drop for Capturer {
             // Destroy the shared memory segment.
             libc::shmctl(self.shmid, libc::IPC_RMID, ptr::null_mut());
         }
+    }
+}
+
+// ZPixmap aligns every row. In particular a 16-bit odd-width image may need two
+// extra bytes per row even when the whole allocation is already aligned.
+fn image_size(width: usize, height: usize, bpp: usize, pad: usize) -> Option<usize> {
+    let row = width.checked_mul(bpp)?.checked_add(pad.checked_sub(1)?)? / pad * pad;
+    row.checked_mul(height)
+        .filter(|&size| size > 0 && size <= isize::MAX as usize)
+}
+
+fn scanline_pad_bytes(display: &Display, bits_per_pixel: usize) -> usize {
+    // The server owned by display keeps the setup data alive.
+    let setup = display.server().setup();
+    unsafe {
+        let mut screens = xcb_setup_roots_iterator(setup);
+        while screens.rem > 0 {
+            if (*screens.data).root == display.root() {
+                let depth = (*screens.data).root_depth;
+                let len = xcb_setup_pixmap_formats_length(setup);
+                if len <= 0 {
+                    break;
+                }
+                let formats = slice::from_raw_parts(xcb_setup_pixmap_formats(setup), len as usize);
+                for format in formats {
+                    if format.depth == depth && format.bits_per_pixel as usize == bits_per_pixel {
+                        return match format.scanline_pad {
+                            pad @ (8 | 16 | 32) => pad as usize / 8,
+                            _ => 1,
+                        };
+                    }
+                }
+                break;
+            }
+            xcb_screen_next(&mut screens);
+        }
+    }
+    1
+}
+
+#[cfg(test)]
+mod tests {
+    use super::image_size;
+
+    #[test]
+    fn z_pixmap_aligns_each_row() {
+        assert_eq!(image_size(1023, 768, 2, 4), Some(2048 * 768));
+        assert_eq!(image_size(1280, 800, 2, 4), Some(2560 * 800));
+        for pad in [1, 2, 4] {
+            assert_eq!(image_size(1023, 768, 4, pad), Some(1023 * 768 * 4));
+        }
+        assert_eq!(image_size(usize::MAX, 2, 2, 4), None);
     }
 }

@@ -310,15 +310,17 @@ pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
         MAIN_SERVICE_CTX.read().unwrap().as_ref(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
-        let data = env.byte_array_from_slice(data)?;
-
-        env.call_method(
-            ctx,
-            "rustKeyEventInput",
-            "([B)V",
-            &[JValue::Object(&JObject::from(data))],
-        )?;
-        return Ok(());
+        // This thread remains attached across key events.
+        return env.with_local_frame(2, |env| -> JniResult<()> {
+            let data = env.byte_array_from_slice(data)?;
+            env.call_method(
+                ctx,
+                "rustKeyEventInput",
+                "([B)V",
+                &[JValue::Object(&JObject::from(data))],
+            )?;
+            Ok(())
+        });
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -347,15 +349,21 @@ pub fn call_clipboard_manager_update_clipboard(data: &[u8]) -> JniResult<()> {
         CLIPBOARD_MANAGER.read().unwrap().as_ref(),
     ) {
         let mut env = jvm.attach_current_thread()?;
-        let data = env.byte_array_from_slice(data)?;
-
-        env.call_method(
-            cm,
-            "rustUpdateClipboard",
-            "([B)V",
-            &[JValue::Object(&JObject::from(data))],
-        )?;
-        return Ok(());
+        let result = env.with_local_frame(2, |env| -> JniResult<()> {
+            let data = env.byte_array_from_slice(data)?;
+            env.call_method(
+                cm,
+                "rustUpdateClipboard",
+                "([B)V",
+                &[JValue::Object(&JObject::from(data))],
+            )?;
+            Ok(())
+        });
+        // Preserve the error for the caller and allow the next clipboard update.
+        if env.exception_check()? {
+            env.exception_clear()?;
+        }
+        return result;
     } else {
         return Err(JniError::ThrowFailed(-1));
     }

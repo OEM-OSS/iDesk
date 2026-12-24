@@ -302,7 +302,7 @@ impl<T: InvokeUiCM> ConnectionManager<T> {
             .read()
             .unwrap()
             .iter()
-            .filter(|(_k, v)| !v.is_file_transfer && !v.is_terminal)
+            .filter(|(_k, v)| !v.is_file_transfer && !v.is_terminal && v.port_forward.is_empty())
             .next()
             .is_none()
         {
@@ -799,10 +799,9 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                 _ = file_timer.tick() => {
                     if !self.read_jobs.is_empty() {
                         let conn_id = self.conn_id;
-                        if let Err(e) = handle_read_jobs_tick(&mut self.read_jobs, &self.tx, conn_id).await {
-                            log::error!("Error processing read jobs: {}", e);
-                        }
-                        let log = fs::serialize_transfer_jobs(&self.read_jobs);
+                        let log = handle_read_jobs_tick(&mut self.read_jobs, &self.tx, conn_id)
+                            .await
+                            .unwrap_or_else(|| fs::serialize_transfer_jobs(&self.read_jobs));
                         self.cm.ui_handler.file_transfer_log("transfer", &log);
                     } else {
                         file_timer = crate::idesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
@@ -1128,15 +1127,14 @@ async fn handle_fs(
             }
         }
         ipc::FS::WriteDone { id, file_num } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
-                #[cfg(target_os = "android")]
-                let mut job = job;
-                #[cfg(target_os = "android")]
-                if let Err(error) = job.finish_document().await {
+            if let Some(mut job) = fs::remove_job(id, write_jobs) {
+                if let Err(error) = job.finish_upload_file().await {
+                    if let Some(log) = tx_log {
+                        let _ = log.send(serialize_transfer_job(&job, false, false, &error.to_string()));
+                    }
                     send_raw(fs::new_error(id, error, file_num), tx);
                     return;
                 }
-                job.modify_time();
                 send_raw(fs::new_done(id, file_num), tx);
                 tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
             }
@@ -1178,7 +1176,20 @@ async fn handle_fs(
                     })
                     .await
                 {
-                    send_raw(fs::new_error(id, err, file_num), &tx);
+                    // WriteDone can still arrive after this error. Do not
+                    // publish the partial file or overwrite the failure log.
+                    let failed_file = job.file_num();
+                    if let Some(log) = tx_log {
+                        let _ = log.send(serialize_transfer_job(job, false, false, &err.to_string()));
+                    }
+                    let _failed = fs::remove_job(id, write_jobs);
+                    #[cfg(target_os = "android")]
+                    if let Some(mut failed) = _failed {
+                        if let Err(error) = failed.cancel_document().await {
+                            log::warn!("Failed to clean up document transfer {}: {}", id, error);
+                        }
+                    }
+                    send_raw(fs::new_error(id, err, failed_file), tx);
                 }
             }
         }
@@ -1461,44 +1472,15 @@ async fn handle_read_jobs_tick(
     jobs: &mut Vec<fs::TransferJob>,
     tx: &UnboundedSender<Data>,
     conn_id: i32,
-) -> ResultType<()> {
-    let mut finished = Vec::new();
-
-    for job in jobs.iter_mut() {
-        if job.is_last_job {
-            continue;
-        }
-
-        // Initialize data stream if needed (opens file, sends digest for overwrite detection)
-        if let Err(err) = init_read_job_for_cm(job, tx, conn_id).await {
-            if let Err(e) = tx.send(Data::FileReadError {
-                id: job.id,
-                file_num: job.file_num(),
-                err: format!("{}", err),
-                conn_id,
-            }) {
-                log::error!("error sending FileReadError via IPC: {}", e);
-            }
-            finished.push(job.id);
-            continue;
-        }
-
-        // Read a block from the file
-        match job.read().await {
-            Err(err) => {
-                if let Err(e) = tx.send(Data::FileReadError {
-                    id: job.id,
-                    file_num: job.file_num(),
-                    err: format!("{}", err),
-                    conn_id,
-                }) {
-                    log::error!("error sending FileReadError via IPC: {}", e);
-                }
-                // Mark job as finished to prevent infinite retries.
-                // Connection side will have already removed cm_read_job_ids
-                // after receiving FileReadError, so continuing would be pointless.
-                finished.push(job.id);
-            }
+) -> Option<String> {
+    // Preserve the existing single-block timer. Return the terminal row
+    // before the job disappears from subsequent progress snapshots.
+    let index = jobs.iter().position(|job| !job.is_last_job)?;
+    let job = &mut jobs[index];
+    let error = match init_read_job_for_cm(job, tx, conn_id).await {
+        Err(err) => Some(err.to_string()),
+        Ok(()) => match job.read().await {
+            Err(err) => Some(err.to_string()),
             Ok(Some(block)) => {
                 if let Err(e) = tx.send(Data::FileBlockFromCM {
                     id: block.id,
@@ -1509,44 +1491,31 @@ async fn handle_read_jobs_tick(
                 }) {
                     log::error!("error sending FileBlockFromCM via IPC: {}", e);
                 }
+                return None;
             }
-            Ok(None) => {
-                if job.job_completed() {
-                    finished.push(job.id);
-                    match job.job_error() {
-                        Some(err) => {
-                            if let Err(e) = tx.send(Data::FileReadError {
-                                id: job.id,
-                                file_num: job.file_num(),
-                                err,
-                                conn_id,
-                            }) {
-                                log::error!("error sending FileReadError via IPC: {}", e);
-                            }
-                        }
-                        None => {
-                            if let Err(e) = tx.send(Data::FileReadDone {
-                                id: job.id,
-                                file_num: job.file_num(),
-                                conn_id,
-                            }) {
-                                log::error!("error sending FileReadDone via IPC: {}", e);
-                            }
-                        }
-                    }
-                }
-                // else: waiting for confirmation from peer
-            }
-        }
-        // Break to handle jobs one by one.
-        break;
+            Ok(None) if !job.job_completed() => return None, // waiting for confirmation
+            Ok(None) => job.job_error(),
+        },
+    };
+    let job = jobs.remove(index);
+    let log = serialize_transfer_job(&job, error.is_none(), false, error.as_deref().unwrap_or(""));
+    let result = match error {
+        Some(err) => Data::FileReadError {
+            id: job.id,
+            file_num: job.file_num(),
+            err,
+            conn_id,
+        },
+        None => Data::FileReadDone {
+            id: job.id,
+            file_num: job.file_num(),
+            conn_id,
+        },
+    };
+    if let Err(e) = tx.send(result) {
+        log::error!("error sending file read result via IPC: {}", e);
     }
-
-    for id in finished {
-        let _ = fs::remove_job(id, jobs);
-    }
-
-    Ok(())
+    Some(log)
 }
 
 /// Initialize a read job's data stream and handle digest sending for overwrite detection.
@@ -1910,5 +1879,125 @@ mod tests {
                 _ => panic!("unexpected data"),
             }
         });
+    }
+
+    // A directory sits where the uploaded file has to go, so it cannot be put in place.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn upload_ends_with_an_error_when_its_file_cannot_be_saved() {
+        check_upload_error(false).await;
+        check_upload_error(true).await;
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn check_upload_error(next_file: bool) {
+        let dest = std::env::temp_dir().join(format!("idesk_cm_upload_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dest.join("a").join("keep")).unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let (tx_log, mut rx_log) = unbounded_channel();
+        let (mut write_jobs, mut read_jobs) = (Vec::new(), Vec::new());
+        let mut messages = vec![
+            ipc::FS::NewWrite {
+                path: dest.to_string_lossy().into_owned(),
+                id: 1,
+                file_num: 0,
+                files: vec![("a".to_owned(), 0), ("b".to_owned(), 0)],
+                overwrite_detection: false,
+                total_size: 1,
+                conn_id: 0,
+            },
+            ipc::FS::WriteBlock {
+                id: 1,
+                file_num: 0,
+                data: b"a".to_vec().into(),
+                compressed: false,
+            },
+        ];
+        if next_file {
+            messages.push(ipc::FS::WriteBlock {
+                id: 1,
+                file_num: 1,
+                data: b"b".to_vec().into(),
+                compressed: false,
+            });
+        }
+        messages.push(ipc::FS::WriteDone { id: 1, file_num: next_file as i32 });
+        for msg in messages {
+            handle_fs(msg, &mut write_jobs, &mut read_jobs, &tx, Some(&tx_log), 0).await;
+        }
+        let _ = fs::remove_dir_all(&dest);
+
+        let Ok(Data::RawMessage(bytes)) = rx.try_recv() else {
+            panic!("no reply");
+        };
+        let reply = Message::parse_from_bytes(&bytes).unwrap();
+        let response = reply.file_response();
+        assert!(!response.has_done());
+        assert!(response.error().error.starts_with("Failed to save "));
+        let log: serde_json::Value = serde_json::from_str(&rx_log.try_recv().unwrap()).unwrap();
+        assert_eq!(log["done"], false);
+        assert!(log["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Failed to save "));
+        // A later Done or success entry would replace the error on both sides.
+        assert!(rx.try_recv().is_err());
+        assert!(rx_log.try_recv().is_err());
+    }
+
+    // After the listing, a file of job 1 is replaced by a directory (it fails to read on unix and
+    // to open on Windows) and the first file of job 2 is removed, so it fails to open.
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn failed_read_job_gets_a_final_log() {
+        use base::fs::{DataSource, JobType, TransferJob};
+
+        let root = std::env::temp_dir().join(format!("idesk_cm_read_error_{}", uuid::Uuid::new_v4()));
+        let mut jobs = Vec::new();
+        for (id, dir) in [(1, "one"), (2, "two"), (3, "three")] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+            for name in ["a", "b", "c"] {
+                fs::write(root.join(dir).join(name), name).unwrap();
+            }
+            let source = DataSource::FilePath(root.join(dir));
+            jobs.push(
+                TransferJob::new_read(
+                    id,
+                    JobType::Generic,
+                    String::new(),
+                    source,
+                    0,
+                    true,
+                    false,
+                    false,
+                )
+                .unwrap(),
+            );
+        }
+        let unreadable = root.join("one").join(&jobs[0].files()[1].name);
+        fs::remove_file(&unreadable).unwrap();
+        fs::create_dir(&unreadable).unwrap();
+        fs::remove_file(root.join("two").join(&jobs[1].files()[0].name)).unwrap();
+
+        let (tx, _rx) = unbounded_channel();
+        let mut logged = Vec::new();
+        for _ in 0..50 {
+            if let Some(log) = handle_read_jobs_tick(&mut jobs, &tx, 0).await {
+                let log: serde_json::Value = serde_json::from_str(&log).unwrap();
+                let error = log["error"].as_str().unwrap_or_default();
+                // As the host's transfer list (cm_file_model.dart) shows the entry.
+                let state = if log["done"] == true {
+                    "done"
+                } else if log["cancel"] == false && !error.is_empty() {
+                    "failed"
+                } else {
+                    "unfinished"
+                };
+                logged.push((log["id"].as_i64().unwrap(), state));
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+        assert!(jobs.is_empty());
+        assert_eq!(logged, [(1, "failed"), (2, "failed"), (3, "done")]);
     }
 }

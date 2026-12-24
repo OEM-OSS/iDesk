@@ -287,6 +287,8 @@ enum MessageInput {
     Key((KeyEvent, bool)),
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     Pointer((PointerDeviceEvent, i32)),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    ReleaseKeys,
     BlockOn,
     BlockOff,
 }
@@ -767,7 +769,7 @@ impl Connection<'_> {
         conn.stream.set_send_timeout(SEND_TIMEOUT_VIDEO);
 
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
-        std::thread::spawn(move || Self::handle_input(_rx_input, tx_cloned));
+        std::thread::spawn(move || Self::handle_input(id, _rx_input, tx_cloned));
         let mut second_timer = crate::idesk_interval(time::interval(Duration::from_secs(1)));
 
         #[cfg(feature = "unix-file-copy-paste")]
@@ -867,6 +869,10 @@ impl Connection<'_> {
                             }
                             if &name == "keyboard" {
                                 conn.keyboard = enabled;
+                                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                                if !enabled && conn.authorized {
+                                    conn.tx_input.send(MessageInput::ReleaseKeys).ok();
+                                }
                                 conn.send_permission(Permission::Keyboard, enabled).await;
                                 // Until authorized, only record the value; try_sub_monitor_services subscribes from it.
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
@@ -1131,7 +1137,7 @@ impl Connection<'_> {
                                 }
                             }
                             Err(err) =>  {
-                                conn.on_close(&err.to_string(), false).await;
+                                conn.on_close(&err.to_string(), true).await;
                                 break;
                             }
                         }
@@ -1154,7 +1160,7 @@ impl Connection<'_> {
                         }
                     }
                     if let Err(err) = conn.stream.send(&value as &Message).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_close(&err.to_string(), true).await;
                         break;
                     }
                 },
@@ -1204,7 +1210,7 @@ impl Connection<'_> {
                             #[cfg(not(target_os = "ios"))]
                             if let Some(msg_out) = crate::clipboard::get_msg_if_not_support_multi_clip(&conn.lr.version, &conn.lr.my_platform, _multi_clipboards) {
                                 if let Err(err) = conn.stream.send(&msg_out).await {
-                                    conn.on_close(&err.to_string(), false).await;
+                                    conn.on_close(&err.to_string(), true).await;
                                     break;
                                 }
                                 continue;
@@ -1215,7 +1221,7 @@ impl Connection<'_> {
 
                     let msg: &Message = &msg;
                     if let Err(err) = conn.stream.send(msg).await {
-                        conn.on_close(&err.to_string(), false).await;
+                        conn.on_close(&err.to_string(), true).await;
                         break;
                     }
                 },
@@ -1343,8 +1349,9 @@ impl Connection<'_> {
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    fn handle_input(receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
+    fn handle_input(id: i32, receiver: std_mpsc::Receiver<MessageInput>, tx: Sender) {
         let mut block_input_mode = false;
+        let mut sent_keys = false;
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         {
             rdev::set_mouse_extra_info(enigo::ENIGO_INPUT_EXTRA_VALUE);
@@ -1366,16 +1373,24 @@ impl Connection<'_> {
                         );
                     }
                     MessageInput::Key((mut msg, press)) => {
+                        sent_keys = true;
                         // Set the press state to false, use `down` only in `handle_key()`.
                         msg.press = false;
                         if press {
                             msg.down = true;
                         }
                         CLICK_TIME.store(get_time(), Ordering::SeqCst);
-                        handle_key(&msg);
+                        handle_key_for_connection(&msg, id);
                         if press {
                             msg.down = false;
-                            handle_key(&msg);
+                            handle_key_for_connection(&msg, id);
+                        }
+                    }
+                    MessageInput::ReleaseKeys => {
+                        // Drain earlier key-downs in order, off the async connection task.
+                        if sent_keys {
+                            release_connection_keys(id);
+                            sent_keys = false;
                         }
                     }
                     MessageInput::Pointer((msg, id)) => {
@@ -1415,6 +1430,9 @@ impl Connection<'_> {
                     }
                 }
             }
+        }
+        if sent_keys {
+            release_connection_keys(id);
         }
         #[cfg(target_os = "linux")]
         clear_remapped_keycode();
@@ -4979,6 +4997,11 @@ impl Connection<'_> {
             msg_out
         };
 
+        // Older controllers may still offer the action after permission was revoked.
+        if !self.peer_keyboard_enabled() {
+            self.send(make_msg("Peer denied".to_owned())).await;
+            return;
+        }
         if t.on {
             if !virtual_display_manager::is_virtual_display_supported() {
                 self.send(make_msg("idd_not_support_under_win10_2004_tip".to_string()))
@@ -5239,6 +5262,10 @@ impl Connection<'_> {
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
                 self.disable_keyboard = q == BoolOption::Yes;
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                if self.disable_keyboard && self.authorized {
+                    self.tx_input.send(MessageInput::ReleaseKeys).ok();
+                }
                 if let Some(s) = self.server.upgrade() {
                     s.write().unwrap().subscribe(
                         super::clipboard_service::NAME,

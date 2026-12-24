@@ -59,7 +59,12 @@ impl Server {
         */
     }
 
-    pub fn connect(addr: *const i8) -> Result<Server, Error> {
+    /// Keep the raw XCB address internal to the default connection.
+    ///
+    /// ```compile_fail
+    /// let _ = scrap::x11::Server::connect(std::ptr::null());
+    /// ```
+    fn connect(addr: *const i8) -> Result<Server, Error> {
         unsafe {
             let mut screenp = 0;
             let raw = xcb_connect(addr, &mut screenp);

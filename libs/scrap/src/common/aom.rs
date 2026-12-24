@@ -522,8 +522,13 @@ impl<'a> Iterator for DecodeFrames<'a> {
 
 pub struct Image(*mut aom_image_t);
 impl Image {
+    /// Only the decoder may create a null placeholder and check it before use.
+    ///
+    /// ```compile_fail
+    /// let _ = scrap::aom::Image::new();
+    /// ```
     #[inline]
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(std::ptr::null_mut())
     }
 
