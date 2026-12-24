@@ -1,6 +1,6 @@
 [package]
 name = "idesk"
-version = "1.5.5"
+version = "1.5.6"
 authors = ["iDesk contributors"]
 repository = "https://github.com/OEM-OSS/iDesk"
 edition = "2021"

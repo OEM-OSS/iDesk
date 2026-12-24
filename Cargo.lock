@@ -3990,7 +3990,7 @@ dependencies = [
 
 [[package]]
 name = "idesk"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "android-wakelock",
  "android_logger",
@@ -4106,7 +4106,7 @@ dependencies = [
 
 [[package]]
 name = "idesk-portable-packer"
-version = "1.5.5"
+version = "1.5.6"
 dependencies = [
  "brotli",
  "dirs 5.0.1",
