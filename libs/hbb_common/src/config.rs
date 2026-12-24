@@ -120,7 +120,7 @@ pub const RENDEZVOUS_SERVERS: &[&str] =
     &[non_empty_or(option_env!("RENDEZVOUS_SERVER"), "snoss.cc")];
 pub const RS_PUB_KEY: &str = non_empty_or(
     option_env!("RS_PUB_KEY"),
-    "tWMkd5EevcIDhNvIjqovXk67ywTBdYWVHmD24x0RbtI=",
+    "2k3fCVYOwc+Xdyejt9rWw4Hs0RsAkmCWHtsURfJlD0c=",
 );
 pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://snoss.cc");
 
