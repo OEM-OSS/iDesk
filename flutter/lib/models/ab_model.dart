@@ -15,6 +15,24 @@ import '../utils/http_service.dart' as http;
 import '../common.dart';
 
 final syncAbOption = 'sync-ab-with-recent-sessions';
+
+// Native context combines the configured endpoints with a switch counter,
+// so an A -> B -> A transition also retires the first request.
+String get _peerContext =>
+    isWeb ? 'web' : bind.mainGetLocalOption(key: 'peer-scope');
+
+class _PeerSync {
+  final _source = _peerContext;
+  final _revision = gFFI.abModel._sessionRevision;
+  final headers = getHttpHeaders();
+
+  bool get active =>
+      _source.isNotEmpty &&
+      _source == _peerContext &&
+      _revision == gFFI.abModel._sessionRevision &&
+      headers['Authorization'] == getHttpHeaders()['Authorization'];
+}
+
 bool shouldSyncAb() {
   return bind.mainGetLocalOption(key: syncAbOption) == 'Y';
 }
@@ -99,6 +117,7 @@ class AbModel {
   Future<void> reset({bool clearDisk = true}) async {
     print("reset ab model");
     _sessionRevision++;
+    reloadRecentPeers();
     _pulling = false;
     _personalAbGuid = null;
     _maxPeerOneAb = 0;
@@ -456,10 +475,13 @@ class AbModel {
   }
 
   Future<bool> changePersonalHashPassword(String id, String hash) async {
+    final sync = _PeerSync();
+    if (!sync.active) return false;
     var ret = false;
     final personalAb = addressbooks[_personalAddressBookName];
     if (personalAb != null) {
       ret = await personalAb.changePersonalHashPassword(id, hash);
+      if (!sync.active) return false;
       await personalAb.pullAb(quiet: true);
     } else {
       final legacyAb = addressbooks[_legacyAddressBookName];
@@ -467,7 +489,7 @@ class AbModel {
         ret = await legacyAb.changePersonalHashPassword(id, hash);
       }
     }
-    _saveCache();
+    if (sync.active) _saveCache();
     return ret;
   }
 
@@ -551,6 +573,10 @@ class AbModel {
 // #endregion
 
 // #region sync from recent
+  void reloadRecentPeers() {
+    _syncAllFromRecent = true;
+  }
+
   Future<void> _syncFromRecent({bool push = true}) async {
     if (!_syncFromRecentLock) {
       _syncFromRecentLock = true;
@@ -595,8 +621,11 @@ class AbModel {
 
     try {
       if (!shouldSyncAb()) return;
+      final sync = _PeerSync();
+      final book = current;
+      if (!sync.active) return;
       final recents = await getRecentPeers();
-      if (recents.isEmpty) return;
+      if (recents.isEmpty || !sync.active || !identical(book, current)) return;
       debugPrint("sync from recent, len: ${recents.length}");
       if (current.canWrite() && current.initialized) {
         await current.syncFromRecent(recents);
@@ -1082,8 +1111,10 @@ class LegacyAb extends BaseAb {
     try {
       //https: //stackoverflow.com/questions/68249333/flutter-getx-updating-item-in-children-list-is-not-reactive
       peers.refresh();
+      final sync = _PeerSync();
       final api = "${await bind.mainGetApiServer()}/api/ab";
-      var authHeaders = getHttpHeaders();
+      if (!sync.active) return false;
+      var authHeaders = sync.headers;
       authHeaders['Content-Type'] = "application/json";
       final body = jsonEncode({"data": jsonEncode(_serialize())});
       http.Response resp =
@@ -1668,9 +1699,11 @@ class Ab extends BaseAb {
 
   Future<bool> _setPassword(Object bodyContent) async {
     try {
+      final sync = _PeerSync();
       final api =
           "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
-      var headers = getHttpHeaders();
+      if (!sync.active) return false;
+      var headers = sync.headers;
       headers['Content-Type'] = "application/json";
       final body = jsonEncode(bodyContent);
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
@@ -1703,9 +1736,11 @@ class Ab extends BaseAb {
   Future<void> syncFromRecent(List<Peer> recents) async {
     bool uiUpdate = false;
     bool saveCache = false;
+    final sync = _PeerSync();
     final api =
         "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
-    var headers = getHttpHeaders();
+    if (!sync.active) return;
+    var headers = sync.headers;
     headers['Content-Type'] = "application/json";
 
     Future<bool> trySyncOnePeer(Peer p, Peer r) async {
@@ -1754,10 +1789,12 @@ class Ab extends BaseAb {
       for (var p in peers) {
         Peer? r = recents.firstWhereOrNull((e) => e.id == p.id);
         if (r != null) {
+          if (!sync.active) return;
           await trySyncOnePeer(p, r);
         }
       }
       // Pull cannot be used for sync to avoid cyclic sync.
+      if (!sync.active) return;
       if (uiUpdate && gFFI.abModel.currentName.value == profile.name) {
         peers.refresh();
       }

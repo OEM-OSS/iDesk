@@ -5,13 +5,15 @@ use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
-    sync::{Mutex, RwLock},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Mutex, RwLock,
+    },
     time::{Duration, Instant, SystemTime},
 };
 
 use anyhow::{anyhow, Result};
 use rand::Rng;
-use regex::Regex;
 use serde as de;
 use serde_derive::{Deserialize, Serialize};
 use serde_json;
@@ -124,6 +126,9 @@ pub const RS_PUB_KEY: &str = non_empty_or(
 );
 pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://snoss.cc");
 
+#[cfg(windows)]
+pub static EXE_API_AND_KEY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();
+
 pub const RENDEZVOUS_PORT: i32 = 21116;
 
 /// Match only this build's ID endpoint. A different port on the same host
@@ -134,6 +139,23 @@ pub fn is_bundled_rendezvous_server(server: &str) -> bool {
         !host.is_empty()
             && address.eq_ignore_ascii_case(&crate::socket_client::check_port(host, RENDEZVOUS_PORT))
     })
+}
+
+/// The same inference is used for live requests and peer storage.
+pub fn default_api_for(host: &str) -> String {
+    if host.is_empty() || is_bundled_rendezvous_server(host) {
+        return API_SERVER.to_owned();
+    }
+    let api = crate::socket_client::increase_port(host, -2);
+    if api != host {
+        return format!("http://{api}");
+    }
+    let host = if crate::is_ipv6_str(host) && !host.starts_with('[') {
+        format!("[{host}]")
+    } else {
+        host.to_owned()
+    };
+    format!("http://{}:{}", host, RENDEZVOUS_PORT - 2)
 }
 
 // These ports are for client listeners only, separate from the server ports.
@@ -293,6 +315,9 @@ pub struct Resolution {
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq)]
 pub struct PeerConfig {
+    // Storage identity belongs to the connection, never to the contents of a TOML file.
+    #[serde(skip, default = "PeerScope::unbound")]
+    pub scope: PeerScope,
     #[serde(default, deserialize_with = "deserialize_vec_u8")]
     pub password: Vec<u8>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -423,6 +448,7 @@ pub struct PeerConfig {
 impl Default for PeerConfig {
     fn default() -> Self {
         Self {
+            scope: PeerScope::current(),
             password: Default::default(),
             trusted_device_v2: Default::default(),
             size: Default::default(),
@@ -658,6 +684,7 @@ impl Config2 {
         if *lock == cfg {
             return false;
         }
+        note_server_change(&lock.options, &cfg.options);
         *lock = cfg;
         lock.store();
         true
@@ -670,6 +697,7 @@ impl Config2 {
         if *current == incoming {
             return false;
         }
+        note_server_change(&current.options, &incoming.options);
         *current = incoming;
         current.store();
         true
@@ -770,7 +798,65 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
     }
 }
 
+const SERVER_OPTIONS: [&str; 5] = [
+    "custom-rendezvous-server",
+    "api-server",
+    "key",
+    "relay-server",
+    "websocket-port",
+];
+static SERVER_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+// Update while the write lock is held, so A -> B -> A also invalidates in-flight work.
+fn note_server_change(old: &HashMap<String, String>, new: &HashMap<String, String>) {
+    if SERVER_OPTIONS.iter().any(|&k| old.get(k) != new.get(k)) {
+        SERVER_EPOCH.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
 impl Config {
+    pub fn server_epoch() -> u64 {
+        SERVER_EPOCH.load(Ordering::Acquire)
+    }
+
+    pub fn peer_scope() -> String {
+        Self::peer_scope_for(&Self::get_options())
+    }
+
+    pub fn peer_scope_for(options: &HashMap<String, String>) -> String {
+        use sha2::{Digest, Sha256};
+        let configured = |k: &str| options.get(k).filter(|v| !v.is_empty()).map(String::as_str);
+        let exe = EXE_RENDEZVOUS_SERVER.read().unwrap();
+        let prod = PROD_RENDEZVOUS_SERVER.read().unwrap();
+        let custom = configured("custom-rendezvous-server");
+        let host = custom
+            .or_else(|| (!exe.is_empty()).then_some(exe.as_str()))
+            .or_else(|| (!prod.is_empty()).then_some(prod.as_str()))
+            .unwrap_or(RENDEZVOUS_SERVERS[0]);
+        let mut api = configured("api-server").unwrap_or_default().to_owned();
+        let mut key = configured("key").unwrap_or_default().to_owned();
+        #[cfg(windows)]
+        if custom.is_none() {
+            if let Some((exe_api, exe_key)) = EXE_API_AND_KEY.get() {
+                if api.is_empty() {
+                    api.clone_from(exe_api);
+                }
+                if key.is_empty() {
+                    key.clone_from(exe_key);
+                }
+            }
+        }
+        if api.is_empty() {
+            api = default_api_for(&host.to_ascii_lowercase());
+        }
+        if key.is_empty() && is_bundled_rendezvous_server(host) {
+            key = RS_PUB_KEY.to_owned();
+        }
+        let host = crate::socket_client::check_port(host, RENDEZVOUS_PORT).to_ascii_lowercase();
+        let identity = serde_json::json!([host, api.trim_end_matches('/'), key]);
+        format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
+    }
+
     fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
         suffix: &str,
     ) -> T {
@@ -1369,8 +1455,44 @@ impl Config {
         if config.options == v {
             return;
         }
+        note_server_change(&config.options, &v);
         config.options = v;
         config.store();
+    }
+
+    /// Apply only the supplied policy keys. The epoch check and merge must share
+    /// the server settings write lock so a concurrent switch cannot be undone.
+    pub fn apply_option_patch_if_current(epoch: u64, patch: HashMap<String, String>) -> bool {
+        let mut changes = HashMap::new();
+        for (key, value) in patch {
+            if SERVER_OPTIONS.contains(&key.as_str()) {
+                return false;
+            }
+            let keep = is_option_can_save(&OVERWRITE_SETTINGS, &key, &DEFAULT_SETTINGS, &value)
+                && (!value.is_empty()
+                    || DEFAULT_SETTINGS.read().unwrap().get(&key).map_or(false, |v| !v.is_empty()));
+            changes.insert(key, keep.then_some(value));
+        }
+        let mut current = CONFIG2.write().unwrap();
+        if Self::server_epoch() != epoch {
+            return false;
+        }
+        let mut changed = false;
+        for (key, value) in changes {
+            if current.options.get(&key) == value.as_ref() {
+                continue;
+            }
+            changed = true;
+            if let Some(value) = value {
+                current.options.insert(key, value);
+            } else {
+                current.options.remove(&key);
+            }
+        }
+        if changed {
+            current.store();
+        }
+        true
     }
 
     /// Replaces the options while keeping each preserved key's stored value or absence.
@@ -1382,6 +1504,7 @@ impl Config {
         let mut current = CONFIG2.write().unwrap();
         current.preserve_keys(&mut options, preserved_keys);
         if current.options != options {
+            note_server_change(&current.options, &options);
             current.options = options;
             current.store();
         }
@@ -1405,6 +1528,9 @@ impl Config {
         if !is_option_can_save(&OVERWRITE_SETTINGS, &k, &DEFAULT_SETTINGS, &v) {
             let mut config = CONFIG2.write().unwrap();
             if config.options.remove(&k).is_some() {
+                if SERVER_OPTIONS.contains(&k.as_str()) {
+                    SERVER_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
                 config.store();
             }
             return;
@@ -1412,6 +1538,9 @@ impl Config {
         let mut config = CONFIG2.write().unwrap();
         let v2 = if v.is_empty() { None } else { Some(&v) };
         if v2 != config.options.get(&k) {
+            if SERVER_OPTIONS.contains(&k.as_str()) {
+                SERVER_EPOCH.fetch_add(1, Ordering::AcqRel);
+            }
             if v2.is_none() {
                 config.options.remove(&k);
             } else {
@@ -1822,12 +1951,63 @@ impl Config {
 const PEERS: &str = "peers";
 static PEER_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+/// Keep explicit destinations in their existing locations. An unqualified ID
+/// only identifies a peer within one server. Old unscoped IDs stay on disk but
+/// cannot safely be assigned to whichever server happens to be selected now.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PeerScope(String);
+
+impl PeerScope {
+    // Deserializing a file (including inside the peer write lock) must not
+    // consult the live options. load_in binds the observed path after decoding.
+    fn unbound() -> Self {
+        Self("unbound".to_owned())
+    }
+
+    pub fn current() -> Self {
+        Self(Config::peer_scope())
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub fn is_server_id(id: &str) -> bool {
+        !id.is_empty()
+            && !id.contains('@')
+            && (!id.contains(['.', ':']) || !(crate::is_ip_str(id) || crate::is_domain_port_str(id)))
+    }
+
+    fn directory(&self) -> PathBuf {
+        Config::path(PEERS).join(&self.0)
+    }
+
+    fn path(&self, id: &str) -> PathBuf {
+        let dir = if Self::is_server_id(id) {
+            self.directory()
+        } else {
+            Config::path(PEERS)
+        };
+        let name = if id.contains(['<', '>', ':', '/', '\\', '|', '?', '*']) {
+            format!("base64_{}", base64::encode(id, base64::Variant::Original))
+        } else {
+            id.to_string()
+        };
+        Config::with_extension(dir.join(name))
+    }
+}
+
 impl PeerConfig {
     pub fn load(id: &str) -> PeerConfig {
+        Self::load_in(id, &PeerScope::current())
+    }
+
+    pub fn load_in(id: &str, scope: &PeerScope) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
-        match confy::load_path(Self::path(id)) {
+        match confy::load_path(scope.path(id)) {
             Ok(config) => {
                 let mut config: PeerConfig = config;
+                config.scope = scope.clone();
                 let mut store = false;
                 let (password, _, store2) =
                     decrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION);
@@ -1849,13 +2029,13 @@ impl PeerConfig {
                 config
             }
             Err(err) => {
-                if let confy::ConfyError::GeneralLoadError(err) = &err {
-                    if err.kind() == std::io::ErrorKind::NotFound {
-                        return Default::default();
-                    }
+                if !matches!(&err, confy::ConfyError::GeneralLoadError(io) if io.kind() == std::io::ErrorKind::NotFound) {
+                    log::error!("Failed to load peer config '{}': {}", id, err);
                 }
-                log::error!("Failed to load peer config '{}': {}", id, err);
-                Default::default()
+                Self {
+                    scope: scope.clone(),
+                    ..Default::default()
+                }
             }
         }
     }
@@ -1876,7 +2056,8 @@ impl PeerConfig {
         }
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         // A stale settings snapshot must not overwrite a newly issued credential.
-        config.trusted_device_v2 = match try_load_path_for_store::<Self>(Self::path(id)) {
+        let path = self.scope.path(id);
+        config.trusted_device_v2 = match try_load_path_for_store::<Self>(path.clone()) {
             Ok(stored) => stored.trusted_device_v2,
             Err(err) => {
                 crate::throttled_log!(
@@ -1889,15 +2070,19 @@ impl PeerConfig {
                 return;
             }
         };
-        if let Err(err) = store_path(Self::path(id), config) {
+        if let Err(err) = store_path(path, config) {
             log::error!("Failed to store config: {}", err);
         }
         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
     }
 
     pub fn get_trusted_device_v2(id: &str) -> crate::ResultType<String> {
+        Self::get_trusted_device_in(id, &PeerScope::current())
+    }
+
+    pub fn get_trusted_device_in(id: &str, scope: &PeerScope) -> crate::ResultType<String> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        let config: Self = try_load_path(Self::path(id))?;
+        let config: Self = try_load_path(scope.path(id))?;
         Ok(config.trusted_device_v2)
     }
 
@@ -1906,35 +2091,31 @@ impl PeerConfig {
         value: String,
         info: PeerInfoSerde,
     ) -> crate::ResultType<()> {
+        Self::set_trusted_device_in(id, &PeerScope::current(), value, info)
+    }
+
+    pub fn set_trusted_device_in(
+        id: &str,
+        scope: &PeerScope,
+        value: String,
+        info: PeerInfoSerde,
+    ) -> crate::ResultType<()> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        let mut config: Self = try_load_path(Self::path(id))?;
+        let path = scope.path(id);
+        let mut config: Self = try_load_path(path.clone())?;
         config.trusted_device_v2 = value;
         config.info = info;
-        store_path(Self::path(id), config)
+        store_path(path, config)
     }
 
     pub fn remove(id: &str) {
+        let path = Self::path(id);
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        fs::remove_file(Self::path(id)).ok();
+        fs::remove_file(path).ok();
     }
 
-    fn path(id: &str) -> PathBuf {
-        //If the id contains invalid chars, encode it
-        let forbidden_paths = Regex::new(r".*[<>:/\\|\?\*].*");
-        let path: PathBuf;
-        if let Ok(forbidden_paths) = forbidden_paths {
-            let id_encoded = if forbidden_paths.is_match(id) {
-                "base64_".to_string() + base64::encode(id, base64::Variant::Original).as_str()
-            } else {
-                id.to_string()
-            };
-            path = [PEERS, id_encoded.as_str()].iter().collect();
-        } else {
-            log::warn!("Regex create failed: {:?}", forbidden_paths.err());
-            // fallback for failing to create this regex.
-            path = [PEERS, id.replace(":", "_").as_str()].iter().collect();
-        }
-        Config::with_extension(Config::path(path))
+    pub fn path(id: &str) -> PathBuf {
+        PeerScope::current().path(id)
     }
 
     // The number of peers to load in the first round when showing the peers card list in the main window.
@@ -1946,9 +2127,11 @@ impl PeerConfig {
     pub fn get_vec_id_modified_time_path(
         id_filters: &Option<Vec<String>>,
     ) -> Vec<(String, SystemTime, PathBuf)> {
-        if let Ok(peers) = Config::path(PEERS).read_dir() {
-            let mut vec_id_modified_time_path = peers
-                .into_iter()
+        let scope = PeerScope::current();
+        let mut files = Vec::new();
+        for dir in [scope.directory(), Config::path(PEERS)] {
+            let Ok(peers) = dir.read_dir() else { continue };
+            let matches = peers
                 .filter_map(|res| match res {
                     Ok(res) => {
                         let p = res.path();
@@ -1978,7 +2161,10 @@ impl PeerConfig {
                     };
                     (id_decoded_string, p)
                 })
-                .filter(|(id, _)| {
+                .filter(|(id, p)| {
+                    if *p != scope.path(id) {
+                        return false;
+                    }
                     let Some(filters) = id_filters else {
                         return true;
                     };
@@ -1987,13 +2173,11 @@ impl PeerConfig {
                 .map(|(id, p)| {
                     let t = crate::get_modified_time(&p);
                     (id, t, p)
-                })
-                .collect::<Vec<_>>();
-            vec_id_modified_time_path.sort_unstable_by(|a, b| b.1.cmp(&a.1));
-            vec_id_modified_time_path
-        } else {
-            vec![]
+                });
+            files.extend(matches);
         }
+        files.sort_unstable_by(|a, b| b.1.cmp(&a.1));
+        files
     }
 
     #[inline]
@@ -2070,10 +2254,12 @@ impl PeerConfig {
             return (vec![], from);
         }
 
+        let scope = PeerScope::current();
         let peers: Vec<_> = all[from..to]
             .iter()
+            .filter(|(id, _, p)| *p == scope.path(id))
             .map(|(id, t, p)| {
-                let c = PeerConfig::load(&id);
+                let c = PeerConfig::load_in(id, &scope);
                 if c.info.platform.is_empty() {
                     fs::remove_file(p).ok();
                 }
@@ -3173,6 +3359,48 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
+
+    #[test]
+    fn peer_history_uses_effective_server_identity() {
+        let scope = |host: &str, api: &str, key: &str| {
+            PeerScope(Config::peer_scope_for(&HashMap::from([
+                ("custom-rendezvous-server".into(), host.to_owned()),
+                ("api-server".into(), api.to_owned()),
+                ("key".into(), key.to_owned()),
+            ])))
+        };
+        let a = scope("a.invalid", "", "one");
+        let b = scope("b.invalid", "", "one");
+        assert_eq!(a, scope("A.invalid:21116", "", "one"));
+        assert_eq!(a, scope("A.invalid:21116", "http://a.invalid:21114/", "one"));
+        assert_ne!(a, scope("a.invalid", "", "two"));
+        assert_ne!(a, scope("a.invalid", "https://api.invalid", "one"));
+        assert_ne!(a.path("1234567890"), b.path("1234567890"));
+        assert_ne!(a.path("1234567890"), Config::path("peers/1234567890.toml"));
+        for id in ["1234567890@a.invalid", "192.0.2.1", "host.invalid:21218"] {
+            assert!(!PeerScope::is_server_id(id));
+            assert_eq!(a.path(id), b.path(id));
+        }
+    }
+
+    #[test]
+    fn late_peer_write_stays_on_its_original_server() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = format!("scope-test-{}", rand::random::<u64>());
+        let a = PeerScope("test-a".into());
+        let b = PeerScope("test-b".into());
+        let mut first = PeerConfig::load_in(&id, &a);
+        let mut second = PeerConfig::load_in(&id, &b);
+        second.password = vec![2; 32];
+        second.store(&id);
+        first.password = vec![1; 32];
+        first.store(&id);
+        assert_eq!(PeerConfig::load_in(&id, &a).password, first.password);
+        assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
+        for scope in [a, b] {
+            fs::remove_file(scope.path(&id)).unwrap();
+        }
+    }
 
     #[test]
     fn local_account_requires_a_matching_issuer_and_a_token() {

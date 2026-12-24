@@ -601,20 +601,12 @@ impl UI {
         allow_err!(std::process::Command::new(p).arg(url).spawn());
     }
 
-    fn http_request(&self, url: String, method: String, body: Option<String>, header: String) {
-        http_request(url, method, body, header)
-    }
-
     fn post_request(&self, url: String, body: String, header: String) {
         post_request(url, body, header)
     }
 
     fn get_async_job_status(&self) -> String {
         get_async_job_status()
-    }
-
-    fn get_http_status(&self, url: String) -> Option<String> {
-        get_async_http_status(url)
     }
 
     fn t(&self, name: String) -> String {

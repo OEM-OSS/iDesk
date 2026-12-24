@@ -54,22 +54,16 @@ class HttpService {
 
     String headersJson = jsonEncode(headers);
     String methodName = method.toString().split('.').last;
-    await bind.mainHttpRequest(
+    final resJson = await bind.mainHttpRequest(
         url: url.toString(),
         method: methodName.toLowerCase(),
         body: body,
-        header: headersJson);
-
-    var resJson = await _pollForResponse(url.toString());
+        header: headersJson).first;
     _checkAccount(url, auth);
     return _parseHttpResponse(resJson);
   }
 
-  // Bounds only the pure-Dart branch below, which the OS would otherwise
-  // let hang forever (e.g. a black-holed TLS handshake), see #15700.
-  // The Rust branch has its own 12s-per-attempt timeouts and must be
-  // awaited to completion: a Dart-side timeout there would race the
-  // URL-keyed ASYNC_HTTP_STATUS entry of the abandoned request.
+  // The Rust branch has its own per-attempt timeouts.
   static const _requestTimeout = Duration(seconds: 30);
 
   Future<http.Response> _pollFlutterHttp(
@@ -110,20 +104,6 @@ class HttpService {
     } finally {
       client.close();
     }
-  }
-
-  Future<String> _pollForResponse(String url) async {
-    String? responseJson = " ";
-    while (responseJson == " ") {
-      responseJson = await bind.mainGetHttpStatus(url: url);
-      if (responseJson == null) {
-        throw Exception('The HTTP request failed');
-      }
-      if (responseJson == " ") {
-        await Future.delayed(const Duration(milliseconds: 100));
-      }
-    }
-    return responseJson!;
   }
 
   http.Response _parseHttpResponse(String responseJson) {

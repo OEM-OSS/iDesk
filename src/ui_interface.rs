@@ -63,7 +63,6 @@ lazy_static::lazy_static! {
         video_conn_count: 0,
     }));
     static ref ASYNC_JOB_STATUS : Arc<Mutex<String>> = Default::default();
-    static ref ASYNC_HTTP_STATUS : Arc<Mutex<HashMap<String, String>>> = Arc::new(Mutex::new(HashMap::new()));
     static ref TEMPORARY_PASSWD : Arc<Mutex<String>> = Arc::new(Mutex::new("".to_owned()));
     static ref IS_REMOTE_MODIFY_ENABLED_BY_CONTROL_PERMISSIONS : Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
 }
@@ -926,9 +925,9 @@ pub fn discover() {
 }
 
 #[cfg(feature = "flutter")]
-pub fn peer_to_map(id: String, p: PeerConfig) -> HashMap<&'static str, String> {
+pub fn peer_to_map(id: String, p: PeerConfig, for_ab: bool) -> HashMap<&'static str, String> {
     use hbb_common::sodiumoxide::base64;
-    HashMap::<&str, String>::from_iter([
+    let mut peer = HashMap::<&str, String>::from_iter([
         ("id", id),
         ("username", p.info.username.clone()),
         ("hostname", p.info.hostname.clone()),
@@ -937,11 +936,11 @@ pub fn peer_to_map(id: String, p: PeerConfig) -> HashMap<&'static str, String> {
             "alias",
             p.options.get("alias").unwrap_or(&"".to_owned()).to_owned(),
         ),
-        (
-            "hash",
-            base64::encode(p.password, base64::Variant::Original),
-        ),
-    ])
+    ]);
+    if for_ab {
+        peer.insert("hash", base64::encode(p.password, base64::Variant::Original));
+    }
+    peer
 }
 
 #[cfg(feature = "flutter")]
@@ -982,34 +981,6 @@ pub fn get_uuid() -> String {
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
 pub fn change_id(_id: String) {
     *ASYNC_JOB_STATUS.lock().unwrap() = ID_CHANGE_DISABLED.to_owned();
-}
-
-#[inline]
-pub fn http_request(url: String, method: String, body: Option<String>, header: String) {
-    // Respond to concurrent requests for resources
-    let current_request = ASYNC_HTTP_STATUS.clone();
-    current_request
-        .lock()
-        .unwrap()
-        .insert(url.clone(), " ".to_owned());
-    std::thread::spawn(move || {
-        let res = match crate::http_request_sync(url.clone(), method, body, header) {
-            Err(err) => {
-                log::error!("{}", err);
-                err.to_string()
-            }
-            Ok(text) => text,
-        };
-        current_request.lock().unwrap().insert(url, res);
-    });
-}
-
-#[inline]
-pub fn get_async_http_status(url: String) -> Option<String> {
-    match ASYNC_HTTP_STATUS.lock().unwrap().get(&url) {
-        None => None,
-        Some(_str) => Some(_str.to_string()),
-    }
 }
 
 #[inline]
@@ -1220,6 +1191,21 @@ pub(crate) fn account_scope() -> String {
     scope_for(&api, &id)
 }
 
+// A desktop IPC update can temporarily put the UI's account and the native
+// peer store on different servers. Do not sync recents during that transition.
+pub(crate) fn peer_context() -> String {
+    let epoch = Config::server_epoch();
+    let scope = Config::peer_scope();
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if scope != Config::peer_scope_for(&OPTIONS.lock().unwrap()) {
+        return String::new();
+    }
+    if epoch != Config::server_epoch() {
+        return String::new();
+    }
+    format!("{epoch}:{scope}")
+}
+
 // The rendezvous socket is chosen by the service, which can switch
 // destinations before the UI receives its next options notification.
 pub(crate) fn account_token_matches(server: &str, token: &str) -> bool {
@@ -1238,6 +1224,18 @@ pub(crate) fn reconcile_account() {
 }
 
 fn reconcile_account_inner(wait_for_logout: bool) {
+    #[cfg(feature = "flutter")]
+    {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NOTIFIED: AtomicU64 = AtomicU64::new(0);
+        let epoch = Config::server_epoch();
+        if NOTIFIED.swap(epoch, Ordering::AcqRel) != epoch {
+            let _ = crate::flutter::push_global_event(
+                crate::flutter::APP_TYPE_MAIN,
+                r#"{"name":"peer_scope_changed"}"#.to_owned(),
+            );
+        }
+    }
     let Some((issuer, token)) = LocalConfig::clear_other_account(&account_scope()) else {
         return;
     };

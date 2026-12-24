@@ -3,7 +3,7 @@ use base::message_proto::{login_response, message, LoginResponse, Message};
 use hbb_common::{
     anyhow::anyhow,
     bail,
-    config::{Config, PeerConfig, PeerInfoSerde},
+    config::{Config, PeerConfig, PeerInfoSerde, PeerScope},
     password_security::symmetric_crypt,
     tokio, ResultType,
 };
@@ -61,14 +61,22 @@ impl Session {
         let Some(key) = key.filter(|_| secured) else {
             return Ok(Self::default());
         };
-        let mut servers = login
-            .other_server
-            .as_ref()
-            .map(|(_, server, _)| vec![server.clone()])
-            .unwrap_or_else(Config::get_rendezvous_servers);
+        let mut servers = if let Some((_, server, _)) = login.other_server.as_ref() {
+            vec![server.clone()]
+        } else {
+            // The handshake may have finished after a server switch. Do not
+            // store a grant under a different issuer's server list.
+            let epoch = Config::server_epoch();
+            let servers = Config::get_rendezvous_servers();
+            if login.scope != PeerScope::current() || epoch != Config::server_epoch() {
+                return Ok(Self::default());
+            }
+            servers
+        };
         servers.sort();
         let namespace = serde_json::to_string(&servers)?;
-        let credentials = Credentials::new(login.get_id().to_owned(), namespace, key)?;
+        let mut credentials = Credentials::new(login.get_id().to_owned(), namespace, key)?;
+        credentials.scope = login.scope.clone();
         Ok(Self {
             credentials: Some(credentials),
             ..Default::default()
@@ -155,6 +163,7 @@ struct SavedToken {
 #[derive(Clone)]
 pub(super) struct Credentials {
     peer_id: String,
+    scope: PeerScope,
     issuer: Issuer,
 }
 
@@ -162,6 +171,7 @@ impl Credentials {
     fn direct_ip(peer_id: &str) -> Self {
         Self {
             peer_id: peer_id.to_owned(),
+            scope: PeerScope::current(),
             issuer: Issuer {
                 namespace: format!("direct-ip:{peer_id}"),
                 public_key: None,
@@ -172,6 +182,7 @@ impl Credentials {
     pub fn new(peer_id: String, namespace: String, public_key: &[u8]) -> ResultType<Self> {
         Ok(Self {
             peer_id,
+            scope: PeerScope::current(),
             issuer: Issuer {
                 namespace,
                 public_key: Some(
@@ -184,7 +195,7 @@ impl Credentials {
     }
 
     pub fn load(&self) -> ResultType<Option<Vec<u8>>> {
-        let value = PeerConfig::get_trusted_device_v2(&self.peer_id)?;
+        let value = PeerConfig::get_trusted_device_in(&self.peer_id, &self.scope)?;
         match self.decode(&value) {
             Ok(token) => Ok(token),
             Err(error) => {
@@ -223,6 +234,11 @@ impl Credentials {
             issuer: self.issuer.clone(),
             ciphertext,
         };
-        PeerConfig::set_trusted_device_v2(&self.peer_id, serde_json::to_string(&saved)?, info)
+        PeerConfig::set_trusted_device_in(
+            &self.peer_id,
+            &self.scope,
+            serde_json::to_string(&saved)?,
+            info,
+        )
     }
 }

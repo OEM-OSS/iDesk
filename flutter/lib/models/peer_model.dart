@@ -246,7 +246,19 @@ class Peers extends ChangeNotifier {
     }
   }
 
+  void clearServerPeers() {
+    peers = [];
+    restPeerIds = [];
+    event = UpdateEvent.load;
+    notifyListeners();
+  }
+
   void _updatePeers(Map<String, dynamic> evt) {
+    final source = evt['peer_scope'];
+    if (source != null &&
+        (source == '' || source != bind.mainGetLocalOption(key: 'peer-scope'))) {
+      return;
+    }
     final onlineStates = _getOnlineStates();
     if (getInitPeers != null) {
       peers = getInitPeers?.call() ?? [];
