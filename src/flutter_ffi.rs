@@ -2498,6 +2498,12 @@ pub fn main_update_me() -> SyncReturn<bool> {
 
 pub fn set_cur_session_id(session_id: SessionID) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
+        // Selecting a camera tab must preserve the desktop hook's keyboard mode.
+        #[cfg(windows)]
+        if session.is_view_camera() {
+            super::flutter::set_cur_session_id(session_id);
+            return;
+        }
         set_cur_session_id_(session_id, &session.get_keyboard_mode())
     }
 }
