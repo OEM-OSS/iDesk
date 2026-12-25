@@ -64,8 +64,13 @@ class AbModel {
   // GUIDs belong to one authenticated API session. Names may collide or change.
   final RxString _currentKey = ''.obs;
   String get currentKey => _currentKey.value;
-  String get personalKey => addressbooks.entries
-      .firstWhereOrNull((entry) => entry.value.isPersonal())?.key ?? '';
+  String get personalKey {
+    for (final entry in addressbooks.entries) {
+      if (entry.value.isPersonal()) return entry.key;
+    }
+    return '';
+  }
+
   final _dummyAb = DummyAb();
   BaseAb get current => addressbooks[currentKey] ?? _dummyAb;
 
