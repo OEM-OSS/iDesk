@@ -297,6 +297,7 @@ class IDeskMultiWindowManager {
     String loginMethod = '',
     required String peerScope,
     bool? forceRelay,
+    bool addressBookRelay = false,
     String? switchUuid,
     bool? isRDP,
     bool? isSharedPassword,
@@ -307,7 +308,8 @@ class IDeskMultiWindowManager {
       "id": remoteId,
       "peerScope": peerScope,
       "password": password,
-      "forceRelay": forceRelay
+      "forceRelay": forceRelay,
+      "addressBookRelay": addressBookRelay
     };
     if (switchUuid != null) {
       params['switch_uuid'] = switchUuid;
@@ -345,6 +347,7 @@ class IDeskMultiWindowManager {
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
+    bool addressBookRelay = false,
   }) async {
     return await newSession(
       WindowType.RemoteDesktop,
@@ -355,6 +358,7 @@ class IDeskMultiWindowManager {
       loginMethod: loginMethod,
       peerScope: peerScope,
       forceRelay: forceRelay,
+      addressBookRelay: addressBookRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
     );
@@ -367,6 +371,7 @@ class IDeskMultiWindowManager {
     required String peerScope,
     bool? isSharedPassword,
     bool? forceRelay,
+    bool addressBookRelay = false,
     String? connToken,
   }) async {
     return await newSession(
@@ -378,6 +383,7 @@ class IDeskMultiWindowManager {
       loginMethod: loginMethod,
       peerScope: peerScope,
       forceRelay: forceRelay,
+      addressBookRelay: addressBookRelay,
       isSharedPassword: isSharedPassword,
       connToken: connToken,
     );
@@ -391,6 +397,7 @@ class IDeskMultiWindowManager {
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
+    bool addressBookRelay = false,
     String? connToken,
   }) async {
     return await newSession(
@@ -402,6 +409,7 @@ class IDeskMultiWindowManager {
       loginMethod: loginMethod,
       peerScope: peerScope,
       forceRelay: forceRelay,
+      addressBookRelay: addressBookRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
       connToken: connToken,
@@ -416,6 +424,7 @@ class IDeskMultiWindowManager {
     required String peerScope,
     bool? isSharedPassword,
     bool? forceRelay,
+    bool addressBookRelay = false,
     String? connToken,
   }) async {
     return await newSession(
@@ -427,6 +436,7 @@ class IDeskMultiWindowManager {
       loginMethod: loginMethod,
       peerScope: peerScope,
       forceRelay: forceRelay,
+      addressBookRelay: addressBookRelay,
       isRDP: isRDP,
       isSharedPassword: isSharedPassword,
       connToken: connToken,
@@ -440,6 +450,7 @@ class IDeskMultiWindowManager {
     required String peerScope,
     bool? isSharedPassword,
     bool? forceRelay,
+    bool addressBookRelay = false,
     String? connToken,
   }) async {
     // Iterate through terminal windows in reverse order to prioritize
@@ -458,6 +469,7 @@ class IDeskMultiWindowManager {
       "peerScope": peerScope,
       "password": password,
       "forceRelay": forceRelay,
+      "addressBookRelay": addressBookRelay,
       "isSharedPassword": isSharedPassword,
       "connToken": connToken,
     };

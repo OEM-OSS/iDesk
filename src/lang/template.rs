@@ -454,6 +454,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Your Device", ""),
         ("empty_recent_tip", ""),
         ("empty_favorite_tip", ""),
+        ("legacy_favorites_tip", ""),
         ("empty_lan_tip", ""),
         ("empty_address_book_tip", ""),
         ("Empty Username", ""),

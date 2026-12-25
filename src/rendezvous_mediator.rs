@@ -296,12 +296,18 @@ async fn wait_for_retry(delay: f32, restarted: tokio::sync::futures::Notified<'_
     }
 }
 
-// A late registration reply still establishes readiness. Bound the first
-// sample to one second and keep ignoring late samples after publication.
+// Only a successful registration can publish a positive online state.
+// An immediate reply (including the second leg of a PK request) may have
+// no separate timer sample.
+fn registration_ready(reply: &RegisterPkResponse) -> bool {
+    matches!(reply.result.enum_value(), Ok(register_pk_response::Result::OK))
+}
+
+// Bound the first successful sample to one second and ignore later outliers.
 fn registration_latency_us(latency: i64, published: i64) -> Option<i64> {
     const MAX_SAMPLE_US: i64 = 1_000_000;
     match latency {
-        0..=MAX_SAMPLE_US => Some(latency),
+        0..=MAX_SAMPLE_US => Some(latency.max(1)),
         n if n > MAX_SAMPLE_US && published <= 0 => Some(MAX_SAMPLE_US),
         _ => None,
     }
@@ -448,7 +454,7 @@ impl RendezvousMediator {
         let mut old_latency = 0;
         let mut ema_latency = 0;
         loop {
-            let mut update_latency = || {
+            let mut update_latency = |ready: bool| {
                 last_register_resp = Some(Instant::now());
                 fails = 0;
                 reg_timeout = MIN_REG_TIMEOUT;
@@ -456,6 +462,15 @@ impl RendezvousMediator {
                     .take()
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
+                if !ready {
+                    // The host replied, so keep the normal retry cadence.
+                    // Forget the old sample so even a similar or late success
+                    // republishes readiness after the rejection.
+                    old_latency = 0;
+                    ema_latency = 0;
+                    Config::update_latency(&host, 0);
+                    return;
+                }
                 let Some(mut latency) = registration_latency_us(elapsed, old_latency) else {
                     return;
                 };
@@ -549,18 +564,23 @@ impl RendezvousMediator {
         msg: Option<rendezvous_message::Union>,
         sink: Sink<'_>,
         server: &ServerPtr,
-        update_latency: &mut impl FnMut(),
+        update_latency: &mut impl FnMut(bool),
     ) -> ResultType<()> {
         match msg {
             Some(rendezvous_message::Union::RegisterPeerResponse(rpr)) => {
-                update_latency();
+                // A late UDP heartbeat cannot undo a more recent PK rejection.
+                update_latency(!rpr.request_pk && Config::get_host_key_confirmed(&self.host_prefix));
                 if rpr.request_pk {
+                    Config::set_host_key_confirmed(&self.host_prefix, false);
                     log::info!("request_pk received from {}", self.host);
                     self.register_pk(sink).await?;
                 }
             }
             Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
-                update_latency();
+                if !registration_ready(&rpr) {
+                    Config::set_host_key_confirmed(&self.host_prefix, false);
+                    update_latency(false);
+                }
                 match rpr.result.enum_value() {
                     Ok(register_pk_response::Result::OK) => {
                         Config::set_key_confirmed(true);
@@ -569,6 +589,7 @@ impl RendezvousMediator {
                         NEEDS_DEPLOY.store(false, Ordering::SeqCst);
                         #[cfg(target_os = "android")]
                         reset_needs_deploy_notification();
+                        update_latency(true);
                     }
                     Ok(register_pk_response::Result::UUID_MISMATCH) => {
                         self.handle_uuid_mismatch(sink).await?;
@@ -582,12 +603,11 @@ impl RendezvousMediator {
                         // not currently registered. Covers the case where an online device
                         // was deleted by an admin while running.
                         Config::set_key_confirmed(false);
-                        Config::set_host_key_confirmed(&self.host_prefix, false);
                         #[cfg(target_os = "android")]
                         notify_android_needs_deploy();
                     }
-                    _ => {
-                        log::error!("unknown RegisterPkResponse");
+                    result => {
+                        log::warn!("Registration rejected by {}: {:?}", self.host, result);
                     }
                 }
                 if rpr.keep_alive > 0 {
@@ -663,10 +683,11 @@ impl RendezvousMediator {
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
         Config::set_host_key_confirmed(&rz.host_prefix, false);
         loop {
-            let mut update_latency = || {
-                let latency = last_register_sent
+            let mut update_latency = |ready: bool| {
+                let elapsed = last_register_sent
                     .map(|x| x.elapsed().as_micros() as i64)
                     .unwrap_or(0);
+                let latency = if ready { elapsed.max(1) } else { 0 };
                 Config::update_latency(&host, latency);
                 log::debug!("Latency of {}: {}ms", host, latency as f64 / 1000.);
             };
@@ -1804,6 +1825,27 @@ mod tests {
         SHOULD_EXIT, TCP_PUNCHES, UDP_PUNCHES,
     };
     use hbb_common::protobuf::Message as _;
+
+    #[test]
+    fn only_a_successful_pk_response_restores_readiness() {
+        use hbb_common::rendezvous_proto::{register_pk_response::Result as Status, RegisterPkResponse};
+        let mut response = RegisterPkResponse::default();
+        for status in [
+            Status::TOO_FREQUENT,
+            Status::SERVER_ERROR,
+            Status::UUID_MISMATCH,
+            Status::NOT_DEPLOYED,
+            Status::INVALID_ID_FORMAT,
+            Status::NOT_SUPPORT,
+            Status::ID_EXISTS,
+        ] {
+            response.result = status.into();
+            assert!(!super::registration_ready(&response));
+            response.result = Status::OK.into();
+            assert!(super::registration_ready(&response));
+        }
+        assert_eq!(super::registration_latency_us(0, 0), Some(1));
+    }
 
     #[test]
     fn late_registration_reply_marks_host_ready_without_skewing_later_samples() {

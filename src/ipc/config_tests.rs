@@ -27,7 +27,10 @@ async fn check_server_write_failure(client: &mut ConnectionTmpl<ConnClient>) -> 
     let original = Config::get_options();
     let mut changed = original.clone();
     changed.insert(keys::OPTION_RELAY_SERVER.into(), "relay.invalid".into());
-    let request = Data::Options(Some(changed.clone()));
+    let request = Data::UpdateOptions {
+        value: changed.clone(),
+        server_update: true,
+    };
     let epoch = Config::server_epoch();
     let path = Config2::file();
     let saved = fs::read(&path)?;
@@ -55,8 +58,31 @@ async fn check_server_write_failure(client: &mut ConnectionTmpl<ConnClient>) -> 
         let disk: Config2 = config::load_path(path.clone());
         assert_eq!(disk.options[keys::OPTION_RELAY_SERVER], "relay.invalid");
     }
+    // Both an older desktop and a new one with a read-only user profile
+    // can hold the original table after the service has accepted a switch.
+    let mut stale = original.clone();
+    stale.insert(keys::OPTION_DISABLE_UDP.into(), "Y".into());
+    for request in [
+        Data::Options(Some(stale.clone())),
+        Data::UpdateOptions { value: stale.clone(), server_update: false },
+    ] {
+        client.send(&request).await?;
+        assert!(matches!(
+            client.next_timeout(TIMEOUT_MS).await?,
+            Some(Data::SecurityConfigError(_))
+        ));
+        assert_eq!(Config::get_options(), changed);
+        assert_eq!(Config::server_epoch(), epoch + 1);
+    }
     cache_ipc_options(original.clone())?;
     assert_eq!(Config::get_options(), changed);
+    // Simulate a switch after the handler checked the incoming destination,
+    // before the blocking options write obtained the configuration lock.
+    crate::trusted_devices::config::store_ipc_options(stale, false)?;
+    assert_eq!(Config::server_epoch(), epoch + 1);
+    assert_eq!(Config::get_option(keys::OPTION_RELAY_SERVER), "relay.invalid");
+    let disk: Config2 = config::load_path(path);
+    assert_eq!(disk.options[keys::OPTION_RELAY_SERVER], "relay.invalid");
     crate::trusted_devices::config::set_options(original)
 }
 

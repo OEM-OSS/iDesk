@@ -91,9 +91,6 @@ class _PeerTabPageState extends State<PeerTabPage>
 
   Future<void> handleTabSelection(int tabIndex) async {
     if (tabIndex < entries.length) {
-      if (tabIndex != gFFI.peerTabModel.currentTab) {
-        gFFI.peerTabModel.setCurrentTabCachedPeers([]);
-      }
       gFFI.peerTabModel.setCurrentTab(tabIndex);
       entries[tabIndex].load?.call(hint: false);
     }
@@ -385,44 +382,47 @@ class _PeerTabPageState extends State<PeerTabPage>
 
   Widget deleteSelection() {
     final model = Provider.of<PeerTabModel>(context);
-    if (model.currentTab == PeerTabIndex.group.index) {
+    if (model.currentTab == PeerTabIndex.group.index ||
+        (model.currentTab == PeerTabIndex.ab.index && !gFFI.abModel.current.canWrite())) {
       return Offstage();
     }
     return _hoverAction(
         context: context,
         toolTip: translate('Delete'),
         onTap: () {
+          final selection = model.selection;
+          final tab = PeerTabIndex.values[model.currentTab];
+          if (!selection.active) return;
           onSubmit() async {
-            final peers = model.selectedPeers;
-            switch (model.currentTab) {
-              case 0:
-                for (var p in peers) {
-                  await bind.mainRemovePeer(id: p.id);
+            if (!selection.active) return;
+            switch (tab) {
+              case PeerTabIndex.recent:
+                for (final id in selection.ids) {
+                  if (!selection.active) return;
+                  if (!await selection.action.removeRecent(id)) return;
                 }
                 bind.mainLoadRecentPeers();
                 break;
-              case 1:
-                final favs = (await bind.mainGetFav()).toList();
-                peers.map((p) {
-                  favs.remove(p.id);
-                }).toList();
-                await bind.mainStoreFav(favs: favs);
+              case PeerTabIndex.fav:
+                if (!await selection.action.updateFavorites(selection.ids, add: false)) return;
                 bind.mainLoadFavPeers();
                 break;
-              case 2:
-                for (var p in peers) {
-                  await bind.mainRemoveDiscovered(id: p.id);
+              case PeerTabIndex.lan:
+                for (final id in selection.ids) {
+                  if (!selection.active) return;
+                  await bind.mainRemoveDiscovered(id: id);
                 }
                 bind.mainLoadLanPeers();
                 break;
-              case 3:
-                await gFFI.abModel.deletePeers(peers.map((p) => p.id).toList());
+              case PeerTabIndex.ab:
+                if (!await gFFI.abModel.deletePeers(selection.ids)) return;
                 break;
-              default:
-                break;
+              case PeerTabIndex.group:
+                return;
             }
-            gFFI.peerTabModel.setMultiSelectionMode(false);
-            if (model.currentTab != 3) showToast(translate('Successful'));
+            if (!selection.active) return;
+            model.setMultiSelectionMode(false);
+            if (tab != PeerTabIndex.ab) showToast(translate('Successful'));
           }
 
           deleteConfirmDialog(onSubmit, translate('Delete'));
@@ -439,14 +439,10 @@ class _PeerTabPageState extends State<PeerTabPage>
         context: context,
         toolTip: translate('Add to Favorites'),
         onTap: () async {
-          final peers = model.selectedPeers;
-          final favs = (await bind.mainGetFav()).toList();
-          for (var p in peers) {
-            if (!favs.contains(p.id)) {
-              favs.add(p.id);
-            }
-          }
-          await bind.mainStoreFav(favs: favs);
+          final selection = model.selection;
+          if (!selection.active ||
+              !await selection.action.updateFavorites(selection.ids, add: true) ||
+              !selection.active) return;
           model.setMultiSelectionMode(false);
           showToast(translate('Successful'));
         },
@@ -459,7 +455,7 @@ class _PeerTabPageState extends State<PeerTabPage>
     final model = Provider.of<PeerTabModel>(context);
     final addressbooks = gFFI.abModel.addressBooksCanWrite();
     if (model.currentTab == PeerTabIndex.ab.index) {
-      addressbooks.remove(gFFI.abModel.currentName.value);
+      addressbooks.remove(gFFI.abModel.currentKey);
     }
     return Offstage(
       offstage: !gFFI.userModel.isLogin || addressbooks.isEmpty,
@@ -467,6 +463,7 @@ class _PeerTabPageState extends State<PeerTabPage>
         context: context,
         toolTip: translate('Add to address book'),
         onTap: () {
+          if (!model.selection.active) return;
           final peers = model.selectedPeers.map((e) => Peer.copy(e)).toList();
           addPeersToAbDialog(peers);
           model.setMultiSelectionMode(false);
@@ -481,15 +478,19 @@ class _PeerTabPageState extends State<PeerTabPage>
     return Offstage(
       offstage: !gFFI.userModel.isLogin ||
           model.currentTab != PeerTabIndex.ab.index ||
+          !gFFI.abModel.current.canWrite() ||
           gFFI.abModel.currentAbTags.isEmpty,
       child: _hoverAction(
               context: context,
               toolTip: translate('Edit Tag'),
               onTap: () {
+                final selection = model.selection;
+                if (!selection.active) return;
                 editAbTagDialog(List.empty(), (selectedTags) async {
-                  final peers = model.selectedPeers;
-                  await gFFI.abModel.changeTagForPeers(
-                      peers.map((p) => p.id).toList(), selectedTags);
+                  if (!selection.active) return;
+                  final saved = await gFFI.abModel
+                      .changeTagForPeers(selection.ids, selectedTags);
+                  if (!saved || !selection.active) return;
                   model.setMultiSelectionMode(false);
                   showToast(translate('Successful'));
                 });

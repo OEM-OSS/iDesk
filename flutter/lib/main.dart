@@ -567,11 +567,13 @@ _registerEventHandler() {
   if (!isWeb && (!isDesktop || desktopType == DesktopType.main)) {
     if (isDesktop) {
       platformFFI.registerEventHandler('account_ready', 'account_ready', (_) async {
+        gFFI.peerTabModel.refreshPeerContext();
         await (_initialAccount ??= _loadInitialAccount());
       });
     }
     platformFFI.registerEventHandler(
         'peer_scope_changed', 'peer_scope_changed', (_) async {
+      gFFI.peerTabModel.resetPeerView();
       gFFI.recentPeersModel.clearServerPeers();
       gFFI.favoritePeersModel.clearServerPeers();
       gFFI.abModel.reloadRecentPeers();

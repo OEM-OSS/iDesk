@@ -171,6 +171,7 @@ pub fn session_add_sync(
     is_terminal: bool,
     switch_uuid: String,
     force_relay: bool,
+    address_book_relay: bool,
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
@@ -187,6 +188,7 @@ pub fn session_add_sync(
         is_terminal,
         &switch_uuid,
         force_relay,
+        address_book_relay,
         password,
         is_shared_password,
         conn_token,
@@ -1107,13 +1109,13 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         if is_allow_tls_fallback {
             hbb_common::tls::reset_tls_cache();
         }
-        set_option(key, value.clone());
+        ui_interface::try_set_option(key, value)?;
         #[cfg(target_os = "android")]
         crate::rendezvous_mediator::RendezvousMediator::restart();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         crate::common::test_rendezvous_server();
     } else {
-        set_option(key, value.clone());
+        ui_interface::try_set_option(key, value)?;
     }
     Ok(())
 }
@@ -1196,8 +1198,8 @@ pub fn main_get_fav() -> Vec<String> {
     get_fav()
 }
 
-pub fn main_store_fav(favs: Vec<String>) {
-    store_fav(favs)
+pub fn main_store_fav(favs: Vec<String>, peer_scope: String) -> bool {
+    store_fav(favs, &peer_scope)
 }
 
 pub fn main_get_peer_sync(id: String) -> SyncReturn<String> {
@@ -1648,13 +1650,17 @@ pub fn main_load_fav_peers() {
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
         );
     };
-    if peer_config_path_ready() {
+    if !scope.is_empty() && peer_config_path_ready() {
         let favs = get_fav();
         let mut recent = PeerConfig::peers(Some(favs.clone()));
         let mut lan = config::LanPeers::load()
             .peers
             .iter()
-            .filter(|d| favs.contains(&d.id) && recent.iter().all(|r| r.0 != d.id))
+            .filter(|d| {
+                !config::PeerScope::is_server_id(&d.id)
+                    && favs.contains(&d.id)
+                    && recent.iter().all(|r| r.0 != d.id)
+            })
             .map(|d| {
                 (
                     d.id.clone(),
@@ -1671,6 +1677,16 @@ pub fn main_load_fav_peers() {
             })
             .collect();
         recent.append(&mut lan);
+        // A LAN discovery ID alone does not verify the server that owns it.
+        // Keep favorites usable by ID without displaying another host's name.
+        for id in favs {
+            if recent.iter().all(|r| r.0 != id) {
+                recent.push((id, SystemTime::UNIX_EPOCH, PeerConfig::default()));
+            }
+        }
+        if scope != crate::ui_interface::peer_context() {
+            return;
+        }
         let peers: Vec<HashMap<&str, String>> = recent
             .into_iter()
             .map(|(id, _, p)| peer_to_map(id, p, false))
@@ -1941,8 +1957,9 @@ pub fn main_device_name(name: String) {
     *crate::common::DEVICE_NAME.lock().unwrap() = name;
 }
 
-pub fn main_remove_peer(id: String) {
-    PeerConfig::remove(&id);
+pub fn main_remove_peer(id: String, peer_scope: String) -> bool {
+    ui_interface::checked_peer_scope(&peer_scope)
+        .is_some_and(|scope| PeerConfig::remove_in(&id, &scope))
 }
 
 pub fn main_has_hwcodec() -> SyncReturn<bool> {

@@ -72,6 +72,7 @@ mod tests {
                 false,
                 String::new(),
                 false,
+                false,
                 String::new(),
                 false,
                 None,

@@ -70,6 +70,7 @@ class TerminalPage extends StatefulWidget {
     required this.password,
     required this.isSharedPassword,
     this.forceRelay,
+    this.addressBookRelay = false,
     this.connToken,
     this.loginMethod = '',
   }) : super(key: key);
@@ -77,6 +78,7 @@ class TerminalPage extends StatefulWidget {
   final String loginMethod;
   final String? password;
   final bool? forceRelay;
+  final bool addressBookRelay;
   final bool? isSharedPassword;
   final String? connToken;
   final terminalId = 0;
@@ -147,6 +149,7 @@ class _TerminalPageState extends State<TerminalPage>
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+      addressBookRelay: widget.addressBookRelay,
       connToken: widget.connToken,
     );
 

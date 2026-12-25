@@ -151,6 +151,7 @@ class IDeskImpl {
       required bool isTerminal,
       required String switchUuid,
       required bool forceRelay,
+      required bool addressBookRelay,
       required String password,
       required bool isSharedPassword,
       String? connToken,
@@ -163,6 +164,7 @@ class IDeskImpl {
         'id': id,
         'password': password,
         'is_shared_password': isSharedPassword,
+        'forceRelay': forceRelay || addressBookRelay,
         'login_method': loginMethod,
         'isFileTransfer': isFileTransfer,
         'isViewCamera': isViewCamera,
@@ -907,9 +909,10 @@ class IDeskImpl {
     return Future.value(favs);
   }
 
-  Future<void> mainStoreFav({required List<String> favs, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['fav', jsonEncode(favs)]));
+  Future<bool> mainStoreFav(
+      {required List<String> favs, required String peerScope, dynamic hint}) async {
+    js.context.callMethod('setByName', ['fav', jsonEncode(favs)]);
+    return true;
   }
 
   String mainGetPeerSync({required String id, dynamic hint}) {
@@ -1288,9 +1291,10 @@ class IDeskImpl {
     throw UnimplementedError("mainDeviceName");
   }
 
-  Future<void> mainRemovePeer({required String id, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['remove_peer', id]));
+  Future<bool> mainRemovePeer(
+      {required String id, required String peerScope, dynamic hint}) async {
+    js.context.callMethod('setByName', ['remove_peer', id]);
+    return true;
   }
 
   bool mainHasHwcodec({dynamic hint}) {

@@ -802,6 +802,7 @@ class _DesktopHomePageState extends State<DesktopHomePage>
           password: call.arguments['password'],
           isSharedPassword: call.arguments['isSharedPassword'],
           forceRelay: call.arguments['forceRelay'],
+          addressBookRelay: call.arguments['addressBookRelay'] == true,
           connToken: call.arguments['connToken'],
           loginMethod: call.arguments['loginMethod'] ?? '',
         );

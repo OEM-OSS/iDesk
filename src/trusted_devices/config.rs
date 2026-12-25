@@ -1,6 +1,8 @@
 use super::policy;
 pub(crate) use super::policy::uses_windows_host_profile;
-pub use super::policy::{changes_authentication, update_options};
+pub use super::policy::{changes_authentication, update_ipc_options};
+#[cfg(test)]
+pub use super::policy::update_options;
 use base::config::keys;
 use hbb_common::{
     anyhow::{anyhow, Context},
@@ -243,8 +245,21 @@ pub(super) fn change<T>(affected: bool, apply: impl FnOnce() -> ResultType<T>) -
 }
 
 pub fn set_options(options: HashMap<String, String>) -> ResultType<()> {
+    store_ipc_options(options, true)
+}
+
+pub(crate) fn store_ipc_options(
+    options: HashMap<String, String>,
+    server_update: bool,
+) -> ResultType<()> {
+    let mut preserved = keys::IPC_PRESERVED_KEYS.to_vec();
+    if !server_update {
+        // Preserve under CONFIG2's write lock even if the server changed
+        // between the IPC validation and the blocking authentication update.
+        preserved.extend(config::SERVER_OPTIONS);
+    }
     policy::change_options(effective_options(options.clone()), || {
-        Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS)
+        Config::set_options_preserving_keys(options, &preserved)
     })
 }
 

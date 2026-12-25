@@ -2182,9 +2182,16 @@ impl PeerConfig {
     }
 
     pub fn remove(id: &str) {
-        let path = Self::path(id);
+        Self::remove_in(id, &PeerScope::current());
+    }
+
+    pub fn remove_in(id: &str, scope: &PeerScope) -> bool {
+        let path = scope.path(id);
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        fs::remove_file(path).ok();
+        match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
     }
 
     pub fn path(id: &str) -> PathBuf {
@@ -2559,6 +2566,8 @@ pub struct LocalConfig {
     size: Size,
     #[serde(default, deserialize_with = "deserialize_vec_string")]
     pub fav: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_server_favorites")]
+    server_favorites: HashMap<String, Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
     options: HashMap<String, String>,
     // Various data for flutter ui
@@ -2682,17 +2691,52 @@ impl LocalConfig {
         LOCAL_CONFIG.read().unwrap().remote_id.clone()
     }
 
-    pub fn set_fav(fav: Vec<String>) {
-        let mut lock = LOCAL_CONFIG.write().unwrap();
-        if lock.fav == fav {
-            return;
-        }
-        lock.fav = fav;
-        lock.store();
+    // Old unqualified IDs have no reliable owner. Keep them in the old field
+    // for recovery, but only explicit destinations are shared between servers.
+    fn favorites_for(&self, scope: &str) -> Vec<String> {
+        let mut favorites = self.server_favorites.get(scope).cloned().unwrap_or_default();
+        favorites.extend(self.fav.iter().filter(|id| !PeerScope::is_server_id(id)).cloned());
+        favorites
     }
 
-    pub fn get_fav() -> Vec<String> {
-        LOCAL_CONFIG.read().unwrap().fav.clone()
+    fn replace_favorites(&mut self, scope: &str, favorites: Vec<String>) {
+        let (ids, explicit): (Vec<_>, Vec<_>) = favorites
+            .into_iter()
+            .partition(|id| PeerScope::is_server_id(id));
+        self.fav.retain(|id| PeerScope::is_server_id(id));
+        self.fav.extend(explicit);
+        if ids.is_empty() {
+            self.server_favorites.remove(scope);
+        } else {
+            self.server_favorites.insert(scope.to_owned(), ids);
+        }
+    }
+
+    pub fn has_legacy_favorites() -> bool {
+        let local = LOCAL_CONFIG.read().unwrap();
+        local.fav.iter().any(|id| {
+            PeerScope::is_server_id(id)
+                && !local.server_favorites.values().any(|ids| ids.contains(id))
+        })
+    }
+
+    pub fn set_fav(scope: &str, favorites: Vec<String>) -> bool {
+        let mut local = LOCAL_CONFIG.write().unwrap();
+        let mut next = local.clone();
+        next.replace_favorites(scope, favorites);
+        if next.fav == local.fav && next.server_favorites == local.server_favorites {
+            return true;
+        }
+        if let Err(err) = store_path(Config::file_("_local"), &next) {
+            log::error!("Failed to store favorites: {err}");
+            return false;
+        }
+        *local = next;
+        true
+    }
+
+    pub fn get_fav(scope: &str) -> Vec<String> {
+        LOCAL_CONFIG.read().unwrap().favorites_for(scope)
     }
 
     pub fn get_option(k: &str) -> String {
@@ -2985,6 +3029,13 @@ pub struct AbPeer {
         skip_serializing_if = "String::is_empty"
     )]
     pub alias: String,
+    #[serde(
+        default,
+        rename = "forceAlwaysRelay",
+        deserialize_with = "deserialize_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub force_always_relay: String,
     #[serde(default, deserialize_with = "deserialize_vec_string")]
     pub tags: Vec<String>,
 }
@@ -3003,6 +3054,8 @@ pub struct AbEntry {
         skip_serializing_if = "String::is_empty"
     )]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_vec_abpeer")]
     pub peers: Vec<AbPeer>,
     #[serde(default, deserialize_with = "deserialize_vec_string")]
@@ -3017,7 +3070,8 @@ pub struct AbEntry {
 
 impl AbEntry {
     pub fn personal(&self) -> bool {
-        self.name == "My address book" || self.name == "Legacy address book"
+        self.personal
+            .unwrap_or_else(|| self.name == "My address book" || self.name == "Legacy address book")
     }
 }
 
@@ -3214,6 +3268,7 @@ deserialize_default!(deserialize_bool, bool);
 deserialize_default!(deserialize_i32, i32);
 deserialize_default!(deserialize_vec_u8, Vec<u8>);
 deserialize_default!(deserialize_vec_string, Vec<String>);
+deserialize_default!(deserialize_server_favorites, HashMap<String, Vec<String>>);
 deserialize_default!(deserialize_vec_i32_string_i32, Vec<(i32, String, i32)>);
 deserialize_default!(deserialize_vec_discoverypeer, Vec<DiscoveryPeer>);
 deserialize_default!(deserialize_vec_abpeer, Vec<AbPeer>);
@@ -3455,6 +3510,40 @@ mod tests {
     }
 
     #[test]
+    fn favorites_keep_unowned_ids_and_share_only_explicit_destinations() {
+        let mut local: LocalConfig = toml::from_str(
+            r#"fav = ["100", "192.0.2.1", "101@a.invalid", "host.invalid:21218"]"#,
+        ).unwrap();
+        let explicit = vec!["192.0.2.1", "101@a.invalid", "host.invalid:21218"];
+        assert_eq!(local.favorites_for("a"), explicit);
+        let mut saved = local.favorites_for("a");
+        saved.push("100".into());
+        saved.push("custom-id".into());
+        local.replace_favorites("a", saved);
+        assert_eq!(local.favorites_for("b"), explicit);
+        local.replace_favorites("b", vec!["100".into(), "192.0.2.1".into()]);
+        let mut reloaded: LocalConfig = toml::from_str(&toml::to_string(&local).unwrap()).unwrap();
+        assert_eq!(reloaded.favorites_for("b"), ["100", "192.0.2.1"]);
+        reloaded.replace_favorites("b", vec!["192.0.2.1".into()]);
+        assert_eq!(reloaded.favorites_for("b"), ["192.0.2.1"]);
+        assert_eq!(reloaded.favorites_for("a"), ["100", "custom-id", "192.0.2.1"]);
+        assert_eq!(reloaded.fav, ["100", "192.0.2.1"]);
+    }
+
+    #[test]
+    fn address_book_cache_keeps_explicit_kind_and_relay_preference() {
+        let legacy: AbEntry = serde_json::from_str(r#"{"name":"My address book"}"#).unwrap();
+        assert!(legacy.personal());
+        let shared: AbEntry = serde_json::from_str(
+            r#"{"name":"My address book","personal":false,"peers":[{"forceAlwaysRelay":"Y"}]}"#,
+        ).unwrap();
+        let stored = serde_json::to_string(&shared).unwrap();
+        let reloaded: AbEntry = serde_json::from_str(&stored).unwrap();
+        assert!(!reloaded.personal());
+        assert_eq!(reloaded.peers[0].force_always_relay, "Y");
+    }
+
+    #[test]
     fn late_peer_write_stays_on_its_original_server() {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let id = format!("scope-test-{}", rand::random::<u64>());
@@ -3468,9 +3557,10 @@ mod tests {
         first.store(&id);
         assert_eq!(PeerConfig::load_in(&id, &a).password, first.password);
         assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
-        for scope in [a, b] {
-            fs::remove_file(scope.path(&id)).unwrap();
-        }
+        assert!(PeerConfig::remove_in(&id, &a));
+        assert!(!a.path(&id).exists());
+        assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
+        fs::remove_file(b.path(&id)).unwrap();
     }
 
     #[test]

@@ -103,6 +103,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           tabController: tabController,
           switchUuid: params['switch_uuid'],
           forceRelay: params['forceRelay'],
+          addressBookRelay: params['addressBookRelay'] == true,
           isSharedPassword: params['isSharedPassword'],
         ),
       ));
@@ -477,6 +478,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           tabController: tabController,
           switchUuid: switchUuid,
           forceRelay: args['forceRelay'],
+          addressBookRelay: args['addressBookRelay'] == true,
           isSharedPassword: args['isSharedPassword'],
         ),
       ));

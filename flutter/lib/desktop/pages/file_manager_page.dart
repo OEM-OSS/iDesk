@@ -61,7 +61,8 @@ class FileManagerPage extends StatefulWidget {
       required this.isSharedPassword,
       this.tabController,
       this.connToken,
-      this.forceRelay})
+      this.forceRelay,
+      this.addressBookRelay = false})
       : super(key: key);
   final String id;
   final String? password;
@@ -69,6 +70,7 @@ class FileManagerPage extends StatefulWidget {
   final String? peerScope;
   final bool? isSharedPassword;
   final bool? forceRelay;
+  final bool addressBookRelay;
   final String? connToken;
   final DesktopTabController? tabController;
   final SimpleWrapper<State<FileManagerPage>?> _lastState = SimpleWrapper(null);
@@ -107,7 +109,8 @@ class _FileManagerPageState extends State<FileManagerPage>
         peerScope: widget.peerScope,
         isSharedPassword: widget.isSharedPassword,
         connToken: widget.connToken,
-        forceRelay: widget.forceRelay);
+        forceRelay: widget.forceRelay,
+        addressBookRelay: widget.addressBookRelay);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       _ffi.dialogManager
           .showLoading(translate('Connecting...'), onCancel: closeConnection);

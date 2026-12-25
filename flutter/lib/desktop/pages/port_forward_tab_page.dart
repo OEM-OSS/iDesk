@@ -50,6 +50,7 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
           tabController: tabController,
           isRDP: isRDP,
           forceRelay: params['forceRelay'],
+          addressBookRelay: params['addressBookRelay'] == true,
           connToken: params['connToken'],
         )));
   }
@@ -87,6 +88,7 @@ class _PortForwardTabPageState extends State<PortForwardTabPage> {
               isRDP: isRDP,
               tabController: tabController,
               forceRelay: args['forceRelay'],
+              addressBookRelay: args['addressBookRelay'] == true,
               connToken: args['connToken'],
             )));
       } else if (call.method == "onDestroy") {

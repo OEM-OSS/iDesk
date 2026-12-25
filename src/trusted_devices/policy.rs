@@ -52,11 +52,19 @@ pub fn changes_authentication(options: &HashMap<String, String>) -> bool {
     authentication_changed(&old, &new) || days(&old) != days(&new)
 }
 
+#[cfg(test)]
 pub async fn update_options(options: HashMap<String, String>) -> ResultType<()> {
+    update_ipc_options(options, true).await
+}
+
+pub async fn update_ipc_options(
+    options: HashMap<String, String>,
+    server_update: bool,
+) -> ResultType<()> {
     let old = Config::get_options();
     let new = config::effective_options(options.clone());
     let revoke = authentication_changed(&old, &new);
-    config::update_auth(revoke, move || config::set_options(options)).await
+    config::update_auth(revoke, move || config::store_ipc_options(options, server_update)).await
 }
 
 pub(super) fn change_options<T>(

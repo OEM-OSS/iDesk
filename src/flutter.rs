@@ -1317,6 +1317,7 @@ pub fn session_add(
     is_terminal: bool,
     switch_uuid: &str,
     force_relay: bool,
+    address_book_relay: bool,
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
@@ -1387,6 +1388,13 @@ pub fn session_add(
         login_method,
     );
 
+    if address_book_relay {
+        // A book can require a relay for this session without changing the
+        // local preference (peer_relay), even if login succeeds.
+        let mut lc = session.lc.write().unwrap();
+        lc.policy_relay = true;
+        lc.force_relay = true;
+    }
     session.ui_handler.peer_scope = session.lc.read().unwrap().scope.as_str().to_owned();
     // The service may have switched while the peer's settings were loading.
     // Reject the request before any shared or preset password reaches io_loop.

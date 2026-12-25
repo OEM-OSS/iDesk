@@ -19,13 +19,15 @@ class FileManagerPage extends StatefulWidget {
       this.loginMethod = '',
       this.password,
       this.isSharedPassword,
-      this.forceRelay})
+      this.forceRelay,
+      this.addressBookRelay = false})
       : super(key: key);
   final String id;
   final String loginMethod;
   final String? password;
   final bool? isSharedPassword;
   final bool? forceRelay;
+  final bool addressBookRelay;
 
   @override
   State<StatefulWidget> createState() => _FileManagerPageState();
@@ -281,7 +283,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
         loginMethod: widget.loginMethod,
         password: widget.password,
         isSharedPassword: widget.isSharedPassword,
-        forceRelay: widget.forceRelay);
+        forceRelay: widget.forceRelay,
+        addressBookRelay: widget.addressBookRelay);
     WidgetsBinding.instance.addPostFrameCallback((_) {
       gFFI.dialogManager
           .showLoading(translate('Connecting...'), onCancel: closeConnection);

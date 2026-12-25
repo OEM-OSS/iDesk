@@ -182,6 +182,7 @@ class _PeersViewState extends State<_PeersView>
     // We should avoid too many rebuilds. MacOS(m1, 14.6.1) on Flutter 3.19.6.
     // Continuous rebuilds of `ChangeNotifierProvider` will cause memory leak.
     // Simple demo can reproduce this issue.
+    final source = context.select<PeerTabModel, PeerAction>((model) => model.view);
     return ChangeNotifierProvider<Peers>.value(
       value: widget.peers,
       child: Consumer<Peers>(builder: (context, peers, child) {
@@ -198,7 +199,11 @@ class _PeersViewState extends State<_PeersView>
                 ).paddingOnly(bottom: 10),
                 Text(
                   translate(
-                    _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
+                    !isWeb &&
+                            widget.peers.loadEvent == LoadEvent.favorite &&
+                            bind.mainGetLocalOption(key: 'has-legacy-favorites') == 'Y'
+                        ? 'legacy_favorites_tip'
+                        : _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
                   ),
                   textAlign: TextAlign.center,
                   style: TextStyle(
@@ -209,7 +214,7 @@ class _PeersViewState extends State<_PeersView>
             ),
           );
         } else {
-          return _buildPeersView(peers);
+          return _buildPeersView(peers, source);
         }
       }),
     );
@@ -228,10 +233,11 @@ class _PeersViewState extends State<_PeersView>
   String _cardId(String id) => widget.peers.name + id;
   String _peerId(String cardId) => cardId.replaceAll(widget.peers.name, '');
 
-  Widget _buildPeersView(Peers peers) {
+  Widget _buildPeersView(Peers peers, PeerAction source) {
     final updateEvent = peers.event;
     final body = ObxValue<RxList>((filters) {
       return FutureBuilder<List<Peer>>(
+        key: ObjectKey(source),
         builder: (context, snapshot) {
           if (snapshot.hasData) {
             var peers = snapshot.data!;

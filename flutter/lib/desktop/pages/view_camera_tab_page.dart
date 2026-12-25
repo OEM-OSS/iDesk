@@ -103,6 +103,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           tabController: tabController,
           connToken: params['connToken'],
           forceRelay: params['forceRelay'],
+          addressBookRelay: params['addressBookRelay'] == true,
           isSharedPassword: params['isSharedPassword'],
         ),
       ));
@@ -441,6 +442,7 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           tabController: tabController,
           connToken: args['connToken'],
           forceRelay: args['forceRelay'],
+          addressBookRelay: args['addressBookRelay'] == true,
           isSharedPassword: args['isSharedPassword'],
         ),
       ));

@@ -450,10 +450,11 @@ pub fn set_options(m: HashMap<String, String>) {
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let server_update = ipc::changes_server(&m);
-        ipc::set_options_with_ack(m.clone(), server_update)?;
+        // Server changes must come through a dedicated server setter. A
+        // difference in a bulk preferences snapshot can mean it is stale.
+        ipc::set_options(m.clone())?;
         *OPTIONS.lock().unwrap() = m;
-        if server_update || option_synced() {
+        if option_synced() {
             reconcile_account();
         }
     }
@@ -478,7 +479,7 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
         hbb_common::bail!("Invalid trusted-device expiration period");
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let mut options = ipc::get_options();
+    let mut options = ipc::get_server_options()?;
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let mut options = Config::get_options();
     if value.is_empty() {
@@ -491,19 +492,22 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    hbb_common::allow_err!(try_set_option(key, value));
+}
+
+pub fn try_set_option(key: String, value: String) -> hbb_common::ResultType<()> {
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
     {
-        hbb_common::allow_err!(set_auth_option(key, value));
-        return;
+        return set_auth_option(key, value);
     }
     if &key == "stop-service" {
         #[cfg(target_os = "macos")]
         {
             let is_stop = value == "Y";
             if is_stop && crate::platform::uninstall_service(true, false) {
-                return;
+                return Ok(());
             }
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -511,14 +515,14 @@ pub fn set_option(key: String, value: String) {
             if crate::platform::is_installed() {
                 if value == "Y" {
                     if crate::platform::uninstall_service(true, false) {
-                        return;
+                        return Ok(());
                     }
                 } else {
                     if crate::platform::install_service() {
-                        return;
+                        return Ok(());
                     }
                 }
-                return;
+                return Ok(());
             }
         }
     } else if &key == "audio-input" {
@@ -527,19 +531,8 @@ pub fn set_option(key: String, value: String) {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        if ipc::is_server_option(&key) {
-            if ipc::try_set_option(&key, &value).is_ok() {
-                refresh_options();
-            }
-            return;
-        }
-        let mut options = OPTIONS.lock().unwrap();
-        if value.is_empty() {
-            options.remove(&key);
-        } else {
-            options.insert(key.clone(), value.clone());
-        }
-        ipc::set_options(options.clone()).ok();
+        ipc::try_set_option(&key, &value)?;
+        refresh_options();
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -547,6 +540,7 @@ pub fn set_option(key: String, value: String) {
         Config::set_option(key, value);
         reconcile_account();
     }
+    Ok(())
 }
 
 #[inline]
@@ -816,12 +810,16 @@ pub fn get_peer(id: String) -> PeerConfig {
 
 #[inline]
 pub fn get_fav() -> Vec<String> {
-    LocalConfig::get_fav()
+    peer_snapshot()
+        .map(|(_, scope)| LocalConfig::get_fav(scope.as_str()))
+        .unwrap_or_default()
 }
 
 #[inline]
-pub fn store_fav(fav: Vec<String>) {
-    LocalConfig::set_fav(fav);
+pub fn store_fav(fav: Vec<String>, context: &str) -> bool {
+    // Use the validated context throughout the write, even if a switch
+    // races the local file update. The epoch is not part of the disk key.
+    checked_peer_scope(context).is_some_and(|scope| LocalConfig::set_fav(scope.as_str(), fav))
 }
 
 #[inline]
@@ -1205,18 +1203,27 @@ static CONFIRMED_CACHE_FAILURES: AtomicU64 = AtomicU64::new(0);
 // A desktop IPC update can temporarily put the UI's account and the native
 // peer store on different servers. Do not sync recents during that transition.
 pub(crate) fn peer_context() -> String {
+    peer_snapshot().map(|(context, _)| context).unwrap_or_default()
+}
+
+pub(crate) fn checked_peer_scope(context: &str) -> Option<config::PeerScope> {
+    let (current, scope) = peer_snapshot()?;
+    (context == current).then_some(scope)
+}
+
+fn peer_snapshot() -> Option<(String, config::PeerScope)> {
     let epoch = Config::server_epoch();
-    let scope = Config::peer_scope();
+    let scope = config::PeerScope::current();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if scope != Config::peer_scope_for(&OPTIONS.lock().unwrap())
+    if scope.as_str() != Config::peer_scope_for(&OPTIONS.lock().unwrap())
         || CONFIRMED_CACHE_FAILURES.load(Ordering::Acquire) != ipc::server_cache_failures()
     {
-        return String::new();
+        return None;
     }
     if epoch != Config::server_epoch() {
-        return String::new();
+        return None;
     }
-    format!("{epoch}:{scope}")
+    Some((format!("{epoch}:{}", scope.as_str()), scope))
 }
 
 // The rendezvous socket is chosen by the service, which can switch

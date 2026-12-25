@@ -146,6 +146,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Your Device", "Your device"),
         ("empty_recent_tip", "Oops, no recent sessions!\nTime to plan a new one."),
         ("empty_favorite_tip", "No favorite peers yet?\nLet's find someone to connect with and add it to your favorites!"),
+        ("legacy_favorites_tip", "Your previous favorites are saved. Add the devices to Favorites again on the correct server."),
         ("empty_lan_tip", "Oh no, it looks like we haven't discovered any peers yet."),
         ("empty_address_book_tip", "Oh dear, it appears that there are currently no peers listed in your address book."),
         ("Empty Username", "Empty username"),

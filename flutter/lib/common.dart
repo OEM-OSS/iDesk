@@ -2575,6 +2575,7 @@ connectMainDesktop(String id,
     required bool isTcpTunneling,
     required bool isRDP,
     bool? forceRelay,
+    bool addressBookRelay = false,
     String? password,
     String? connToken,
     bool? isSharedPassword,
@@ -2586,7 +2587,8 @@ connectMainDesktop(String id,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   } else if (isViewCamera) {
     await iDeskWinManager.newViewCamera(id,
         loginMethod: loginMethod,
@@ -2594,7 +2596,8 @@ connectMainDesktop(String id,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   } else if (isTcpTunneling || isRDP) {
     await iDeskWinManager.newPortForward(id, isRDP,
         loginMethod: loginMethod,
@@ -2602,7 +2605,8 @@ connectMainDesktop(String id,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   } else if (isTerminal) {
     await iDeskWinManager.newTerminal(id,
         loginMethod: loginMethod,
@@ -2610,14 +2614,16 @@ connectMainDesktop(String id,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   } else {
     await iDeskWinManager.newRemoteDesktop(id,
         loginMethod: loginMethod,
         peerScope: peerScope,
         password: password,
         isSharedPassword: isSharedPassword,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   }
 }
 
@@ -2633,6 +2639,7 @@ connect(BuildContext context, String id,
     bool isTcpTunneling = false,
     bool isRDP = false,
     bool forceRelay = false,
+    bool addressBookRelay = false,
     String? password,
     String? connToken,
     bool? isSharedPassword,
@@ -2672,6 +2679,7 @@ connect(BuildContext context, String id,
         password: password,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay,
       );
     } else {
       await iDeskWinManager.call(WindowType.Main, kWindowConnect, {
@@ -2684,6 +2692,7 @@ connect(BuildContext context, String id,
         'password': password,
         'isSharedPassword': isSharedPassword,
         'forceRelay': forceRelay,
+        'addressBookRelay': addressBookRelay,
         'connToken': connToken,
         'loginMethod': loginMethod,
         'peerScope': peerScope,
@@ -2700,7 +2709,8 @@ connect(BuildContext context, String id,
                     id: id,
                     loginMethod: loginMethod,
                     password: password,
-                    isSharedPassword: isSharedPassword),
+                    isSharedPassword: isSharedPassword,
+                    addressBookRelay: addressBookRelay),
           ),
         );
       } else {
@@ -2712,7 +2722,8 @@ connect(BuildContext context, String id,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
+                forceRelay: forceRelay,
+                addressBookRelay: addressBookRelay),
           ),
         );
       }
@@ -2729,6 +2740,7 @@ connect(BuildContext context, String id,
               toolbarState: ToolbarState(),
               password: password,
               isSharedPassword: isSharedPassword,
+              addressBookRelay: addressBookRelay,
             ),
           ),
         );
@@ -2741,7 +2753,8 @@ connect(BuildContext context, String id,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
+                forceRelay: forceRelay,
+                addressBookRelay: addressBookRelay),
           ),
         );
       }
@@ -2755,6 +2768,7 @@ connect(BuildContext context, String id,
             password: password,
             isSharedPassword: isSharedPassword,
             forceRelay: forceRelay,
+            addressBookRelay: addressBookRelay,
           ),
         ),
       );
@@ -2770,6 +2784,7 @@ connect(BuildContext context, String id,
               toolbarState: ToolbarState(),
               password: password,
               isSharedPassword: isSharedPassword,
+              addressBookRelay: addressBookRelay,
             ),
           ),
         );
@@ -2782,7 +2797,8 @@ connect(BuildContext context, String id,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
+                forceRelay: forceRelay,
+                addressBookRelay: addressBookRelay),
           ),
         );
       }

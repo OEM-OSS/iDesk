@@ -83,6 +83,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
       peerScope: params['peerScope'],
       isSharedPassword: params['isSharedPassword'],
       forceRelay: params['forceRelay'],
+      addressBookRelay: params['addressBookRelay'] == true,
       connToken: params['connToken'],
     ));
   }
@@ -95,6 +96,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
     String? peerScope,
     bool? isSharedPassword,
     bool? forceRelay,
+    bool addressBookRelay = false,
     String? connToken,
   }) {
     final tabKey = '${peerId}_$terminalId';
@@ -123,6 +125,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
         isSharedPassword: isSharedPassword,
         tabController: tabController,
         forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay,
         connToken: connToken,
         onClipboardWriteBlocked: _canHandleTerminalClipboardWriteRequest
             ? (text) => _handleTerminalClipboardWriteBlocked(
@@ -523,6 +526,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
           peerScope: args['peerScope'],
           isSharedPassword: args['isSharedPassword'],
           forceRelay: args['forceRelay'],
+          addressBookRelay: args['addressBookRelay'] == true,
           connToken: args['connToken'],
         ));
       } else if (call.method == kWindowEventRestoreTerminalSessions) {
@@ -724,6 +728,7 @@ class _TerminalTabPageState extends State<TerminalTabPage> {
         peerScope: page.peerScope,
         isSharedPassword: page.isSharedPassword,
         forceRelay: page.forceRelay,
+        addressBookRelay: page.addressBookRelay,
         connToken: page.connToken,
       ));
     }

@@ -39,7 +39,8 @@ class Peer {
         platform = json['platform'] ?? '',
         alias = json['alias'] ?? '',
         tags = json['tags'] ?? [],
-        forceAlwaysRelay = json['forceAlwaysRelay'] == 'true',
+        forceAlwaysRelay = json['forceAlwaysRelay'] == 'true' ||
+            json['forceAlwaysRelay'] == true,
         rdpPort = json['rdpPort'] ?? '',
         rdpUsername = json['rdpUsername'] ?? '',
         loginName = json['loginName'] ?? '',
@@ -76,6 +77,9 @@ class Peer {
       "alias": alias,
       "tags": tags,
     };
+    if (forceAlwaysRelay) {
+      res['forceAlwaysRelay'] = 'true';
+    }
     if (includingHash) {
       res['hash'] = hash;
     }

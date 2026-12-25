@@ -7,6 +7,7 @@ import 'package:idesk/common/widgets/peers_view.dart';
 import 'package:idesk/consts.dart';
 import 'package:idesk/models/model.dart';
 import 'package:idesk/models/peer_model.dart';
+import 'package:idesk/models/peer_tab_model.dart';
 import 'package:idesk/models/platform_model.dart';
 import 'package:get/get.dart';
 import 'package:bot_toast/bot_toast.dart';
@@ -49,6 +50,7 @@ bool filterAbTagByIntersection() {
 
 const _personalAddressBookName = "My address book";
 const _legacyAddressBookName = "Legacy address book";
+const _legacyKey = '@legacy';
 
 const kUntagged = "Untagged";
 
@@ -59,10 +61,13 @@ enum ForcePullAb {
 
 class AbModel {
   final addressbooks = Map<String, BaseAb>.fromEntries([]).obs;
-  final RxString _currentName = ''.obs;
-  RxString get currentName => _currentName;
+  // GUIDs belong to one authenticated API session. Names may collide or change.
+  final RxString _currentKey = ''.obs;
+  String get currentKey => _currentKey.value;
+  String get personalKey => addressbooks.entries
+      .firstWhereOrNull((entry) => entry.value.isPersonal())?.key ?? '';
   final _dummyAb = DummyAb();
-  BaseAb get current => addressbooks[_currentName.value] ?? _dummyAb;
+  BaseAb get current => addressbooks[currentKey] ?? _dummyAb;
 
   RxList<Peer> get currentAbPeers => current.peers;
   RxList<String> get currentAbTags => current.tags;
@@ -74,7 +79,10 @@ class AbModel {
   RxString get abPullError =>
       _listPullError.value.isNotEmpty ? _listPullError : current.pullError;
   RxString get currentAbPushError => current.pushError;
-  String? _personalAbGuid;
+  ({String api, String token})? _owner;
+  ({String api, String token}) get _session =>
+      (api: accountScope, token: bind.mainGetLocalOption(key: 'access_token'));
+  bool get ownsSession => _owner != null && _owner == _session;
   RxBool legacyMode = false.obs;
 
   // Only handles peers add/remove
@@ -119,11 +127,13 @@ class AbModel {
     _sessionRevision++;
     reloadRecentPeers();
     _pulling = false;
-    _personalAbGuid = null;
+    _owner = null;
     _maxPeerOneAb = 0;
     legacyMode.value = false;
     addressbooks.clear();
-    _currentName.value = '';
+    _currentKey.value = '';
+    parent.target?.peerTabModel.resetPeerView();
+    peersModel.clearServerPeers();
     _listPullError.value = '';
     _pulledOnce = false;
     listInitialized = false;
@@ -147,6 +157,12 @@ class AbModel {
     if (bind.isDisableAb()) return;
     if (!gFFI.userModel.isLogin) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
+    final session = _session;
+    if (session.token.isEmpty) return;
+    if (_owner != null && _owner != session) {
+      reset(clearDisk: false);
+    }
+    _owner = session;
     if (_pulling) return;
     if (force == null && _pulledOnce) {
       return;
@@ -159,12 +175,11 @@ class AbModel {
     }
     try {
       await _pullAb(force: force, quiet: quiet, revision: revision);
-      if (revision != _sessionRevision) return;
-      _refreshTab();
+      if (revision == _sessionRevision && ownsSession) _refreshTab();
     } catch (_) {}
     if (revision != _sessionRevision) return;
     _pulling = false;
-    _pulledOnce = true;
+    _pulledOnce = ownsSession;
   }
 
   Future<void> _pullAb(
@@ -173,66 +188,54 @@ class AbModel {
     debugPrint("pullAb, force: $force, quiet: $quiet");
     if (!listInitialized || force == ForcePullAb.listAndCurrent) {
       try {
-        // Read personal guid every time to avoid upgrading the server without closing the main window
-        _personalAbGuid = null;
-        // `true`: continue init. `false`: stop, error already recorded.
-        if (!await _getPersonalAbGuid(quiet: quiet)) {
-          return;
-        }
-        if (revision != _sessionRevision) return;
-        legacyMode.value = _personalAbGuid == null;
-        if (!legacyMode.value && _maxPeerOneAb == 0) {
+        final guid = await _getPersonalAbGuid(quiet: quiet);
+        if (guid == null || revision != _sessionRevision || !ownsSession) return;
+        if (guid.isNotEmpty && _maxPeerOneAb == 0) {
           await _getAbSettings(quiet: quiet);
-          if (revision != _sessionRevision) return;
+          if (revision != _sessionRevision || !ownsSession) return;
         }
-        if (_personalAbGuid != null) {
-          debugPrint("pull ab list");
-          List<AbProfile> abProfiles = List.empty(growable: true);
-          abProfiles.add(AbProfile(_personalAbGuid!, _personalAddressBookName,
-              gFFI.userModel.userName.value, null, ShareRule.read.value, null));
-          // get all address book name
-          await _getSharedAbProfiles(abProfiles, quiet: quiet);
-          if (revision != _sessionRevision) return;
-          addressbooks.removeWhere((key, value) =>
-              abProfiles.firstWhereOrNull((e) => e.name == key) == null);
-          for (int i = 0; i < abProfiles.length; i++) {
-            AbProfile p = abProfiles[i];
-            if (addressbooks.containsKey(p.name)) {
-              addressbooks[p.name]?.setSharedProfile(p);
+        final books = <String, BaseAb>{};
+        if (guid.isNotEmpty) {
+          final profiles = {
+            guid: AbProfile(guid, _personalAddressBookName,
+                gFFI.userModel.userName.value, null, ShareRule.read.value, null)
+          };
+          await _getSharedAbProfiles(profiles, quiet: quiet);
+          if (revision != _sessionRevision || !ownsSession) return;
+          for (final p in profiles.values) {
+            final personal = p.guid == guid;
+            final existing = addressbooks[p.guid];
+            if (existing is Ab && existing.personal == personal) {
+              existing.setSharedProfile(p);
+              books[p.guid] = existing;
             } else {
-              addressbooks[p.name] = Ab(p, p.guid == _personalAbGuid);
+              books[p.guid] = Ab(p, personal);
             }
           }
         } else {
-          // only legacy address book
-          addressbooks
-              .removeWhere((key, value) => key != _legacyAddressBookName);
-          if (!addressbooks.containsKey(_legacyAddressBookName)) {
-            addressbooks[_legacyAddressBookName] = LegacyAb();
-          }
+          final existing = addressbooks[_legacyKey];
+          books[_legacyKey] = existing is LegacyAb ? existing : LegacyAb();
         }
-        // set current address book name
-        if (!listInitialized) {
-          listInitialized = true;
-          trySetCurrentToLast();
-        }
-        if (!addressbooks.containsKey(_currentName.value)) {
-          setCurrentName(legacyMode.value
-              ? _legacyAddressBookName
-              : _personalAddressBookName);
-        }
+        final previous = current;
+        addressbooks.value = books;
+        legacyMode.value = guid.isEmpty;
+        final next = listInitialized && books.containsKey(currentKey)
+            ? currentKey
+            : _lastBookKey();
+        listInitialized = true;
+        _selectBook(next, previous);
         // pull current address book
         await current.pullAb(quiet: quiet);
-        if (revision != _sessionRevision) return;
+        if (revision != _sessionRevision || !ownsSession) return;
         // try initialize personal address book
         if (!current.isPersonal()) {
-          final personalAb = addressbooks[_personalAddressBookName];
+          final personalAb = addressbooks[personalKey];
           if (personalAb != null && !personalAb.initialized) {
             await personalAb.pullAb(quiet: quiet);
           }
         }
       } catch (e) {
-        if (revision != _sessionRevision) return;
+        if (revision != _sessionRevision || !ownsSession) return;
         debugPrint("pull ab list error: $e");
         _setListPullError(e, quiet: quiet);
       }
@@ -244,7 +247,7 @@ class AbModel {
         debugPrint("pull current Ab error: $e");
       }
     }
-    if (revision != _sessionRevision) return;
+    if (revision != _sessionRevision || !ownsSession) return;
     _callbackPeerUpdate();
     if (listInitialized && current.initialized) {
       _saveCache();
@@ -292,8 +295,8 @@ class AbModel {
   }
 
   /// Loads `/api/ab/personal`.
-  /// Returns `true` to continue init, `false` to stop after a real error.
-  Future<bool> _getPersonalAbGuid({required bool quiet}) async {
+  /// Empty means legacy API. Null means a failed lookup.
+  Future<String?> _getPersonalAbGuid({required bool quiet}) async {
     int? statusCode;
     try {
       final api = "${await bind.mainGetApiServer()}/api/ab/personal";
@@ -304,8 +307,7 @@ class AbModel {
       statusCode = resp.statusCode;
       if (statusCode == 404) {
         debugPrint("HTTP 404, current api server is legacy mode");
-        // Old server: keep `_personalAbGuid` null and continue in legacy mode.
-        return true;
+        return '';
       }
       Map<String, dynamic> json =
           _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
@@ -315,18 +317,17 @@ class AbModel {
       if (statusCode != 200) {
         throw 'HTTP $statusCode';
       }
-      _personalAbGuid = json['guid'];
-      // New server: guid is available, continue in non-legacy mode.
-      return true;
+      final guid = json['guid'];
+      if (guid is! String || guid.isEmpty) throw 'Missing address book GUID';
+      return guid;
     } catch (err) {
       debugPrint('get personal ab err: ${err.toString()}');
       _setListPullError(err, quiet: quiet, statusCode: statusCode);
     }
-    // Real error: stop the current pull.
-    return false;
+    return null;
   }
 
-  Future<bool> _getSharedAbProfiles(List<AbProfile> profiles,
+  Future<bool> _getSharedAbProfiles(Map<String, AbProfile> profiles,
       {required bool quiet}) async {
     final api = "${await bind.mainGetApiServer()}/api/ab/shared/profiles";
     int? statusCode;
@@ -371,12 +372,8 @@ class AbModel {
             if (data is List) {
               for (final profile in data) {
                 final u = AbProfile.fromJson(profile);
-                int index = profiles.indexWhere((e) => e.name == u.name);
-                if (index < 0) {
-                  profiles.add(u);
-                } else {
-                  profiles[index] = u;
-                }
+                // A shared profile must never replace the personal profile.
+                if (u.guid.isNotEmpty) profiles.putIfAbsent(u.guid, () => u);
               }
             }
           }
@@ -395,7 +392,7 @@ class AbModel {
 // #region rule
   List<String> addressBooksCanWrite() {
     List<String> list = [];
-    addressbooks.forEach((key, value) async {
+    addressbooks.forEach((key, value) {
       if (value.canWrite()) {
         list.add(key);
       }
@@ -409,7 +406,7 @@ class AbModel {
   Future<String?> addIdToCurrent(String id, String alias, String password,
       List<dynamic> tags, String note) async {
     if (currentAbPeers.where((element) => element.id == id).isNotEmpty) {
-      return "$id already exists in address book $_currentName";
+      return "$id already exists in address book ${current.name()}";
     }
     Map<String, dynamic> peer = {
       'id': id,
@@ -423,7 +420,7 @@ class AbModel {
     if (note.isNotEmpty) {
       peer['note'] = note;
     }
-    final ret = await addPeersTo([peer], _currentName.value);
+    final ret = await addPeersTo([peer], currentKey);
     _syncAllFromRecent = true;
     return ret;
   }
@@ -431,18 +428,21 @@ class AbModel {
   // Use Map<String, dynamic> rather than Peer to distinguish between empty and null
   Future<String?> addPeersTo(
     List<Map<String, dynamic>> ps,
-    String name,
+    String key,
   ) async {
-    final ab = addressbooks[name];
-    if (ab == null) {
-      return 'no such addressbook: $name';
+    final sync = _PeerSync();
+    final ab = addressbooks[key];
+    if (ab == null || !ab.canWrite() || !ownsSession || !sync.active) {
+      return translate('Failed');
     }
     for (var p in ps) {
       ab.removeNonExistentTags(p);
     }
     String? errMsg = await ab.addPeers(ps);
-    await pullNonLegacyAfterChange(name: name);
-    if (name == _currentName.value) {
+    if (!sync.active || !identical(ab, addressbooks[key])) return translate('Failed');
+    if (!ab.isLegacy()) await ab.pullAb(quiet: true);
+    if (!sync.active) return translate('Failed');
+    if (identical(ab, current)) {
       _refreshTab();
     }
     _syncAllFromRecent = true;
@@ -451,8 +451,13 @@ class AbModel {
   }
 
   Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
-    bool ret = await current.changeTagForPeers(ids, tags);
+    final book = current;
+    final sync = _PeerSync();
+    if (!ownsSession || !sync.active || !book.canWrite() || ids.isEmpty) return false;
+    final ret = await book.changeTagForPeers(ids, tags);
+    if (!sync.active || !identical(book, current)) return false;
     await pullNonLegacyAfterChange();
+    if (!sync.active || !identical(book, current)) return false;
     currentAbPeers.refresh();
     _saveCache();
     return ret;
@@ -477,41 +482,40 @@ class AbModel {
   Future<bool> changePersonalHashPassword(String id, String hash) async {
     final sync = _PeerSync();
     if (!sync.active) return false;
-    var ret = false;
-    final personalAb = addressbooks[_personalAddressBookName];
-    if (personalAb != null) {
-      ret = await personalAb.changePersonalHashPassword(id, hash);
-      if (!sync.active) return false;
-      await personalAb.pullAb(quiet: true);
-    } else {
-      final legacyAb = addressbooks[_legacyAddressBookName];
-      if (legacyAb != null) {
-        ret = await legacyAb.changePersonalHashPassword(id, hash);
-      }
-    }
+    final personalAb = addressbooks[personalKey];
+    if (personalAb == null) return true;
+    if (!ownsSession) return false;
+    final ret = await personalAb.changePersonalHashPassword(id, hash);
+    if (!sync.active) return false;
+    if (!personalAb.isLegacy()) await personalAb.pullAb(quiet: true);
     if (sync.active) _saveCache();
     return ret;
   }
 
   Future<bool> changeSharedPassword(
-      String abName, String id, String password) async {
-    final ab = addressbooks[abName];
-    if (ab == null) return false;
+      String key, String id, String password) async {
+    final ab = addressbooks[key];
+    if (!ownsSession || ab == null || !ab.canWrite()) return false;
     final ret = await ab.changeSharedPassword(id, password);
     await ab.pullAb(quiet: true);
     return ret;
   }
 
   Future<bool> deletePeers(List<String> ids) async {
-    final ret = await current.deletePeers(ids);
+    final book = current;
+    final sync = _PeerSync();
+    if (!ownsSession || !sync.active || !book.canWrite() || ids.isEmpty) return false;
+    final ret = await book.deletePeers(ids);
+    if (!sync.active || !identical(book, current)) return false;
     await pullNonLegacyAfterChange();
+    if (!sync.active || !identical(book, current)) return false;
     currentAbPeers.refresh();
     _refreshTab();
     _saveCache();
     if (legacyMode.value && current.isPersonal()) {
       // non-legacy mode not add peers automatically
       Future.delayed(Duration(seconds: 2), () async {
-        if (!shouldSyncAb()) return;
+        if (!shouldSyncAb() || !sync.active || !identical(book, current)) return;
         var hasSynced = false;
         for (var id in ids) {
           if (await bind.mainPeerExists(id: id)) {
@@ -620,7 +624,7 @@ class AbModel {
     }
 
     try {
-      if (!shouldSyncAb()) return;
+      if (!shouldSyncAb() || !ownsSession) return;
       final sync = _PeerSync();
       final book = current;
       if (!sync.active) return;
@@ -648,7 +652,7 @@ class AbModel {
   _saveCache() {
     try {
       final token = bind.mainGetLocalOption(key: 'access_token');
-      if (token.isEmpty) return;
+      if (!ownsSession || token.isEmpty) return;
       var ab_entries = _serializeCache();
       Map<String, dynamic> m = <String, dynamic>{
         "access_token": token,
@@ -664,10 +668,11 @@ class AbModel {
   List<dynamic> _serializeCache() {
     var res = [];
     addressbooks.forEach((key, value) {
-      if (!value.isPersonal() && key != current.name()) return;
+      if (!value.isPersonal() && key != currentKey) return;
       res.add({
         "guid": value.sharedProfile()?.guid ?? '',
-        "name": key,
+        "name": value.name(),
+        "personal": value.isPersonal(),
         "tags": value.tags,
         "peers": value.peers
             .map((e) => e.toCustomJson(includingHash: value.isPersonal()))
@@ -678,11 +683,27 @@ class AbModel {
     return res;
   }
 
-  trySetCurrentToLast() {
-    final name = bind.getLocalFlutterOption(k: kOptionCurrentAbName);
-    if (addressbooks.containsKey(name)) {
-      _currentName.value = name;
+  String _lastBookKey() {
+    final saved = bind.getLocalFlutterOption(k: kOptionCurrentAbName);
+    final personal = personalKey;
+    if (saved.startsWith('guid:')) {
+      try {
+        final data = jsonDecode(saved.substring(5));
+        if (data is List && data.length == 3) {
+          return data[0] == accountScope && data[1] == personal &&
+                  addressbooks.containsKey(data[2])
+              ? data[2] as String
+              : personal;
+        }
+      } on FormatException {
+        // A pre-GUID name can start with "guid:" too.
+      }
     }
+    // The old preference stored the display name. Avoid guessing between
+    // multiple books. A fixed deployment option may still supply a name.
+    if (saved.isEmpty || saved == _personalAddressBookName) return personal;
+    final matches = addressbooks.entries.where((e) => e.value.name() == saved);
+    return matches.length == 1 ? matches.first.key : personal;
   }
 
   Future<void> loadCache() async {
@@ -691,16 +712,18 @@ class AbModel {
       _cacheLoadOnceFlag = true;
       final access_token = bind.mainGetLocalOption(key: 'access_token');
       if (access_token.isEmpty) return;
+      final revision = _sessionRevision;
       final cache = await bind.mainLoadAb();
-      if (currentAbLoading.value) return;
+      if (_pulling || listInitialized || revision != _sessionRevision) return;
       final data = jsonDecode(cache);
       if (data == null ||
           data['access_token'] != access_token ||
           access_token != bind.mainGetLocalOption(key: 'access_token') ||
           (!isWeb && data['account_scope'] != accountScope)) return;
       _deserializeCache(data);
-      legacyMode.value = addressbooks.containsKey(_legacyAddressBookName);
-      trySetCurrentToLast();
+      _owner = _session;
+      legacyMode.value = addressbooks[_legacyKey] is LegacyAb;
+      _selectBook(_lastBookKey(), current);
     } catch (e) {
       debugPrint("load ab cache: $e");
     }
@@ -714,19 +737,20 @@ class AbModel {
       for (var i = 0; i < abEntries.length; i++) {
         var abEntry = abEntries[i];
         if (abEntry is Map<String, dynamic>) {
-          var guid = abEntry['guid'];
-          var name = abEntry['name'];
+          final guid = abEntry['guid'] ?? '';
+          final name = abEntry['name'] ?? '';
+          if (name is! String || guid is! String) continue;
           final BaseAb ab;
-          if (name == _legacyAddressBookName) {
+          if (guid.isEmpty && name == _legacyAddressBookName) {
             ab = LegacyAb();
+            addressbooks[_legacyKey] = ab;
           } else {
-            if (name == null || guid == null) {
-              continue;
-            }
+            if (guid.isEmpty) continue;
+            final personal = abEntry['personal'] ?? (name == _personalAddressBookName);
             ab = Ab(AbProfile(guid, name, '', '', ShareRule.read.value, null),
-                name == _personalAddressBookName);
+                personal == true);
+            addressbooks[guid] = ab;
           }
-          addressbooks[name] = ab;
           if (abEntry['tags'] is List) {
             ab.tags.value =
                 (abEntry['tags'] as List).map((e) => e.toString()).toList();
@@ -792,35 +816,28 @@ class AbModel {
     return str2color2(tag, existing: current.tagColors.values.toList());
   }
 
-  List<String> addressBookNames() {
-    return addressbooks.keys.toList();
-  }
-
-  String personalAddressBookName() {
-    return _personalAddressBookName;
-  }
-
-  Future<void> setCurrentName(String name) async {
-    final oldName = _currentName.value;
-    if (addressbooks.containsKey(name)) {
-      _currentName.value = name;
-    } else {
-      if (addressbooks.containsKey(_personalAddressBookName)) {
-        _currentName.value = _personalAddressBookName;
-      } else if (addressbooks.containsKey(_legacyAddressBookName)) {
-        _currentName.value = _legacyAddressBookName;
-      } else {
-        _currentName.value = '';
-      }
+  void _selectBook(String key, BaseAb previous) {
+    _currentKey.value = key;
+    if (identical(previous, current)) return;
+    final tabs = parent.target?.peerTabModel;
+    if (tabs != null && tabs.currentTab == PeerTabIndex.ab.index) {
+      tabs.resetPeerView();
     }
-    if (!current.initialized) {
-      await current.pullAb(quiet: false);
-    }
+    _syncAllFromRecent = true;
+    // Detach the old peer list before waiting for the new HTTP response.
     _refreshTab();
-    if (oldName != _currentName.value) {
-      _syncAllFromRecent = true;
-      _saveCache();
-    }
+  }
+
+  Future<void> setCurrentBook(String key) async {
+    if (!ownsSession || !addressbooks.containsKey(key) || key == currentKey) return;
+    _selectBook(key, current);
+    final book = current;
+    final identity = jsonEncode([accountScope, personalKey, key]);
+    bind.setLocalFlutterOption(k: kOptionCurrentAbName, v: 'guid:$identity');
+    if (!book.initialized) await book.pullAb(quiet: false);
+    if (!ownsSession || !identical(book, current)) return;
+    _refreshTab();
+    _saveCache();
   }
 
   bool isCurrentAbFull(bool warn) {
@@ -837,24 +854,15 @@ class AbModel {
   }
 
   // should not call this function in a loop call stack
-  Future<void> pullNonLegacyAfterChange({String? name}) async {
-    if (name == null) {
-      if (current.name() != _legacyAddressBookName) {
-        return await current.pullAb(quiet: true);
-      }
-    } else if (name != _legacyAddressBookName) {
-      final ab = addressbooks[name];
-      if (ab != null) {
-        return await ab.pullAb(quiet: true);
-      }
-    }
+  Future<void> pullNonLegacyAfterChange() async {
+    if (!current.isLegacy()) await current.pullAb(quiet: true);
   }
 
   List<String> idExistIn(String id) {
     List<String> v = [];
     addressbooks.forEach((key, value) {
       if (value.peers.any((e) => e.id == id)) {
-        v.add(key);
+        v.add(translatedName(key));
       }
     });
     return v;
@@ -868,12 +876,18 @@ class AbModel {
     return v;
   }
 
-  String translatedName(String name) {
-    if (name == _personalAddressBookName || name == _legacyAddressBookName) {
-      return translate(name);
-    } else {
-      return name;
-    }
+  String translatedName(String key) {
+    final book = addressbooks[key];
+    if (book == null) return '';
+    if (book.isPersonal()) return translate(book.name());
+    final name = book.name();
+    final duplicates = addressbooks.values.where((other) =>
+        other.name() == name || (other.isPersonal() && translate(other.name()) == name));
+    if (duplicates.length == 1) return name;
+    final owner = book.sharedProfile()?.owner ?? '';
+    final uniqueOwner = owner.isNotEmpty &&
+        duplicates.where((e) => e.sharedProfile()?.owner == owner).length == 1;
+    return '$name (${uniqueOwner ? owner : key})';
   }
 
   void _callbackPeerUpdate() {
@@ -931,14 +945,9 @@ abstract class BaseAb {
 
   String name();
 
-  bool isPersonal() {
-    return name() == _personalAddressBookName ||
-        name() == _legacyAddressBookName;
-  }
+  bool isPersonal() => isLegacy();
 
-  bool isLegacy() {
-    return name() == _legacyAddressBookName;
-  }
+  bool isLegacy() => this is LegacyAb;
 
   Future<void> pullAb({quiet = false}) async {
     if (abPulling) return;
@@ -1417,6 +1426,9 @@ class Ab extends BaseAb {
   Ab(this.profile, this.personal);
 
   @override
+  bool isPersonal() => personal;
+
+  @override
   String name() {
     if (personal) {
       return _personalAddressBookName;
@@ -1595,15 +1607,22 @@ class Ab extends BaseAb {
     return false;
   }
 
+  bool _canSubmit(PeerAction source) =>
+      source.active &&
+      gFFI.abModel.ownsSession &&
+      identical(gFFI.abModel.addressbooks[profile.guid], this) &&
+      canWrite();
+
 // #region Peers
   @override
   Future<String?> addPeers(List<Map<String, dynamic>> ps) async {
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/peer/add/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
       for (var p in ps) {
+        if (!_canSubmit(action)) return translate('Failed');
         if (peers.firstWhereOrNull((e) => e.id == p['id']) != null) {
           continue;
         }
@@ -1632,12 +1651,13 @@ class Ab extends BaseAb {
   @override
   Future<bool> changeTagForPeers(List<String> ids, List<dynamic> tags) async {
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
       var ret = true;
       for (var id in ids) {
+        if (!_canSubmit(action)) return false;
         final body = jsonEncode({"id": id, "tags": tags});
         final resp =
             await http.put(Uri.parse(api), headers: headers, body: body);
@@ -1658,10 +1678,11 @@ class Ab extends BaseAb {
   @override
   Future<bool> changeAlias({required String id, required String alias}) async {
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      if (!_canSubmit(action)) return false;
       final body = jsonEncode({"id": id, "alias": alias});
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
       final errMsg = _jsonDecodeActionResp(resp);
@@ -1679,10 +1700,11 @@ class Ab extends BaseAb {
   @override
   Future<bool> changeNote({required String id, required String note}) async {
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/peer/update/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      if (!_canSubmit(action)) return false;
       final body = jsonEncode({"id": id, "note": note});
       final resp = await http.put(Uri.parse(api), headers: headers, body: body);
       final errMsg = _jsonDecodeActionResp(resp);
@@ -1795,7 +1817,7 @@ class Ab extends BaseAb {
       }
       // Pull cannot be used for sync to avoid cyclic sync.
       if (!sync.active) return;
-      if (uiUpdate && gFFI.abModel.currentName.value == profile.name) {
+      if (uiUpdate && identical(gFFI.abModel.current, this)) {
         peers.refresh();
       }
       if (saveCache) {
@@ -1809,10 +1831,11 @@ class Ab extends BaseAb {
   @override
   Future<bool> deletePeers(List<String> ids) async {
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/peer/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      if (!_canSubmit(action)) return false;
       final body = jsonEncode(ids);
       final resp =
           await http.delete(Uri.parse(api), headers: headers, body: body);
@@ -1834,11 +1857,13 @@ class Ab extends BaseAb {
   Future<bool> addTags(
       List<String> tagList, Map<String, int> tagColorMap) async {
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/tag/add/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      if (!_canSubmit(action)) return false;
       for (var t in tagList) {
+        if (!_canSubmit(action)) return false;
         final body = jsonEncode({
           "name": t,
           "color": tagColorMap[t] ??
@@ -1867,10 +1892,11 @@ class Ab extends BaseAb {
       return false;
     }
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/tag/rename/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      if (!_canSubmit(action)) return false;
       final body = jsonEncode({
         "old": oldTag,
         "new": newTag,
@@ -1891,10 +1917,11 @@ class Ab extends BaseAb {
   @override
   Future<bool> setTagColor(String tag, Color color) async {
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/tag/update/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      if (!_canSubmit(action)) return false;
       final body = jsonEncode({
         "name": tag,
         "color": color.value,
@@ -1915,9 +1942,10 @@ class Ab extends BaseAb {
   @override
   Future<bool> deleteTag(String tag) async {
     try {
+      final action = gFFI.peerTabModel.view;
+      final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api = "${await bind.mainGetApiServer()}/api/ab/tag/${profile.guid}";
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
+      if (!_canSubmit(action)) return false;
       final body = jsonEncode([tag]);
       final resp =
           await http.delete(Uri.parse(api), headers: headers, body: body);

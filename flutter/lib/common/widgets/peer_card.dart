@@ -541,6 +541,7 @@ abstract class BasePeerCard extends StatelessWidget {
   final Peer peer;
   final PeerTabIndex tab;
   final EdgeInsets? menuPadding;
+  final PeerAction _source = gFFI.peerTabModel.view;
 
   BasePeerCard(
       {required this.peer, required this.tab, this.menuPadding, Key? key})
@@ -551,8 +552,9 @@ abstract class BasePeerCard extends StatelessWidget {
     return _PeerCard(
       peer: peer,
       tab: tab,
-      connect: (BuildContext context, String id) =>
-          connectInPeerTab(context, peer, tab),
+      connect: (BuildContext context, String id) {
+        if (_source.active) connectInPeerTab(context, peer, tab);
+      },
       popupMenuEntryBuilder: _buildPopupMenuEntry,
     );
   }
@@ -619,6 +621,7 @@ abstract class BasePeerCard extends StatelessWidget {
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(title, style: style),
       proc: () {
+        if (!_source.active) return;
         if (isTerminalRunAsAdmin) {
           setEnvTerminalAdmin();
         }
@@ -775,7 +778,7 @@ abstract class BasePeerCard extends StatelessWidget {
             ],
           )),
       proc: () {
-        connectInPeerTab(context, peer, tab, isRDP: true);
+        if (_source.active) connectInPeerTab(context, peer, tab, isRDP: true);
       },
       padding: menuPadding,
       dismissOnClicked: true,
@@ -850,13 +853,14 @@ abstract class BasePeerCard extends StatelessWidget {
 
   @protected
   Future<MenuEntryBase<String>> _forceAlwaysRelayAction(String id) async {
+    final preset = addressBookRelayFor(tab, peer);
     return MenuEntrySwitch<String>(
       switchType: SwitchType.scheckbox,
       text: translate('Always connect via relay'),
-      getter: () async {
-        return await _isForceAlwaysRelay(id);
-      },
+      enabled: (!preset).obs,
+      getter: () async => preset || await _isForceAlwaysRelay(id),
       setter: (bool v) async {
+        if (preset || !_source.active) return;
         await bind.mainSetPeerOption(
             id: id,
             key: kOptionForceAlwaysRelay,
@@ -880,9 +884,10 @@ abstract class BasePeerCard extends StatelessWidget {
         renameDialog(
             oldName: oldName,
             onSubmit: (String newName) async {
-              if (newName != oldName) {
+              if (_source.active && newName != oldName) {
                 if (tab == PeerTabIndex.ab) {
                   await gFFI.abModel.changeAlias(id: id, alias: newName);
+                  if (!_source.active) return;
                   await bind.mainSetPeerAlias(id: id, alias: newName);
                 } else {
                   await bind.mainSetPeerAlias(id: id, alias: newName);
@@ -918,17 +923,15 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () {
         onSubmit() async {
+          if (!_source.active) return;
           switch (tab) {
             case PeerTabIndex.recent:
-              await bind.mainRemovePeer(id: id);
+              if (!await _source.removeRecent(id)) return;
               bind.mainLoadRecentPeers();
               break;
             case PeerTabIndex.fav:
-              final favs = (await bind.mainGetFav()).toList();
-              if (favs.remove(id)) {
-                await bind.mainStoreFav(favs: favs);
-                bind.mainLoadFavPeers();
-              }
+              if (!await _source.updateFavorites([id], add: false)) return;
+              bind.mainLoadFavPeers();
               break;
             case PeerTabIndex.lan:
               await bind.mainRemoveDiscovered(id: id);
@@ -961,7 +964,9 @@ abstract class BasePeerCard extends StatelessWidget {
         style: style,
       ),
       proc: () async {
+        if (!_source.active) return;
         bool succ = await gFFI.abModel.changePersonalHashPassword(id, '');
+        if (!_source.active) return;
         await bind.mainForgetPassword(id: id);
         if (succ) {
           showToast(translate('Successful'));
@@ -996,15 +1001,10 @@ abstract class BasePeerCard extends StatelessWidget {
           ).marginOnly(right: 4)),
         ],
       ),
-      proc: () {
-        () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (!favs.contains(id)) {
-            favs.add(id);
-            await bind.mainStoreFav(favs: favs);
-          }
+      proc: () async {
+        if (await _source.updateFavorites([id], add: true)) {
           showToast(translate('Successful'));
-        }();
+        }
       },
       padding: menuPadding,
       dismissOnClicked: true,
@@ -1031,15 +1031,11 @@ abstract class BasePeerCard extends StatelessWidget {
           ).marginOnly(right: 4)),
         ],
       ),
-      proc: () {
-        () async {
-          final favs = (await bind.mainGetFav()).toList();
-          if (favs.remove(id)) {
-            await bind.mainStoreFav(favs: favs);
-            await reloadFunc();
-          }
+      proc: () async {
+        if (await _source.updateFavorites([id], add: false)) {
+          await reloadFunc();
           showToast(translate('Successful'));
-        }();
+        }
       },
       padding: menuPadding,
       dismissOnClicked: true,
@@ -1054,9 +1050,7 @@ abstract class BasePeerCard extends StatelessWidget {
         style: style,
       ),
       proc: () {
-        () async {
-          addPeersToAbDialog([Peer.copy(peer)]);
-        }();
+        if (_source.active) addPeersToAbDialog([Peer.copy(peer)]);
       },
       padding: menuPadding,
       dismissOnClicked: true,
@@ -1229,7 +1223,7 @@ class AddressBookPeerCard extends BasePeerCard {
     }
     final addressbooks = gFFI.abModel.addressBooksCanWrite();
     if (gFFI.peerTabModel.currentTab == PeerTabIndex.ab.index) {
-      addressbooks.remove(gFFI.abModel.currentName.value);
+      addressbooks.remove(gFFI.abModel.currentKey);
     }
     if (addressbooks.isNotEmpty) {
       menuItems.add(_addToAb(peer));
@@ -1257,7 +1251,7 @@ class AddressBookPeerCard extends BasePeerCard {
       ),
       proc: () {
         editAbTagDialog(gFFI.abModel.getPeerTags(id), (selectedTag) async {
-          await gFFI.abModel.changeTagForPeers([id], selectedTag);
+          if (_source.active) await gFFI.abModel.changeTagForPeers([id], selectedTag);
         });
       },
       padding: super.menuPadding,
@@ -1273,7 +1267,7 @@ class AddressBookPeerCard extends BasePeerCard {
         style: style,
       ),
       proc: () {
-        editAbPeerNoteDialog(id);
+        if (_source.active) editAbPeerNoteDialog(id);
       },
       padding: super.menuPadding,
       dismissOnClicked: true,
@@ -1293,7 +1287,7 @@ class AddressBookPeerCard extends BasePeerCard {
         style: style,
       ),
       proc: () {
-        setSharedAbPasswordDialog(gFFI.abModel.currentName.value, peer);
+        if (_source.active) setSharedAbPasswordDialog(gFFI.abModel.currentKey, peer);
       },
       padding: super.menuPadding,
       dismissOnClicked: true,
@@ -1572,6 +1566,10 @@ class TagPainter extends CustomPainter {
   }
 }
 
+// A book preset can require a relay for a session, never turn off a local rule.
+bool addressBookRelayFor(PeerTabIndex tab, Peer peer) =>
+    tab == PeerTabIndex.ab && peer.forceAlwaysRelay;
+
 void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     {bool isFileTransfer = false,
     bool isViewCamera = false,
@@ -1582,15 +1580,19 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
   var password = '';
   bool isSharedPassword = false;
   if (tab == PeerTabIndex.ab) {
+    final action = gFFI.peerTabModel.view;
+    if (!action.active || !gFFI.abModel.ownsSession) return;
     // If recent peer's alias is empty, set it to ab's alias
     // Because the platform is not set, it may not take effect, but it is more important not to display if the connection is not successful
     if (peer.alias.isNotEmpty &&
-        (await bind.mainGetPeerOption(id: peer.id, key: "alias")).isEmpty) {
+        (await bind.mainGetPeerOption(id: peer.id, key: "alias")).isEmpty &&
+        action.active) {
       await bind.mainSetPeerAlias(
         id: peer.id,
         alias: peer.alias,
       );
     }
+    if (!action.active) return;
     if (!gFFI.abModel.current.isPersonal()) {
       if (peer.password.isNotEmpty) {
         password = peer.password;
@@ -1606,6 +1608,7 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     }
   }
   connect(context, peer.id,
+      addressBookRelay: addressBookRelayFor(tab, peer),
       loginMethod: loginMethod,
       password: password,
       isSharedPassword: isSharedPassword,
