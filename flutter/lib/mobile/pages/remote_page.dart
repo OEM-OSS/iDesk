@@ -256,7 +256,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _waylandKeyboardGateInitialized = true;
 
     final allowWaylandKeyboard =
-        mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
+        bind.sessionGetWaylandKeyboardConsent(sessionId: sessionId);
     if (!shouldShowWaylandKeyboardPrompt(
       connectionId: sessionId.toString(),
       isWaylandPeer: _shouldGateKeyboardForWayland(),
@@ -446,17 +446,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void openKeyboard() {
-    final allowWaylandKeyboard =
-        mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
+    final isWaylandPeer = _shouldGateKeyboardForWayland();
+    final allowWaylandKeyboard = isWaylandPeer &&
+        bind.sessionGetWaylandKeyboardConsent(sessionId: sessionId);
     if (shouldShowWaylandKeyboardPrompt(
       connectionId: sessionId.toString(),
-      isWaylandPeer: _shouldGateKeyboardForWayland(),
+      isWaylandPeer: isWaylandPeer,
       allowWaylandKeyboardRemembered: allowWaylandKeyboard,
     )) {
       inputModel.keyboardInputAllowed = false;
       showWaylandKeyboardInputWarningDialog(
-        id: widget.id,
-        connectionId: sessionId.toString(),
+        sessionId: sessionId,
         ffi: gFFI,
         onEnable: () async {
           _openKeyboardUnlocked();

@@ -28,12 +28,24 @@ class _Binding extends Fake implements IDeskImpl {
   bool truncated = false;
   bool splitPages = false;
   bool secondPageFails = false;
+  int currentUserStatus = 200;
+  final cleared = <String>[];
   String? checkedScope;
   Completer<String>? pendingId;
   final writes = <String>[];
+  final onlineScopes = <String>[];
   Completer<String>? nextServer;
 
   String get account => jsonEncode([api, 'example.com']);
+
+  @override
+  Future<void> queryOnlines({
+    required List<String> ids,
+    required String peerScope,
+    dynamic hint,
+  }) async {
+    onlineScopes.add(peerScope);
+  }
 
   @override
   String translate(
@@ -100,6 +112,29 @@ class _Binding extends Fake implements IDeskImpl {
   Future<String> mainLoadAb({dynamic hint}) async => cache;
 
   @override
+  Future<String> mainGetMyId({dynamic hint}) async => '789';
+
+  @override
+  Future<String> mainGetUuid({dynamic hint}) async => 'test-device';
+
+  @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    if (key == 'access_token') token = value;
+  }
+
+  @override
+  Future<void> mainClearAb({dynamic hint}) async {
+    cache = '';
+    cleared.add('ab');
+  }
+
+  @override
+  Future<void> mainClearGroup({dynamic hint}) async {
+    cleared.add('group');
+  }
+
+  @override
   Future<String> mainLoadGroup({dynamic hint}) async => jsonEncode({
         'access_token': token,
         'account_scope': account,
@@ -127,6 +162,14 @@ class _Binding extends Fake implements IDeskImpl {
       dynamic hint}) async* {
     final uri = Uri.parse(url);
     final path = uri.path;
+    if (path == '/api/currentUser') {
+      yield jsonEncode({
+        'body': '{}',
+        'headers': {},
+        'status_code': currentUserStatus,
+      });
+      return;
+    }
     final key = uri.queryParameters['ab'];
     final profiles = [
       if (splitPages)
@@ -191,10 +234,12 @@ void main() {
       ..truncated = false
       ..splitPages = false
       ..secondPageFails = false
+      ..currentUserStatus = 200
       ..checkedScope = null
       ..pendingId = null
       ..nextServer = null;
     binding.writes.clear();
+    binding.cleared.clear();
     gFFI.userModel.userName.value = 'user';
     gFFI.peerTabModel.setCurrentTab(PeerTabIndex.ab.index);
   });
@@ -319,6 +364,39 @@ void main() {
     expect(model.currentKey, 'mine');
   });
 
+  test('same ID ignores delayed queries and replies after switching servers',
+      () async {
+    final loader = AllPeersLoader(queryOnlineDebounce: Duration.zero);
+    loader.init((update) => update());
+    addTearDown(loader.clear);
+    final peer = Peer.fromJson({'id': '123'});
+    final event = {'onlines': '123', 'offlines': ''};
+    binding.onlineScopes.clear();
+    loader.queryOnlines([peer]);
+    binding.scope = '2:other';
+    await Future<void>.delayed(Duration.zero);
+    expect(binding.onlineScopes, isEmpty);
+    loader.updateOnlineStateForTesting({...event, 'peer_scope': '1:server'});
+    expect(peer.online, isFalse);
+
+    loader.clear();
+    binding.scope = '3:server';
+    loader.init((update) => update());
+    loader.queryOnlines([peer]);
+    await Future<void>.delayed(Duration.zero);
+    expect(binding.onlineScopes, ['3:server']);
+    for (final scope in [null, '', '1:server', '2:other']) {
+      final old = {...event, if (scope != null) 'peer_scope': scope};
+      expect(onlineEventMatches(old), isFalse);
+      loader.updateOnlineStateForTesting(old);
+      expect(peer.online, isFalse);
+    }
+    final current = {...event, 'peer_scope': '3:server'};
+    expect(onlineEventMatches(current), isTrue);
+    loader.updateOnlineStateForTesting(current);
+    expect(peer.online, isTrue);
+  });
+
   test('logout invalidates autocomplete copies and pending online queries',
       () async {
     final queries = <List<String>>[];
@@ -347,6 +425,21 @@ void main() {
     expect(loader.peers.map((p) => p.id), ['789']);
     expect(queries, isEmpty);
   });
+
+  for (final status in [400, 401]) {
+    test('currentUser $status clears account lists and both caches', () async {
+      await refresh();
+      expect(gFFI.abModel.addressbooks, isNotEmpty);
+      gFFI.groupModel.peers.add(Peer.fromJson({'id': '456'}));
+      binding.currentUserStatus = status;
+      await gFFI.userModel.refreshCurrentUser();
+      expect(binding.token, isEmpty);
+      expect(gFFI.userModel.isLogin, isFalse);
+      expect(gFFI.abModel.addressbooks, isEmpty);
+      expect(gFFI.groupModel.peers, isEmpty);
+      expect(binding.cleared, unorderedEquals(['ab', 'group']));
+    });
+  }
 
   test('mobile connection keeps the server across asynchronous /r resolution',
       () async {

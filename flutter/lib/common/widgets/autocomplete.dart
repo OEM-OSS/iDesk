@@ -105,7 +105,7 @@ class AllPeersLoader {
   List<Peer> _lastQueryOnlineOptions = const [];
   Set<String> _lastOnlineIds = {};
   Set<String> _lastOfflineIds = {};
-  final Future<void> Function(List<String> ids) _queryOnlines;
+  final Future<void> Function(List<String> ids, String peerScope) _queryOnlines;
   final Duration _queryOnlineDebounce;
   void Function(VoidCallback)? _setState;
   VoidCallback? _onInvalidate;
@@ -133,7 +133,9 @@ class AllPeersLoader {
   AllPeersLoader({
     @visibleForTesting Future<void> Function(List<String> ids)? queryOnlines,
     @visibleForTesting Duration? queryOnlineDebounce,
-  })  : _queryOnlines = queryOnlines ?? ((ids) => bind.queryOnlines(ids: ids)),
+  })  : _queryOnlines = ((ids, scope) =>
+            queryOnlines?.call(ids) ??
+            bind.queryOnlines(ids: ids, peerScope: scope)),
         _queryOnlineDebounce =
             queryOnlineDebounce ?? _defaultQueryOnlineDebounce;
 
@@ -226,7 +228,11 @@ class AllPeersLoader {
   }
 
   void _updateOnlineState(Map<String, dynamic> evt) {
-    if (_isCleared) {
+    final source = _source;
+    if (_isCleared ||
+        (source != null &&
+            (source != _currentSource ||
+                !onlineEventMatches(evt, expectedScope: source.$3)))) {
       return;
     }
     _lastOnlineIds = _splitPeerIds(evt['onlines']);
@@ -286,10 +292,17 @@ class AllPeersLoader {
     }
 
     final generation = _generation;
+    final source = _source;
+    if (source == null || source.$3.isEmpty) return;
     _queryOnlineTimer = Timer(_queryOnlineDebounce, () async {
       try {
-        if (_source != null && _source != _currentSource) return;
-        await _queryOnlines(ids.toList(growable: false));
+        if (_isCleared ||
+            generation != _generation ||
+            source != _source ||
+            source != _currentSource) {
+          return;
+        }
+        await _queryOnlines(ids.toList(growable: false), source.$3);
         if (_isCleared || generation != _generation) {
           return;
         }

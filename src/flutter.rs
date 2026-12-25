@@ -2644,7 +2644,7 @@ pub(super) mod async_tasks {
         },
     };
 
-    type TxQueryOnlines = SyncSender<Vec<String>>;
+    type TxQueryOnlines = SyncSender<(Vec<String>, String)>;
     lazy_static::lazy_static! {
         static ref TX_QUERY_ONLINES: Arc<Mutex<Option<TxQueryOnlines>>> = Default::default();
     }
@@ -2662,35 +2662,37 @@ pub(super) mod async_tasks {
     #[tokio::main(flavor = "current_thread")]
     async fn start_flutter_async_runner_() {
         // Only one task is allowed to run at the same time.
-        let (tx_onlines, rx_onlines) = sync_channel::<Vec<String>>(1);
+        let (tx_onlines, rx_onlines) = sync_channel(1);
         TX_QUERY_ONLINES.lock().unwrap().replace(tx_onlines);
 
-        loop {
-            match rx_onlines.recv() {
-                Ok(ids) => {
-                    crate::client::peer_online::query_online_states(ids, handle_query_onlines).await
-                }
-                _ => {
-                    // unreachable!
-                    break;
-                }
+        while let Ok((ids, peer_scope)) = rx_onlines.recv() {
+            match crate::client::peer_online::query_online_states(&ids, &peer_scope).await {
+                Ok((onlines, offlines)) => handle_query_onlines(peer_scope, onlines, offlines),
+                Err(e) => hbb_common::log::debug!("query onlines, {e}"),
             }
         }
     }
 
-    pub fn query_onlines(ids: Vec<String>) -> ResultType<()> {
+    pub fn query_onlines(ids: Vec<String>, peer_scope: String) -> ResultType<()> {
+        if ids.is_empty() || crate::ui_interface::checked_peer_scope(&peer_scope).is_none() {
+            return Ok(());
+        }
         if let Some(tx) = TX_QUERY_ONLINES.lock().unwrap().as_ref() {
             // Ignore if the channel is full.
-            let _ = tx.try_send(ids)?;
+            tx.try_send((ids, peer_scope))?;
         } else {
             bail!("No tx_query_onlines");
         }
         Ok(())
     }
 
-    fn handle_query_onlines(onlines: Vec<String>, offlines: Vec<String>) {
+    fn handle_query_onlines(peer_scope: String, onlines: Vec<String>, offlines: Vec<String>) {
+        if crate::ui_interface::checked_peer_scope(&peer_scope).is_none() {
+            return;
+        }
         let data = HashMap::from([
             ("name", "callback_query_onlines".to_owned()),
+            ("peer_scope", peer_scope),
             ("onlines", onlines.join(",")),
             ("offlines", offlines.join(",")),
         ]);

@@ -2161,6 +2161,30 @@ impl PeerConfig {
         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
     }
 
+    /// Update only the consent bit on disk, retaining encrypted fields and any
+    /// newer settings. The session cache must not claim a failed write succeeded.
+    pub fn set_wayland_keyboard_consent(
+        &mut self,
+        id: &str,
+        allowed: bool,
+    ) -> crate::ResultType<()> {
+        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        let path = self.scope.path(id);
+        let mut stored: Self = try_load_path(path.clone())?;
+        let update = |config: &mut Self| {
+            let key = keys::OPTION_ALLOW_WAYLAND_KEYBOARD;
+            if allowed {
+                config.options.insert(key.to_owned(), "Y".to_owned());
+            } else {
+                config.options.remove(key);
+            }
+        };
+        update(&mut stored);
+        store_path(path, stored)?;
+        update(self);
+        Ok(())
+    }
+
     pub fn get_trusted_device_v2(id: &str) -> crate::ResultType<String> {
         Self::get_trusted_device_in(id, &PeerScope::current())
     }
@@ -3426,6 +3450,7 @@ pub mod keys {
     pub const OPTION_ALLOW_NUMERNIC_ONE_TIME_PASSWORD: &str = "allow-numeric-one-time-password";
     pub const OPTION_DIRECT_SERVER: &str = "direct-server";
     pub const OPTION_ALLOW_WEBSOCKET: &str = "allow-websocket";
+    pub const OPTION_ALLOW_WAYLAND_KEYBOARD: &str = "allow-wayland-keyboard";
     pub const OPTION_WEBSOCKET_PORT: &str = "websocket-port";
     pub const OPTION_TRACKPAD_SPEED: &str = "trackpad-speed";
     pub const OPTION_REGISTER_DEVICE: &str = "register-device";
@@ -3572,6 +3597,34 @@ mod tests {
         assert!(PeerConfig::remove_in(&id, &a));
         assert!(!a.path(&id).exists());
         assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
+        fs::remove_file(b.path(&id)).unwrap();
+    }
+
+    #[test]
+    fn wayland_consent_follows_the_session_and_only_caches_successful_writes() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = format!("wayland-test-{}", rand::random::<u64>());
+        let a = PeerScope("test-a".into());
+        let b = PeerScope("test-b".into());
+        let mut first = PeerConfig::load_in(&id, &a);
+        let mut second = PeerConfig::load_in(&id, &b);
+        let key = keys::OPTION_ALLOW_WAYLAND_KEYBOARD;
+        PeerConfig::set_trusted_device_in(&id, &a, "token".into(), Default::default()).unwrap();
+        first.set_wayland_keyboard_consent(&id, true).unwrap();
+        assert_eq!(first.options[key], "Y");
+        assert_eq!(PeerConfig::load_in(&id, &a).options[key], "Y");
+        assert!(!PeerConfig::load_in(&id, &b).options.contains_key(key));
+        second.set_wayland_keyboard_consent(&id, true).unwrap();
+        first.set_wayland_keyboard_consent(&id, false).unwrap();
+        assert!(!first.options.contains_key(key));
+        assert!(!PeerConfig::load_in(&id, &a).options.contains_key(key));
+        assert_eq!(PeerConfig::get_trusted_device_in(&id, &a).unwrap(), "token");
+        assert_eq!(PeerConfig::load_in(&id, &b).options[key], "Y");
+        fs::write(b.path(&id), "invalid = [").unwrap();
+        assert!(second.set_wayland_keyboard_consent(&id, false).is_err());
+        assert_eq!(second.options[key], "Y");
+        assert_eq!(fs::read_to_string(b.path(&id)).unwrap(), "invalid = [");
+        fs::remove_file(a.path(&id)).unwrap();
         fs::remove_file(b.path(&id)).unwrap();
     }
 

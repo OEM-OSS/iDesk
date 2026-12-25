@@ -777,6 +777,32 @@ pub fn session_get_peer_option(session_id: SessionID, name: String) -> String {
     "".to_string()
 }
 
+pub fn session_get_wayland_keyboard_consent(session_id: SessionID) -> SyncReturn<bool> {
+    SyncReturn(
+        session_get_peer_option(session_id, config::keys::OPTION_ALLOW_WAYLAND_KEYBOARD.into())
+            == "Y",
+    )
+}
+
+pub fn session_set_wayland_keyboard_consent(
+    session_id: SessionID,
+    connection_id: String,
+    allowed: bool,
+) -> bool {
+    let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+        return false;
+    };
+    // Mobile reuses a window UUID. Reject a delayed dialog from its previous connection.
+    let mut lc = session.lc.write().unwrap();
+    if lc.session_id.to_string() != connection_id || lc.get_id().is_empty() {
+        return false;
+    }
+    let id = lc.get_id().to_owned();
+    lc.get_config()
+        .set_wayland_keyboard_consent(&id, allowed)
+        .is_ok()
+}
+
 pub fn session_input_os_password(session_id: SessionID, value: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.input_os_password(value, true);
@@ -2475,8 +2501,8 @@ pub fn session_register_gpu_texture(
     ))
 }
 
-pub fn query_onlines(ids: Vec<String>) {
-    let _ = flutter::async_tasks::query_onlines(ids);
+pub fn query_onlines(ids: Vec<String>, peer_scope: String) {
+    let _ = flutter::async_tasks::query_onlines(ids, peer_scope);
 }
 
 pub fn version_to_number(v: String) -> SyncReturn<i64> {

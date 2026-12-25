@@ -576,6 +576,31 @@ class IDeskImpl {
         () => js.context.callMethod('getByName', ['option:session', name]));
   }
 
+  bool sessionGetWaylandKeyboardConsent(
+      {required UuidValue sessionId, dynamic hint}) {
+    return js.context.callMethod(
+            'getByName', ['option:session', 'allow-wayland-keyboard']) ==
+        'Y';
+  }
+
+  Future<bool> sessionSetWaylandKeyboardConsent(
+      {required UuidValue sessionId,
+      required String connectionId,
+      required bool allowed,
+      dynamic hint}) async {
+    if (connectionId.isEmpty ||
+        sessionGetConnSessionId(sessionId: sessionId) != connectionId) {
+      return false;
+    }
+    const name = 'allow-wayland-keyboard';
+    final value = allowed ? 'Y' : '';
+    js.context.callMethod('setByName', [
+      'option:session',
+      jsonEncode({'name': name, 'value': value})
+    ]);
+    return js.context.callMethod('getByName', ['option:session', name]) == value;
+  }
+
   Future<void> sessionInputOsPassword(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(
@@ -1575,7 +1600,8 @@ class IDeskImpl {
       required int ptr,
       dynamic hint}) {}
 
-  Future<void> queryOnlines({required List<String> ids, dynamic hint}) {
+  Future<void> queryOnlines(
+      {required List<String> ids, required String peerScope, dynamic hint}) {
     return Future(() =>
         js.context.callMethod('setByName', ['query_onlines', jsonEncode(ids)]));
   }
