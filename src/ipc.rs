@@ -2146,11 +2146,18 @@ pub(crate) fn server_cache_failures() -> u64 {
     SERVER_CACHE_FAILURES.load(Ordering::Acquire)
 }
 
-pub(crate) fn cache_ipc_options(options: HashMap<String, String>) -> ResultType<()> {
-    cache_options(options, true)
+pub(crate) fn cache_ipc_options(options: HashMap<String, String>, epoch: u64) -> ResultType<()> {
+    if Config::server_epoch() != epoch {
+        bail!("Server settings changed while reading host options");
+    }
+    cache_options(options, true, Some(epoch))
 }
 
-fn cache_options(options: HashMap<String, String>, server_update: bool) -> ResultType<()> {
+fn cache_options(
+    options: HashMap<String, String>,
+    server_update: bool,
+    expected_epoch: Option<u64>,
+) -> ResultType<()> {
     // In a self-hosted process the IPC handler already owns CONFIG2. Replaying
     // a delayed reply could undo a more recent change.
     if crate::common::is_server_running() {
@@ -2165,8 +2172,11 @@ fn cache_options(options: HashMap<String, String>, server_update: bool) -> Resul
         preserved_keys.extend(SERVER_OPTIONS);
     }
     let server_change = server_update && changes_server(&options);
-    let result = Config::set_options_preserving_keys(options, &preserved_keys);
-    if result.is_err() && server_change {
+    let result = Config::set_options_at_epoch(options, &preserved_keys, expected_epoch);
+    if result.is_err()
+        && server_change
+        && expected_epoch.map_or(true, |e| e == Config::server_epoch())
+    {
         SERVER_CACHE_FAILURES.fetch_add(1, Ordering::AcqRel);
     }
     result
@@ -2184,19 +2194,20 @@ async fn read_host_options(ms_timeout: u64) -> ResultType<HashMap<String, String
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
+    let epoch = Config::server_epoch();
     let options = read_host_options(ms_timeout).await?;
-    cache_ipc_options(options.clone())?;
+    cache_ipc_options(options.clone(), epoch)?;
     Ok(options)
 }
 
 pub async fn get_options_async() -> HashMap<String, String> {
-    let Ok(options) = read_host_options(1000).await else {
-        return Config::get_options();
-    };
-    // A passive read (including key resolution) must not fall back to an
-    // unrelated server just because this user's cache is read-only.
-    allow_err!(cache_ipc_options(options.clone()));
-    options
+    // Passive reads (including key resolution) never write the desktop cache.
+    // A reply from before a switch must not supply the previous server's key.
+    let epoch = Config::server_epoch();
+    match read_host_options(1000).await {
+        Ok(options) if epoch == Config::server_epoch() => options,
+        _ => Config::get_options(),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -2303,6 +2314,7 @@ pub(crate) async fn set_options_with_ack(
             })
             .await?;
         }
+        let update_epoch = server_update.then(Config::server_epoch);
         c.send(&Data::UpdateOptions {
             value: value.clone(),
             server_update,
@@ -2328,7 +2340,14 @@ pub(crate) async fn set_options_with_ack(
             bail!("The server changed while saving preferences");
         }
         use hbb_common::anyhow::Context;
-        cache_options(value, server_update)
+        // The poll or security sync may have already applied this switch.
+        // Never replay the ACK over a later destination.
+        if update_epoch.is_some_and(|epoch| epoch != Config::server_epoch())
+            && !changes_server(&value)
+        {
+            return Ok(());
+        }
+        cache_options(value, server_update, update_epoch)
             .context("Could not save the local copy of the host settings")?;
     } else {
         crate::trusted_devices::config::store_ipc_options(value, server_update)?;

@@ -63,6 +63,8 @@ class AbModel {
   final addressbooks = Map<String, BaseAb>.fromEntries([]).obs;
   // GUIDs belong to one authenticated API session. Names may collide or change.
   final RxString _currentKey = ''.obs;
+  // A temporary fallback to the personal book is not a user selection.
+  String? _manualBookKey;
   String get currentKey => _currentKey.value;
   String get personalKey {
     for (final entry in addressbooks.entries) {
@@ -101,6 +103,7 @@ class AbModel {
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   int _sessionRevision = 0;
+  int get sessionRevision => _sessionRevision;
   Future<void> _preferenceWrite = Future.value();
   var _pulledOnce = false;
   var listInitialized = false;
@@ -138,11 +141,13 @@ class AbModel {
     legacyMode.value = false;
     addressbooks.clear();
     _currentKey.value = '';
+    _manualBookKey = null;
     parent.target?.peerTabModel.resetPeerView();
     peersModel.clearServerPeers();
     _listPullError.value = '';
     _pulledOnce = false;
     listInitialized = false;
+    _callbackPeerUpdate();
     if (clearDisk) await bind.mainClearAb();
   }
 
@@ -224,12 +229,17 @@ class AbModel {
           books[_legacyKey] = existing is LegacyAb ? existing : LegacyAb();
         }
         final previous = current;
+        if (guid != personalKey ||
+            (profilesComplete && !books.containsKey(_manualBookKey)) ||
+            isOptionFixed(kOptionCurrentAbName)) {
+          _manualBookKey = null;
+        }
         addressbooks.value = books;
         legacyMode.value = guid.isEmpty;
-        final saved = _lastBookKey(migrate: profilesComplete);
-        final next = listInitialized && books.containsKey(currentKey)
-            ? currentKey
-            : saved;
+        final manual = _manualBookKey;
+        final next = manual == null
+            ? _lastBookKey(profilesComplete: profilesComplete)
+            : (books.containsKey(manual) ? manual : personalKey);
         listInitialized = true;
         _selectBook(next, previous);
         // pull current address book
@@ -689,7 +699,7 @@ class AbModel {
     return res;
   }
 
-  String _lastBookKey({bool migrate = false}) {
+  String _lastBookKey({bool profilesComplete = false}) {
     final saved = bind.getLocalFlutterOption(k: kOptionCurrentAbName);
     final personal = personalKey;
     if (saved.startsWith('guid:')) {
@@ -707,11 +717,13 @@ class AbModel {
     }
     // The old preference stored the display name. Avoid guessing between
     // multiple books. A fixed deployment option may still supply a name.
-    if (saved.isEmpty || saved == _personalAddressBookName) return personal;
+    if (!profilesComplete || saved.isEmpty || saved == _personalAddressBookName) {
+      return personal;
+    }
     final matches = addressbooks.entries.where((e) => e.value.name() == saved);
     if (matches.length != 1) return personal;
     final key = matches.first.key;
-    if (migrate) _rememberBook(key, replacing: saved);
+    _rememberBook(key, replacing: saved);
     return key;
   }
 
@@ -753,6 +765,7 @@ class AbModel {
       _owner = _session;
       legacyMode.value = addressbooks[_legacyKey] is LegacyAb;
       _selectBook(_lastBookKey(), current);
+      _callbackPeerUpdate();
     } catch (e) {
       debugPrint("load ab cache: $e");
     }
@@ -794,9 +807,6 @@ class AbModel {
             ab.tagColors.value = Map<String, int>.from(map);
           }
         }
-      }
-      if (abEntries.isNotEmpty) {
-        _callbackPeerUpdate();
       }
     }
   }
@@ -860,8 +870,12 @@ class AbModel {
   Future<void> setCurrentBook(String key) async {
     if (!ownsSession ||
         !addressbooks.containsKey(key) ||
-        key == currentKey ||
         isOptionFixed(kOptionCurrentAbName)) return;
+    _manualBookKey = key;
+    if (key == currentKey) {
+      _rememberBook(key);
+      return;
+    }
     _selectBook(key, current);
     final book = current;
     _rememberBook(key);

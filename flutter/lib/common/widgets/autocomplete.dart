@@ -108,9 +108,19 @@ class AllPeersLoader {
   final Future<void> Function(List<String> ids) _queryOnlines;
   final Duration _queryOnlineDebounce;
   void Function(VoidCallback)? _setState;
+  VoidCallback? _onInvalidate;
   bool _isCleared = false;
+  int _generation = 0;
+  int get generation => _generation;
+  (int, int, String, String)? _source;
+  (int, int, String, String) get _currentSource => (
+        gFFI.abModel.sessionRevision,
+        gFFI.groupModel.sessionRevision,
+        isWeb ? 'web' : bind.mainGetLocalOption(key: 'peer-scope'),
+        bind.mainGetLocalOption(key: 'access_token'),
+      );
 
-  final String _listenerKey = 'AllPeersLoader';
+  late final String _listenerKey = 'AllPeersLoader-${identityHashCode(this)}';
   static const String _cbQueryOnlines = 'callback_query_onlines';
   static const Duration _queryOnlineInterval = Duration(seconds: 5);
   static const Duration _defaultQueryOnlineDebounce =
@@ -127,8 +137,10 @@ class AllPeersLoader {
         _queryOnlineDebounce =
             queryOnlineDebounce ?? _defaultQueryOnlineDebounce;
 
-  void init(void Function(VoidCallback) setState) {
+  void init(void Function(VoidCallback) setState, {VoidCallback? onInvalidate}) {
     _setState = setState;
+    _onInvalidate = onInvalidate;
+    _source = _currentSource;
     _isCleared = false;
     gFFI.recentPeersModel.addListener(_mergeAllPeers);
     gFFI.lanPeersModel.addListener(_mergeAllPeers);
@@ -146,10 +158,23 @@ class AllPeersLoader {
     gFFI.abModel.removePeerUpdateListener(_listenerKey);
     gFFI.groupModel.removePeerUpdateListener(_listenerKey);
     platformFFI.unregisterEventHandler(_cbQueryOnlines, _listenerKey);
-    _queryOnlineTimer?.cancel();
-    _lastQueryOnlineOptions = const [];
+    _onInvalidate = null;
+    _source = null;
+    _invalidate();
     _setState = null;
     _isCleared = true;
+  }
+
+  void _invalidate() {
+    // The autocomplete overlay and debounced query hold copies of old peers.
+    _generation++;
+    _queryOnlineTimer?.cancel();
+    _lastQueryOnlineOptions = const [];
+    _lastQueryOnlineIds = {};
+    _lastOnlineIds = {};
+    _lastOfflineIds = {};
+    peers = [];
+    _onInvalidate?.call();
   }
 
   Future<void> getAllPeers() async {
@@ -179,9 +204,16 @@ class AllPeersLoader {
     if (_isCleared) {
       return;
     }
+    final source = _currentSource;
+    if (source != _source) {
+      _source = source;
+      _invalidate();
+    }
     peers = mergeAutocompletePeers(
-      addressBookPeers: gFFI.abModel.allPeers(),
-      groupPeers: gFFI.groupModel.peers,
+      addressBookPeers:
+          gFFI.abModel.ownsSession ? gFFI.abModel.allPeers() : const <Peer>[],
+      groupPeers:
+          gFFI.groupModel.ownsSession ? gFFI.groupModel.peers : const <Peer>[],
       lanPeers: gFFI.lanPeersModel.peers,
       recentPeers: gFFI.recentPeersModel.peers,
       restRecentPeerIds: gFFI.recentPeersModel.restPeerIds,
@@ -253,10 +285,12 @@ class AllPeersLoader {
       return;
     }
 
+    final generation = _generation;
     _queryOnlineTimer = Timer(_queryOnlineDebounce, () async {
       try {
+        if (_source != null && _source != _currentSource) return;
         await _queryOnlines(ids.toList(growable: false));
-        if (_isCleared) {
+        if (_isCleared || generation != _generation) {
           return;
         }
         _lastQueryOnlineIds = ids;

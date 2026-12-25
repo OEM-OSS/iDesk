@@ -1471,8 +1471,10 @@ pub fn main_get_uuid() -> String {
     get_uuid()
 }
 
-pub fn main_get_peer_option(id: String, key: String) -> String {
-    get_peer_option(id, key)
+pub fn main_get_peer_option(id: String, key: String, peer_scope: String) -> String {
+    checked_peer_scope(&peer_scope)
+        .and_then(|scope| PeerConfig::load_in(&id, &scope).options.remove(&key))
+        .unwrap_or_default()
 }
 
 pub fn main_get_peer_option_sync(id: String, key: String) -> SyncReturn<String> {
@@ -1494,13 +1496,23 @@ pub fn main_set_peer_option(id: String, key: String, value: String) {
     set_peer_option(id, key, value)
 }
 
+// A card can outlive its server selection while the bridge queues work.
+// Keep the validated scope through both the load and the subsequent store.
+pub fn main_set_card_option(id: String, key: String, value: String, peer_scope: String) -> bool {
+    let Some(scope) = checked_peer_scope(&peer_scope) else {
+        return false;
+    };
+    set_peer_option_in(id, key, value, &scope);
+    true
+}
+
 pub fn main_set_peer_option_sync(id: String, key: String, value: String) -> SyncReturn<bool> {
     set_peer_option(id, key, value);
     SyncReturn(true)
 }
 
-pub fn main_set_peer_alias(id: String, alias: String) {
-    set_peer_option(id, "alias".to_owned(), alias)
+pub fn main_set_peer_alias(id: String, alias: String, peer_scope: String) -> bool {
+    main_set_card_option(id, "alias".to_owned(), alias, peer_scope)
 }
 
 pub fn main_get_new_stored_peers() -> String {
@@ -1512,8 +1524,12 @@ pub fn main_get_new_stored_peers() -> String {
     serde_json::to_string(&peers).unwrap_or_default()
 }
 
-pub fn main_forget_password(id: String) {
-    forget_password(id)
+pub fn main_forget_password(id: String, peer_scope: String) -> bool {
+    let Some(scope) = checked_peer_scope(&peer_scope) else {
+        return false;
+    };
+    forget_password_in(id, &scope);
+    true
 }
 
 pub fn main_peer_has_password(id: String) -> bool {

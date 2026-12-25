@@ -327,7 +327,11 @@ pub fn peer_has_password(id: String) -> bool {
 
 #[inline]
 pub fn forget_password(id: String) {
-    let mut c = PeerConfig::load(&id);
+    forget_password_in(id, &config::PeerScope::current());
+}
+
+pub(crate) fn forget_password_in(id: String, scope: &config::PeerScope) {
+    let mut c = PeerConfig::load_in(&id, scope);
     c.password.clear();
     c.store(&id);
 }
@@ -359,7 +363,16 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
-    let mut c = PeerConfig::load(&id);
+    set_peer_option_in(id, name, value, &config::PeerScope::current());
+}
+
+pub(crate) fn set_peer_option_in(
+    id: String,
+    name: String,
+    value: String,
+    scope: &config::PeerScope,
+) {
+    let mut c = PeerConfig::load_in(&id, scope);
     if value.is_empty() {
         c.options.remove(&name);
     } else {
@@ -1634,9 +1647,14 @@ pub(crate) fn accept_host_options(
     if epoch != Config::server_epoch() || failures != ipc::server_cache_failures() {
         return None;
     }
-    let changed = *options != incoming;
+    // The UI may already match the service while this user's on-disk copy
+    // still points elsewhere. Repair it and notify users of the new epoch.
+    let changed = *options != incoming || ipc::changes_server(&incoming);
     if first || changed || *retry || failures != CONFIRMED_CACHE_FAILURES.load(Ordering::Acquire) {
-        let saved = ipc::cache_ipc_options(incoming.clone());
+        let saved = ipc::cache_ipc_options(incoming.clone(), epoch);
+        if saved.is_err() && epoch != Config::server_epoch() {
+            return None;
+        }
         *retry = saved.is_err();
         if let Err(error) = saved {
             hbb_common::throttled_log!(

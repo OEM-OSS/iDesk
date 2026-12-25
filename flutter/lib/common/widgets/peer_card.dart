@@ -771,7 +771,7 @@ abstract class BasePeerCard extends StatelessWidget {
                         if (Navigator.canPop(context)) {
                           Navigator.pop(context);
                         }
-                        _rdpDialog(id);
+                        if (_source.active) _rdpDialog(id, _source);
                       },
                     )),
               ))
@@ -824,8 +824,7 @@ abstract class BasePeerCard extends StatelessWidget {
       text: translate(label),
       getter: () async => mainGetPeerBoolOptionSync(id, key),
       setter: (bool v) async {
-        await bind.mainSetPeerOption(
-            id: id, key: key, value: bool2option(key, v));
+        if (!await _setCardOption(_source, id, key, bool2option(key, v))) return;
         showToast(translate('Successful'));
       },
       padding: menuPadding,
@@ -847,8 +846,10 @@ abstract class BasePeerCard extends StatelessWidget {
 
   @protected
   Future<bool> _isForceAlwaysRelay(String id) async {
-    return option2bool(kOptionForceAlwaysRelay,
-        (await bind.mainGetPeerOption(id: id, key: kOptionForceAlwaysRelay)));
+    return option2bool(
+        kOptionForceAlwaysRelay,
+        await bind.mainGetPeerOption(
+            id: id, key: kOptionForceAlwaysRelay, peerScope: _source.peerScope));
   }
 
   @protected
@@ -860,11 +861,9 @@ abstract class BasePeerCard extends StatelessWidget {
       enabled: (!preset).obs,
       getter: () async => preset || await _isForceAlwaysRelay(id),
       setter: (bool v) async {
-        if (preset || !_source.active) return;
-        await bind.mainSetPeerOption(
-            id: id,
-            key: kOptionForceAlwaysRelay,
-            value: bool2option(kOptionForceAlwaysRelay, v));
+        if (preset) return;
+        if (!await _setCardOption(_source, id, kOptionForceAlwaysRelay,
+            bool2option(kOptionForceAlwaysRelay, v))) return;
         showToast(translate('Successful'));
       },
       padding: menuPadding,
@@ -881,6 +880,7 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () async {
         String oldName = await _getAlias(id);
+        if (!_source.active) return;
         renameDialog(
             oldName: oldName,
             onSubmit: (String newName) async {
@@ -888,9 +888,10 @@ abstract class BasePeerCard extends StatelessWidget {
                 if (tab == PeerTabIndex.ab) {
                   await gFFI.abModel.changeAlias(id: id, alias: newName);
                   if (!_source.active) return;
-                  await bind.mainSetPeerAlias(id: id, alias: newName);
-                } else {
-                  await bind.mainSetPeerAlias(id: id, alias: newName);
+                }
+                final saved = await bind.mainSetPeerAlias(
+                    id: id, alias: newName, peerScope: _source.peerScope);
+                if (saved && _source.active && tab != PeerTabIndex.ab) {
                   showToast(translate('Successful'));
                   _update();
                 }
@@ -967,7 +968,9 @@ abstract class BasePeerCard extends StatelessWidget {
         if (!_source.active) return;
         bool succ = await gFFI.abModel.changePersonalHashPassword(id, '');
         if (!_source.active) return;
-        await bind.mainForgetPassword(id: id);
+        final cleared = await bind.mainForgetPassword(
+            id: id, peerScope: _source.peerScope);
+        if (!cleared || !_source.active) return;
         if (succ) {
           showToast(translate('Successful'));
         } else {
@@ -1059,7 +1062,8 @@ abstract class BasePeerCard extends StatelessWidget {
 
   @protected
   Future<String> _getAlias(String id) async =>
-      await bind.mainGetPeerOption(id: id, key: 'alias');
+      await bind.mainGetPeerOption(
+          id: id, key: 'alias', peerScope: _source.peerScope);
 
   @protected
   void _update();
@@ -1361,14 +1365,25 @@ class MyGroupPeerCard extends BasePeerCard {
   void _update() => gFFI.groupModel.pull();
 }
 
-void _rdpDialog(String id) async {
+Future<bool> _setCardOption(
+    PeerAction source, String id, String key, String value) async {
+  if (!source.active) return false;
+  final saved = await bind.mainSetCardOption(
+      id: id, key: key, value: value, peerScope: source.peerScope);
+  return saved && source.active;
+}
+
+void _rdpDialog(String id, PeerAction source) async {
   final maxLength = bind.mainMaxEncryptLen();
-  final port = await bind.mainGetPeerOption(id: id, key: 'rdp_port');
-  final username = await bind.mainGetPeerOption(id: id, key: 'rdp_username');
+  Future<String> read(String key) =>
+      bind.mainGetPeerOption(id: id, key: key, peerScope: source.peerScope);
+  final port = await read('rdp_port');
+  final username = await read('rdp_username');
+  final password = await read('rdp_password');
+  if (!source.active) return;
   final portController = TextEditingController(text: port);
   final userController = TextEditingController(text: username);
-  final passwordController = TextEditingController(
-      text: await bind.mainGetPeerOption(id: id, key: 'rdp_password'));
+  final passwordController = TextEditingController(text: password);
   RxBool secure = true.obs;
 
   gFFI.dialogManager.show((setState, close, context) {
@@ -1376,12 +1391,11 @@ void _rdpDialog(String id) async {
       String port = portController.text.trim();
       String username = userController.text;
       String password = passwordController.text;
-      await bind.mainSetPeerOption(id: id, key: 'rdp_port', value: port);
-      await bind.mainSetPeerOption(
-          id: id, key: 'rdp_username', value: username);
-      await bind.mainSetPeerOption(
-          id: id, key: 'rdp_password', value: password);
-      showToast(translate('Successful'));
+      if (await _setCardOption(source, id, 'rdp_port', port) &&
+          await _setCardOption(source, id, 'rdp_username', username) &&
+          await _setCardOption(source, id, 'rdp_password', password)) {
+        showToast(translate('Successful'));
+      }
       close();
     }
 
@@ -1585,12 +1599,16 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     // If recent peer's alias is empty, set it to ab's alias
     // Because the platform is not set, it may not take effect, but it is more important not to display if the connection is not successful
     if (peer.alias.isNotEmpty &&
-        (await bind.mainGetPeerOption(id: peer.id, key: "alias")).isEmpty &&
+        (await bind.mainGetPeerOption(
+                id: peer.id, key: "alias", peerScope: action.peerScope))
+            .isEmpty &&
         action.active) {
-      await bind.mainSetPeerAlias(
+      final saved = await bind.mainSetPeerAlias(
         id: peer.id,
         alias: peer.alias,
+        peerScope: action.peerScope,
       );
+      if (!saved) return;
     }
     if (!action.active) return;
     if (!gFFI.abModel.current.isPersonal()) {

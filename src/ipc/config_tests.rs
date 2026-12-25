@@ -74,7 +74,7 @@ async fn check_server_write_failure(client: &mut ConnectionTmpl<ConnClient>) -> 
         assert_eq!(Config::get_options(), changed);
         assert_eq!(Config::server_epoch(), epoch + 1);
     }
-    cache_ipc_options(original.clone())?;
+    cache_ipc_options(original.clone(), Config::server_epoch())?;
     assert_eq!(Config::get_options(), changed);
     // Simulate a switch after the handler checked the incoming destination,
     // before the blocking options write obtained the configuration lock.
@@ -95,6 +95,10 @@ fn check_external_cache_retry() -> ResultType<()> {
     preferences.insert(SETTING.into(), "pending".into());
     let mut switched = preferences.clone();
     switched.insert(keys::OPTION_RELAY_SERVER.into(), "relay.invalid".into());
+    switched.insert(
+        keys::OPTION_CUSTOM_RENDEZVOUS_SERVER.into(),
+        "second.invalid".into(),
+    );
     let sent = || (Config::server_epoch(), server_cache_failures());
     let mut retry = false;
     let locked = lock_settings_against_replacement()?;
@@ -110,10 +114,11 @@ fn check_external_cache_retry() -> ResultType<()> {
     );
     assert!(!retry);
     assert_eq!(Config::get_option(SETTING), "pending");
+    let first_context = peer_context();
 
     let locked = lock_settings_against_replacement()?;
     let stale = sent();
-    assert!(cache_ipc_options(switched.clone()).is_err());
+    assert!(cache_ipc_options(switched.clone(), stale.0).is_err());
     assert!(peer_context().is_empty());
     assert!(accept_host_options(preferences, false, stale, &mut retry).is_none());
     assert!(accept_host_options(switched.clone(), false, sent(), &mut retry).is_none());
@@ -124,9 +129,63 @@ fn check_external_cache_retry() -> ResultType<()> {
     assert!(!retry);
     assert_eq!(Config::get_options(), switched);
     assert!(!peer_context().is_empty());
+    assert!(crate::ui_interface::checked_peer_scope(&first_context).is_none());
+    #[cfg(feature = "flutter")]
+    check_delayed_card_actions(first_context);
+
+    // A successful reply that began before the switch cannot replace B,
+    // even if the disk becomes writable again by the time it arrives.
+    let after_switch = sent();
+    assert!(cache_ipc_options(original.clone(), stale.0).is_err());
+    // The lock must also reject a switch made after the initial epoch check.
+    assert!(Config::set_options_at_epoch(original.clone(), &[], Some(stale.0)).is_err());
+    assert_eq!(sent(), after_switch);
+    assert_eq!(Config::get_options(), switched);
+    // Recreate a divergent user copy. The UI and service already agree on B.
+    Config::set_options_preserving_keys(original.clone(), &[])?;
+    assert!(peer_context().is_empty());
+    assert_eq!(
+        accept_host_options(switched.clone(), false, sent(), &mut retry),
+        Some(true)
+    );
+    assert!(!peer_context().is_empty());
+    assert_eq!(Config::get_options(), switched);
+    let disk: Config2 = config::load_path(Config2::file());
+    assert_eq!(
+        disk.options[keys::OPTION_CUSTOM_RENDEZVOUS_SERVER],
+        "second.invalid"
+    );
     assert!(accept_host_options(original, false, sent(), &mut retry).is_some());
     crate::common::set_server_running(true);
     Ok(())
+}
+
+#[cfg(feature = "flutter")]
+fn check_delayed_card_actions(old: String) {
+    use crate::flutter_ffi::{main_forget_password, main_set_card_option, main_set_peer_alias};
+    use crate::ui_interface::peer_context;
+    use hbb_common::config::PeerConfig;
+
+    let id = format!("card-{}", uuid::Uuid::new_v4());
+    let key = "force-always-relay".to_owned();
+    let current = peer_context();
+    let mut target = PeerConfig::load(&id);
+    target.password = vec![7; 32];
+    target.store(&id);
+    assert!(main_set_peer_alias(id.clone(), "B".into(), current.clone()));
+    assert!(!main_set_peer_alias(id.clone(), "A".into(), old.clone()));
+    assert!(!main_set_card_option(id.clone(), key.clone(), "Y".into(), old.clone()));
+    assert!(!main_forget_password(id.clone(), old));
+    let loaded = PeerConfig::load(&id);
+    assert_eq!(loaded.options["alias"], "B");
+    assert!(!loaded.options.contains_key(&key));
+    assert_eq!(loaded.password, target.password);
+    assert!(main_set_card_option(id.clone(), key.clone(), "Y".into(), current.clone()));
+    assert!(main_forget_password(id.clone(), current));
+    let loaded = PeerConfig::load(&id);
+    assert_eq!(loaded.options[&key], "Y");
+    assert!(loaded.password.is_empty());
+    PeerConfig::remove(&id);
 }
 
 async fn check_writes(client: &mut ConnectionTmpl<ConnClient>, base: &Config2) -> ResultType<()> {

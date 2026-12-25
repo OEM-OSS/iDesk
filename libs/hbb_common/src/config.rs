@@ -1543,11 +1543,23 @@ impl Config {
 
     /// Replaces the options while keeping each preserved key's stored value or absence.
     pub fn set_options_preserving_keys(
+        options: HashMap<String, String>,
+        preserved_keys: &[&str],
+    ) -> Result<()> {
+        Self::set_options_at_epoch(options, preserved_keys, None)
+    }
+
+    /// Compare the IPC request generation and apply its reply under one lock.
+    pub fn set_options_at_epoch(
         mut options: HashMap<String, String>,
         preserved_keys: &[&str],
+        expected_epoch: Option<u64>,
     ) -> Result<()> {
         Self::purify_options(&mut options);
         let mut current = CONFIG2.write().unwrap();
+        if expected_epoch.is_some_and(|epoch| epoch != Self::server_epoch()) {
+            return Err(anyhow!("Server settings changed while reading host options"));
+        }
         current.preserve_keys(&mut options, preserved_keys);
         if current.options == options {
             return Ok(());

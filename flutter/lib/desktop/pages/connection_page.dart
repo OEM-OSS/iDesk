@@ -210,7 +210,8 @@ class _ConnectionPageState extends State<ConnectionPage>
   @override
   void initState() {
     super.initState();
-    _allPeersLoader.init(setState);
+    _allPeersLoader.init(setState,
+        onInvalidate: () => _autocompleteOpts = const <Peer>[]);
     _idFocusNode.addListener(onFocusChanged);
     if (_idController.text.isEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
@@ -383,6 +384,7 @@ class _ConnectionPageState extends State<ConnectionPage>
               children: [
                 Expanded(
                     child: RawAutocomplete<Peer>(
+                  key: ValueKey(_allPeersLoader.generation),
                   optionsBuilder: (TextEditingValue textEditingValue) {
                     if (textEditingValue.text == '') {
                       _autocompleteOpts = const Iterable<Peer>.empty();

@@ -1048,7 +1048,10 @@ class IDeskImpl {
   }
 
   Future<String> mainGetPeerOption(
-      {required String id, required String key, dynamic hint}) {
+      {required String id,
+      required String key,
+      required String peerScope,
+      dynamic hint}) {
     return Future(() => mainGetPeerOptionSync(id: id, key: key, hint: hint));
   }
 
@@ -1097,18 +1100,33 @@ class IDeskImpl {
     return true;
   }
 
-  Future<void> mainSetPeerAlias(
-      {required String id, required String alias, dynamic hint}) {
-    mainSetPeerOptionSync(id: id, key: 'alias', value: alias, hint: hint);
-    return Future.value();
+  Future<bool> mainSetCardOption(
+      {required String id,
+      required String key,
+      required String value,
+      required String peerScope,
+      dynamic hint}) async {
+    return peerScope == 'web' &&
+        mainSetPeerOptionSync(id: id, key: key, value: value, hint: hint);
+  }
+
+  Future<bool> mainSetPeerAlias(
+      {required String id,
+      required String alias,
+      required String peerScope,
+      dynamic hint}) {
+    return mainSetCardOption(
+        id: id, key: 'alias', value: alias, peerScope: peerScope, hint: hint);
   }
 
   Future<String> mainGetNewStoredPeers({dynamic hint}) {
     throw UnimplementedError("mainGetNewStoredPeers");
   }
 
-  Future<void> mainForgetPassword({required String id, dynamic hint}) {
-    return mainSetPeerOption(id: id, key: 'password', value: '');
+  Future<bool> mainForgetPassword(
+      {required String id, required String peerScope, dynamic hint}) {
+    return mainSetCardOption(
+        id: id, key: 'password', value: '', peerScope: peerScope, hint: hint);
   }
 
   Future<bool> mainPeerHasPassword({required String id, dynamic hint}) {

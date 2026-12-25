@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/widgets.dart' show BuildContext;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:idesk/common.dart';
+import 'package:idesk/common/widgets/autocomplete.dart';
 import 'package:idesk/common/widgets/peer_card.dart';
 import 'package:idesk/consts.dart';
 import 'package:idesk/generated_bridge.dart';
@@ -25,6 +26,8 @@ class _Binding extends Fake implements IDeskImpl {
   String secondName = 'Team';
   bool fixed = false;
   bool truncated = false;
+  bool splitPages = false;
+  bool secondPageFails = false;
   String? checkedScope;
   Completer<String>? pendingId;
   final writes = <String>[];
@@ -97,6 +100,15 @@ class _Binding extends Fake implements IDeskImpl {
   Future<String> mainLoadAb({dynamic hint}) async => cache;
 
   @override
+  Future<String> mainLoadGroup({dynamic hint}) async => jsonEncode({
+        'access_token': token,
+        'account_scope': account,
+        'peers': [
+          {'id': '456', 'hostname': 'group-only'}
+        ],
+      });
+
+  @override
   Future<List<String>> mainGetFav({dynamic hint}) async => ['123'];
 
   @override
@@ -117,17 +129,21 @@ class _Binding extends Fake implements IDeskImpl {
     final path = uri.path;
     final key = uri.queryParameters['ab'];
     final profiles = [
+      if (splitPages)
+        for (var i = 0; i < 99; i++)
+          {'guid': 'extra-$i', 'name': 'Book $i', 'owner': 'Jo', 'rule': 2},
       {'guid': 'a', 'name': firstName, 'owner': 'Ben', 'rule': 2},
       {'guid': 'b', 'name': secondName, 'owner': 'Jo', 'rule': 2},
       {'guid': 'c', 'name': 'My address book', 'owner': 'Jo', 'rule': 1},
       {'guid': 'd', 'name': 'Legacy address book', 'owner': 'Jo', 'rule': 2},
       {'guid': personal, 'name': 'Unexpected duplicate', 'owner': 'x'}
     ];
+    final secondPage = uri.queryParameters['current'] == '2';
     final Object data = switch (path) {
       '/api/ab/personal' => {'guid': personal},
       '/api/ab/shared/profiles' => {
           'total': profiles.length + (truncated ? 1 : 0),
-          'data': profiles,
+          'data': profiles.skip(secondPage ? 100 : 0).take(100).toList(),
         },
       '/api/ab/peers' => {
           'total': 1,
@@ -141,7 +157,11 @@ class _Binding extends Fake implements IDeskImpl {
     yield jsonEncode({
       'body': method == 'post' ? jsonEncode(data) : '',
       'headers': {},
-      'status_code': 200
+      'status_code': path == '/api/ab/shared/profiles' &&
+              secondPage &&
+              secondPageFails
+          ? 503
+          : 200
     });
   }
 }
@@ -169,6 +189,8 @@ void main() {
       ..secondName = 'Team'
       ..fixed = false
       ..truncated = false
+      ..splitPages = false
+      ..secondPageFails = false
       ..checkedScope = null
       ..pendingId = null
       ..nextServer = null;
@@ -244,10 +266,86 @@ void main() {
     binding.fixed = false;
     binding.truncated = true;
     await refresh();
+    expect(gFFI.abModel.currentKey, 'mine');
     expect(binding.preference, 'Solo');
     binding.truncated = false;
     await refresh();
+    expect(gFFI.abModel.currentKey, 'b');
     expect(binding.preference, startsWith('guid:'));
+  });
+
+  test('a failed second page cannot make a shared name unique', () async {
+    binding
+      ..preference = 'Team'
+      ..splitPages = true
+      ..secondPageFails = true;
+    final model = gFFI.abModel;
+    await refresh();
+    expect(model.addressbooks.containsKey('a'), isTrue);
+    expect(model.addressbooks.containsKey('b'), isFalse);
+    expect(model.currentKey, 'mine');
+    binding.secondPageFails = false;
+    await refresh();
+    expect(model.addressbooks.containsKey('b'), isTrue);
+    expect(model.currentKey, 'mine');
+    expect(binding.preference, 'Team');
+  });
+
+  test('recovery respects a manual choice and rechecks a fixed name', () async {
+    binding
+      ..preference = 'Other'
+      ..secondName = 'Other'
+      ..splitPages = true
+      ..secondPageFails = true;
+    final model = gFFI.abModel;
+    await refresh();
+    await model.setCurrentBook('a');
+    binding.secondPageFails = false;
+    await refresh();
+    expect(model.currentKey, 'a');
+    await model.reset(clearDisk: false);
+    binding
+      ..preference = 'Team'
+      ..fixed = true
+      ..secondPageFails = true;
+    await refresh();
+    expect(model.currentKey, 'mine');
+    binding.secondPageFails = false;
+    await refresh();
+    expect(model.currentKey, 'a');
+    expect(binding.preference, 'Team');
+    binding.secondName = 'Team';
+    await refresh();
+    expect(model.currentKey, 'mine');
+  });
+
+  test('logout invalidates autocomplete copies and pending online queries',
+      () async {
+    final queries = <List<String>>[];
+    final loader = AllPeersLoader(
+      queryOnlines: (ids) async => queries.add(ids),
+      queryOnlineDebounce: Duration.zero,
+    );
+    var invalidated = false;
+    loader.init((update) => update(), onInvalidate: () => invalidated = true);
+    addTearDown(loader.clear);
+    await refresh();
+    await gFFI.groupModel.loadCache();
+    expect(loader.peers.map((p) => p.id), containsAll(['123', '456']));
+    final previous = gFFI.recentPeersModel.peers;
+    gFFI.recentPeersModel.peers = [Peer.fromJson({'id': '789'})];
+    addTearDown(() {
+      gFFI.recentPeersModel.peers = previous;
+    });
+    final generation = loader.generation;
+    loader.queryOnlines(loader.peers);
+    binding.token = '';
+    await gFFI.userModel.clearLocalModels(clearDisk: false);
+    await Future<void>.delayed(Duration.zero);
+    expect(loader.generation, greaterThan(generation));
+    expect(invalidated, isTrue);
+    expect(loader.peers.map((p) => p.id), ['789']);
+    expect(queries, isEmpty);
   });
 
   test('mobile connection keeps the server across asynchronous /r resolution',
