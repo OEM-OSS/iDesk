@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "გამორთული"),
         ("api_server_connection_tip", "თქვენი მორგებული სერვერი იყენებს დაუშიფრავ HTTP-ს. HTTPS-ის ჩასართავად დაუკავშირდით თქვენს ადმინისტრატორს."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "როცა „API სერვერი“ ცარიელია, თქვენი მორგებული სერვერი ნაგულისხმევად იყენებს HTTP-ს. HTTPS-ის ჩასართავად დაუკავშირდით თქვენს ადმინისტრატორს."),
         ("iDesk storage", "iDesk-ის საცავი"),
         ("Other folders", "სხვა საქაღალდეები"),

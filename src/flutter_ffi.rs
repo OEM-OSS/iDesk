@@ -118,8 +118,13 @@ pub fn host_stop_system_key_propagate(_stopped: bool) {
     crate::platform::windows::stop_system_key_propagate(_stopped);
 }
 
-pub fn peer_has_session_conflict(id: String) -> SyncReturn<bool> {
-    SyncReturn(sessions::has_session_conflict(&id))
+pub fn peer_session_error(id: String, peer_scope: String) -> SyncReturn<String> {
+    SyncReturn(
+        sessions::peer_session_error(&id, &peer_scope)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default(),
+    )
 }
 
 // This function is only used to count the number of control sessions.
@@ -145,8 +150,11 @@ pub fn session_add_existed_sync(
     session_id: SessionID,
     displays: Vec<i32>,
     is_view_camera: bool,
+    peer_scope: Option<String>,
 ) -> SyncReturn<String> {
-    if let Err(e) = session_add_existed(id.clone(), session_id, displays, is_view_camera) {
+    if let Err(e) = session_add_existed(
+        id.clone(), session_id, displays, is_view_camera, peer_scope.as_deref(),
+    ) {
         SyncReturn(format!("Failed to add session with id {}, {}", &id, e))
     } else {
         SyncReturn("".to_owned())
@@ -167,6 +175,7 @@ pub fn session_add_sync(
     is_shared_password: bool,
     conn_token: Option<String>,
     login_method: String,
+    peer_scope: Option<String>,
 ) -> SyncReturn<String> {
     let add_res = session_add(
         &session_id,
@@ -182,6 +191,7 @@ pub fn session_add_sync(
         is_shared_password,
         conn_token,
         &login_method,
+        peer_scope.as_deref(),
     );
     // We can't put the remove call together with `std::env::var("IS_TERMINAL_ADMIN")`.
     // Because there are some `bail!` in `session_add()`, we must make sure `IS_TERMINAL_ADMIN` is removed at last.

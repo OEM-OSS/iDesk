@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "બંધ"),
         ("api_server_connection_tip", "તમારું કસ્ટમ સર્વર અનએન્ક્રિપ્ટેડ HTTP વાપરે છે. HTTPS સક્ષમ કરવા માટે તમારા એડમિનિસ્ટ્રેટરનો સંપર્ક કરો."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "API સર્વર ખાલી હોય ત્યારે, તમારું કસ્ટમ સર્વર ડિફોલ્ટ રૂપે HTTP વાપરે છે. HTTPS સક્ષમ કરવા માટે તમારા એડમિનિસ્ટ્રેટરનો સંપર્ક કરો."),
         ("iDesk storage", "iDesk સ્ટોરેજ"),
         ("Other folders", "અન્ય ફોલ્ડર્સ"),

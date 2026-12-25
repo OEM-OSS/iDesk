@@ -16,6 +16,8 @@ use hbb_common::{
 use serde_derive::Serialize;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::Child;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -1197,13 +1199,18 @@ pub(crate) fn account_scope() -> String {
     scope_for(&api, &id)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static CONFIRMED_CACHE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
 // A desktop IPC update can temporarily put the UI's account and the native
 // peer store on different servers. Do not sync recents during that transition.
 pub(crate) fn peer_context() -> String {
     let epoch = Config::server_epoch();
     let scope = Config::peer_scope();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if scope != Config::peer_scope_for(&OPTIONS.lock().unwrap()) {
+    if scope != Config::peer_scope_for(&OPTIONS.lock().unwrap())
+        || CONFIRMED_CACHE_FAILURES.load(Ordering::Acquire) != ipc::server_cache_failures()
+    {
         return String::new();
     }
     if epoch != Config::server_epoch() {
@@ -1606,6 +1613,39 @@ pub fn get_login_device_info_json() -> String {
     serde_json::to_string(&get_login_device_info()).unwrap_or("{}".to_string())
 }
 
+// Return None for an obsolete reply or an unconfirmed server. A failure to
+// persist unrelated preferences must not block the initial account_ready.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn accept_host_options(
+    incoming: HashMap<String, String>,
+    first: bool,
+    requested_at: (u64, u64),
+    retry: &mut bool,
+) -> Option<bool> {
+    let mut options = OPTIONS.lock().unwrap();
+    let (epoch, failures) = requested_at;
+    if epoch != Config::server_epoch() || failures != ipc::server_cache_failures() {
+        return None;
+    }
+    let changed = *options != incoming;
+    if first || changed || *retry || failures != CONFIRMED_CACHE_FAILURES.load(Ordering::Acquire) {
+        let saved = ipc::cache_ipc_options(incoming.clone());
+        *retry = saved.is_err();
+        if let Err(error) = saved {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(30), error,
+                "Could not save host settings: {error:#}"
+            );
+        }
+        if failures != ipc::server_cache_failures() {
+            return None;
+        }
+    }
+    *options = incoming;
+    CONFIRMED_CACHE_FAILURES.store(failures, Ordering::Release);
+    Some(changed)
+}
+
 // notice: avoiding create ipc connection repeatedly,
 // because windows named pipe has serious memory leak issue.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1620,10 +1660,12 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
     #[cfg(not(feature = "flutter"))]
     let mut id = "".to_owned();
     let is_cm = crate::common::is_cm();
+    let mut retry_cache = false;
 
     loop {
         if let Ok(mut c) = ipc::connect(1000, "").await {
             let mut timer = crate::idesk_interval(time::interval(time::Duration::from_secs(1)));
+            let mut options_request = None;
             loop {
                 tokio::select! {
                     res = c.next() => {
@@ -1642,22 +1684,9 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                             }
                             Ok(Some(ipc::Data::Options(Some(v)))) => {
                                 let first = !option_synced();
-                                let changed = {
-                                    let mut options = OPTIONS.lock().unwrap();
-                                    let changed = *options != v;
-                                    if (first || changed) && !crate::common::is_server_running() {
-                                        if let Err(error) = ipc::cache_ipc_options(v.clone()) {
-                                            // Keep the last confirmed UI state and retry on the next poll.
-                                            hbb_common::throttled_log!(
-                                                std::time::Duration::from_secs(30), error,
-                                                "Could not save host settings: {error:#}"
-                                            );
-                                            continue;
-                                        }
-                                    }
-                                    *options = v;
-                                    changed
-                                };
+                                let Some(sent) = options_request.take() else { continue };
+                                let Some(changed) = accept_host_options(v, first, sent, &mut retry_cache)
+                                    else { continue };
                                 if changed || first {
                                     reconcile_account();
                                 }
@@ -1725,7 +1754,13 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                     }
                     _ = timer.tick() => {
                         c.send(&ipc::Data::OnlineStatus(None)).await.ok();
-                        c.send(&ipc::Data::Options(None)).await.ok();
+                        // Only one outstanding options request per connection.
+                        if options_request.is_none() {
+                            let sent = (Config::server_epoch(), ipc::server_cache_failures());
+                            if c.send(&ipc::Data::Options(None)).await.is_ok() {
+                                options_request = Some(sent);
+                            }
+                        }
                         c.send(&ipc::Data::Config(("id".to_owned(), None))).await.ok();
                         c.send(&ipc::Data::Config(("temporary-password".to_owned(), None))).await.ok();
                         #[cfg(feature = "flutter")]

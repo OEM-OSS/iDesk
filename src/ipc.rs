@@ -101,7 +101,7 @@ use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 // IPC actions here.
@@ -2120,6 +2120,14 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
     }
 }
 
+// A poll sent before a failed server change cannot confirm that the UI and
+// the host agree. Count failures so a delayed reply cannot lift a newer block.
+static SERVER_CACHE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn server_cache_failures() -> u64 {
+    SERVER_CACHE_FAILURES.load(Ordering::Acquire)
+}
+
 pub(crate) fn cache_ipc_options(options: HashMap<String, String>) -> ResultType<()> {
     // In a self-hosted process the IPC handler already owns CONFIG2. Replaying
     // a delayed reply could undo a more recent change.
@@ -2131,7 +2139,12 @@ pub(crate) fn cache_ipc_options(options: HashMap<String, String>) -> ResultType<
     } else {
         &[]
     };
-    Config::set_options_preserving_keys(options, preserved_keys)
+    let server_change = changes_server(&options);
+    let result = Config::set_options_preserving_keys(options, preserved_keys);
+    if result.is_err() && server_change {
+        SERVER_CACHE_FAILURES.fetch_add(1, Ordering::AcqRel);
+    }
+    result
 }
 
 async fn read_host_options(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
@@ -2273,7 +2286,12 @@ pub(crate) async fn set_options_with_ack(
         match c.next_timeout(1000).await {
             #[cfg(target_os = "windows")]
             Ok(Some(Data::Options(None))) if affected => {
-                sync_security_config_from_server(&mut c).await?;
+                if let Err(error) = sync_security_config_from_server(&mut c).await {
+                    if changes_server(&value) {
+                        SERVER_CACHE_FAILURES.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return Err(error);
+                }
             }
             Ok(Some(Data::Options(None))) => {}
             Ok(Some(Data::SecurityConfigError(error))) => bail!(error),

@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Desactivat"),
         ("api_server_connection_tip", "El vostre servidor personalitzat utilitza HTTP sense xifrar. Contacteu amb l'administrador per habilitar HTTPS."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Si el camp «Clau API del servidor» és buit, el vostre servidor personalitzat utilitza HTTP per defecte. Contacteu amb l'administrador per habilitar HTTPS."),
         ("iDesk storage", "Emmagatzematge del iDesk"),
         ("Other folders", "Altres carpetes"),

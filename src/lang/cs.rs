@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Vypnuto"),
         ("api_server_connection_tip", "Váš vlastní server používá nešifrovaný HTTP. Pro povolení HTTPS kontaktujte svého správce."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Pokud je API Server prázdný, váš vlastní server ve výchozím nastavení používá HTTP. Pro povolení HTTPS kontaktujte svého správce."),
         ("iDesk storage", "Úložiště iDesk"),
         ("Other folders", "Jiné složky"),

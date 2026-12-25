@@ -1289,13 +1289,14 @@ pub fn session_add_existed(
     session_id: SessionID,
     displays: Vec<i32>,
     is_view_camera: bool,
+    peer_scope: Option<&str>,
 ) -> ResultType<()> {
     let conn_type = if is_view_camera {
         ConnType::VIEW_CAMERA
     } else {
         ConnType::DEFAULT_CONN
     };
-    sessions::insert_peer_session_id(peer_id, conn_type, session_id, displays)
+    sessions::insert_peer_session_id(peer_id, conn_type, session_id, displays, peer_scope)
 }
 
 /// Create a new remote session with the given id.
@@ -1320,6 +1321,7 @@ pub fn session_add(
     is_shared_password: bool,
     conn_token: Option<String>,
     login_method: &str,
+    peer_scope: Option<&str>,
 ) -> ResultType<FlutterSession> {
     let conn_type = if is_file_transfer {
         ConnType::FILE_TRANSFER
@@ -1346,7 +1348,9 @@ pub fn session_add(
         bail!("same session id is found");
     }
 
-    LocalConfig::set_remote_id(&id);
+    if let Some(expected) = peer_scope {
+        sessions::check_request_scope(id, expected, &crate::ui_interface::peer_context(), None)?;
+    }
 
     let mut preset_password = password.clone();
     let shared_password = if is_shared_password {
@@ -1384,8 +1388,19 @@ pub fn session_add(
     );
 
     session.ui_handler.peer_scope = session.lc.read().unwrap().scope.as_str().to_owned();
+    // The service may have switched while the peer's settings were loading.
+    // Reject the request before any shared or preset password reaches io_loop.
+    if let Some(expected) = peer_scope {
+        sessions::check_request_scope(
+            id,
+            expected,
+            &crate::ui_interface::peer_context(),
+            Some(&session.ui_handler.peer_scope),
+        )?;
+    }
     let session = Arc::new(session);
     sessions::insert_session(session_id.to_owned(), conn_type, session.clone())?;
+    LocalConfig::set_remote_id(&id);
 
     Ok(session)
 }
@@ -2084,9 +2099,31 @@ pub mod sessions {
         scope_conflicts(sessions, peer_id, scope)
     }
 
-    pub fn has_session_conflict(peer_id: &str) -> bool {
+    // A new window is bound to the request's epoch as well as its server.
+    // An empty context indicates IPC and the peer store are out of sync.
+    pub(super) fn check_request_scope(
+        peer_id: &str,
+        expected: &str,
+        current: &str,
+        loaded: Option<&str>,
+    ) -> ResultType<()> {
+        if !PeerScope::is_server_id(crate::ui_interface::handle_relay_id(peer_id)) {
+            return Ok(());
+        }
+        let scope = expected.split_once(':').map_or("", |(_, scope)| scope);
+        if scope.is_empty() || expected != current || loaded.is_some_and(|s| s != scope) {
+            bail!("Server settings changed. Please reconnect.");
+        }
+        Ok(())
+    }
+
+    pub fn peer_session_error(peer_id: &str, expected: &str) -> ResultType<()> {
         let context = crate::ui_interface::peer_context();
-        context_conflicts(&SESSIONS.read().unwrap(), peer_id, &context)
+        check_request_scope(peer_id, expected, &context, None)?;
+        if context_conflicts(&SESSIONS.read().unwrap(), peer_id, &context) {
+            bail!("peer_session_conflict");
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2387,8 +2424,17 @@ pub mod sessions {
         conn_type: ConnType,
         session_id: SessionID,
         displays: Vec<i32>,
+        peer_scope: Option<&str>,
     ) -> ResultType<()> {
         let scope = PeerScope::current();
+        if let Some(expected) = peer_scope {
+            check_request_scope(
+                &peer_id,
+                expected,
+                &crate::ui_interface::peer_context(),
+                Some(scope.as_str()),
+            )?;
+        }
         let sessions = SESSIONS.read().unwrap();
         if scope_conflicts(&sessions, &peer_id, scope.as_str()) {
             bail!("peer_session_conflict");
@@ -2447,6 +2493,22 @@ pub mod sessions {
     mod tests {
         use super::*;
         use hbb_common::{config::OVERWRITE_LOCAL_SETTINGS, tokio::sync::mpsc};
+
+        #[test]
+        fn pending_window_checks_the_request_even_before_any_session_exists() {
+            let check = |expected, current, loaded| {
+                check_request_scope("123/r", expected, current, loaded).is_ok()
+            };
+            assert!(check("0:a", "0:a", Some("a")));
+            assert!(!check("0:a", "1:b", None));
+            assert!(!check("0:a", "2:a", Some("a")));
+            assert!(!check("0:a", "0:a", Some("b")));
+            assert!(!check("0:a", "", None));
+            assert!(!check("", "", None));
+            for id in ["192.0.2.1/r", "host.example:21218", "123@other.example"] {
+                assert!(check_request_scope(id, "0:a", "1:b", Some("b")).is_ok());
+            }
+        }
 
         #[test]
         fn same_id_on_another_server_cannot_activate_or_join_existing_sessions() {

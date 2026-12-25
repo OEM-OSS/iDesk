@@ -4129,9 +4129,8 @@ class FFI {
     // Replace it afterwards and close only the failed tab on acknowledgement.
     Future.delayed(Duration.zero, () {
       if (closed || this.id != id) return;
-      final reason = error.endsWith(kPeerSessionConflict)
-          ? kPeerSessionConflict
-          : 'Failed';
+      final reason = [kPeerSessionConflict, kPeerScopeChanged]
+          .firstWhere(error.endsWith, orElse: () => 'Failed');
       msgBox(sessionId, 'error', 'Connection Error', reason, '', dialogManager,
           onSubmit: () => closeConnection(id: id));
     });
@@ -4154,6 +4153,7 @@ class FFI {
     int? display,
     List<int>? displays,
     String loginMethod = '',
+    String? peerScope,
   }) {
     closed = false;
     if (isMobile) mobileReset();
@@ -4188,6 +4188,7 @@ class FFI {
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
+        peerScope: isDesktop ? peerScope ?? '' : null,
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
         isPortForward: isPortForward,
@@ -4212,6 +4213,7 @@ class FFI {
       }
       final addRes = bind.sessionAddExistedSync(
           id: id,
+          peerScope: isDesktop ? peerScope ?? '' : null,
           sessionId: sessionId,
           displays: Int32List.fromList(displays),
           isViewCamera: isViewCamera);

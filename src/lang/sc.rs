@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Disativu"),
         ("api_server_connection_tip", "Su serbidore personalizadu tuo impreat HTTP non tzifradu. Pedi a s'amministradore tuo de abilitare HTTPS."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Cun su Serbidore API bòidu, su serbidore personalizadu tuo impreat HTTP de manera predefinida. Pedi a s'amministradore tuo de abilitare HTTPS."),
         ("iDesk storage", "Archiviatzione de iDesk"),
         ("Other folders", "Àteras cartellas"),

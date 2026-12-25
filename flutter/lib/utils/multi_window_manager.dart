@@ -54,10 +54,9 @@ class MultiWindowCallResult {
 // tab. Moving an existing tab keeps its exact session UUID and never looks up
 // a new connection by ID.
 @visibleForTesting
-String? sessionPeerForWindowCall(MethodCall call) {
+({String id, String peerScope})? sessionPeerForWindowCall(MethodCall call) {
   switch (call.method) {
     case kWindowEventActiveSession:
-      return call.arguments as String;
     case kWindowEventActiveDisplaySession:
     case kWindowEventNewRemoteDesktop:
     case kWindowEventNewFileTransfer:
@@ -65,7 +64,11 @@ String? sessionPeerForWindowCall(MethodCall call) {
     case kWindowEventNewPortForward:
     case kWindowEventNewTerminal:
       final args = jsonDecode(call.arguments) as Map<String, dynamic>;
-      return args['session_id'] == null ? args['id'] as String : null;
+      if (args['session_id'] != null) return null;
+      return (
+        id: args['id'] as String,
+        peerScope: args['peerScope'] as String? ?? '',
+      );
     default:
       return null;
   }
@@ -88,7 +91,7 @@ class IDeskMultiWindowManager {
   final List<int> _portForwardWindows = List.empty(growable: true);
   final List<int> _terminalWindows = List.empty(growable: true);
 
-  MultiWindowCallResult _showConflict(String id, WindowType type) {
+  MultiWindowCallResult _showConflict(String id, WindowType type, String reason) {
     if (type == WindowType.Terminal) {
       // A rejected request never reaches session_add_sync's cleanup.
       bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: null);
@@ -98,29 +101,33 @@ class IDeskMultiWindowManager {
     gFFI.dialogManager.show<void>(
         (_, close, context) => CustomAlertDialog(
               title: Text('${translate('Connection Error')} ($id)'),
-              content: Text(translate(kPeerSessionConflict)),
+              content: Text(translate(reason)),
               actions: [dialogButton('OK', onPressed: close)],
               onSubmit: close,
               onCancel: close,
             ),
         tag: kPeerSessionConflict);
-    return MultiWindowCallResult(kInvalidWindowId, kPeerSessionConflict);
+    return MultiWindowCallResult(kInvalidWindowId, reason);
   }
 
   Future<MultiWindowCallResult?> _tryActivate(
-      WindowType type, String id, Iterable<int> windows,
+      WindowType type, String id, String peerScope, Iterable<int> windows,
       {int? display}) async {
     // Even a single tabbed window can activate an existing tab without
     // creating a Rust session. Check before sending any connection arguments.
-    if (bind.peerHasSessionConflict(id: id)) return _showConflict(id, type);
+    final error = bind.peerSessionError(id: id, peerScope: peerScope);
+    if (error.isNotEmpty) return _showConflict(id, type, error);
+    final method = display == null
+        ? kWindowEventActiveSession
+        : kWindowEventActiveDisplaySession;
+    final args =
+        jsonEncode({'id': id, 'peerScope': peerScope, 'display': display});
     for (final windowId in windows) {
-      final result = display == null
-          ? await DesktopMultiWindow.invokeMethod(
-              windowId, kWindowEventActiveSession, id)
-          : await DesktopMultiWindow.invokeMethod(windowId,
-              kWindowEventActiveDisplaySession,
-              jsonEncode({'id': id, 'display': display}));
-      if (result == kPeerSessionConflict) return _showConflict(id, type);
+      final result = await DesktopMultiWindow.invokeMethod(windowId, method, args);
+      if (result is String &&
+          (result == kPeerSessionConflict || result == kPeerScopeChanged)) {
+        return _showConflict(id, type, result);
+      }
       if (result == true) return MultiWindowCallResult(windowId, null);
     }
     return null;
@@ -161,7 +168,8 @@ class IDeskMultiWindowManager {
       Rect? screenRect, int windowType) async {
     final isCamera = windowType == WindowType.ViewCamera.index;
     final windowIDs = isCamera ? _viewCameraWindows : _remoteDesktopWindows;
-    final active = await _tryActivate(windowType.windowType, peerId,
+    final peerScope = bind.mainGetLocalOption(key: 'peer-scope');
+    final active = await _tryActivate(windowType.windowType, peerId, peerScope,
         windowIDs.length > 1 ? windowIDs : const <int>[],
         display: display);
     if (active != null) return;
@@ -172,6 +180,7 @@ class IDeskMultiWindowManager {
     var params = {
       'type': windowType,
       'id': peerId,
+      'peerScope': peerScope,
       'tab_window_id': windowId,
       'display': display,
       'displays': displays,
@@ -246,8 +255,9 @@ class IDeskMultiWindowManager {
         return MultiWindowCallResult(windowId, null);
       } else {
         final result = await call(type, methodName, msg);
-        return result.result == kPeerSessionConflict
-            ? _showConflict(remoteId, type)
+        return result.result == kPeerSessionConflict ||
+                result.result == kPeerScopeChanged
+            ? _showConflict(remoteId, type, result.result)
             : result;
       }
     } else {
@@ -260,8 +270,9 @@ class IDeskMultiWindowManager {
             }
             final result =
                 await DesktopMultiWindow.invokeMethod(windowId, methodName, msg);
-            if (result == kPeerSessionConflict) {
-              return _showConflict(remoteId, type);
+            if (result is String &&
+                (result == kPeerSessionConflict || result == kPeerScopeChanged)) {
+              return _showConflict(remoteId, type, result);
             }
             if (methodName != kWindowEventNewRemoteDesktop) {
               WindowController.fromWindowId(windowId).show();
@@ -284,6 +295,7 @@ class IDeskMultiWindowManager {
     List<int> windows, {
     String? password,
     String loginMethod = '',
+    required String peerScope,
     bool? forceRelay,
     String? switchUuid,
     bool? isRDP,
@@ -293,6 +305,7 @@ class IDeskMultiWindowManager {
     var params = {
       "type": type.index,
       "id": remoteId,
+      "peerScope": peerScope,
       "password": password,
       "forceRelay": forceRelay
     };
@@ -317,7 +330,7 @@ class IDeskMultiWindowManager {
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
-    final active = await _tryActivate(type, remoteId,
+    final active = await _tryActivate(type, remoteId, peerScope,
         windows.length > 1 || !openInTabs ? windows : const <int>[]);
     if (active != null) return active;
 
@@ -328,6 +341,7 @@ class IDeskMultiWindowManager {
     String remoteId, {
     String? password,
     String loginMethod = '',
+    required String peerScope,
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
@@ -339,6 +353,7 @@ class IDeskMultiWindowManager {
       _remoteDesktopWindows,
       password: password,
       loginMethod: loginMethod,
+      peerScope: peerScope,
       forceRelay: forceRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
@@ -349,6 +364,7 @@ class IDeskMultiWindowManager {
     String remoteId, {
     String? password,
     String loginMethod = '',
+    required String peerScope,
     bool? isSharedPassword,
     bool? forceRelay,
     String? connToken,
@@ -360,6 +376,7 @@ class IDeskMultiWindowManager {
       _fileTransferWindows,
       password: password,
       loginMethod: loginMethod,
+      peerScope: peerScope,
       forceRelay: forceRelay,
       isSharedPassword: isSharedPassword,
       connToken: connToken,
@@ -370,6 +387,7 @@ class IDeskMultiWindowManager {
     String remoteId, {
     String? password,
     String loginMethod = '',
+    required String peerScope,
     bool? isSharedPassword,
     String? switchUuid,
     bool? forceRelay,
@@ -382,6 +400,7 @@ class IDeskMultiWindowManager {
       _viewCameraWindows,
       password: password,
       loginMethod: loginMethod,
+      peerScope: peerScope,
       forceRelay: forceRelay,
       switchUuid: switchUuid,
       isSharedPassword: isSharedPassword,
@@ -394,6 +413,7 @@ class IDeskMultiWindowManager {
     bool isRDP, {
     String? password,
     String loginMethod = '',
+    required String peerScope,
     bool? isSharedPassword,
     bool? forceRelay,
     String? connToken,
@@ -405,6 +425,7 @@ class IDeskMultiWindowManager {
       _portForwardWindows,
       password: password,
       loginMethod: loginMethod,
+      peerScope: peerScope,
       forceRelay: forceRelay,
       isRDP: isRDP,
       isSharedPassword: isSharedPassword,
@@ -416,6 +437,7 @@ class IDeskMultiWindowManager {
     String remoteId, {
     String? password,
     String loginMethod = '',
+    required String peerScope,
     bool? isSharedPassword,
     bool? forceRelay,
     String? connToken,
@@ -424,7 +446,7 @@ class IDeskMultiWindowManager {
     // the most recently added or used windows, as they are more likely
     // to have an active session.
     final active = await _tryActivate(
-        WindowType.Terminal, remoteId, _terminalWindows.reversed);
+        WindowType.Terminal, remoteId, peerScope, _terminalWindows.reversed);
     if (active != null) return active;
 
     // Terminal windows should always create new windows, not reuse
@@ -433,6 +455,7 @@ class IDeskMultiWindowManager {
     var params = {
       "type": WindowType.Terminal.index,
       "id": remoteId,
+      "peerScope": peerScope,
       "password": password,
       "forceRelay": forceRelay,
       "isSharedPassword": isSharedPassword,
@@ -517,9 +540,14 @@ class IDeskMultiWindowManager {
       return;
     }
     DesktopMultiWindow.setMethodHandler((call, fromWindowId) async {
-      final id = sessionPeerForWindowCall(call);
-      if (id != null && bind.peerHasSessionConflict(id: id)) {
-        return kPeerSessionConflict;
+      final request = sessionPeerForWindowCall(call);
+      if (request != null) {
+        final error = bind.peerSessionError(
+            id: request.id, peerScope: request.peerScope);
+        if (error.isNotEmpty) return error;
+        if (call.method == kWindowEventActiveSession) {
+          return handler(MethodCall(call.method, request.id), fromWindowId);
+        }
       }
       return handler(call, fromWindowId);
     });

@@ -618,7 +618,18 @@ impl Config2 {
         let stored = try_load_path::<Self>(path.to_owned())
             .context("Could not read the existing settings")?;
         // A writable parent directory must not bypass a read-only file.
-        match fs::OpenOptions::new().write(true).open(path) {
+        let mut open = fs::OpenOptions::new();
+        open.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Replacement also needs delete access. A reader sharing only
+            // reads and writes must fail the probe before the host switches.
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const DELETE: u32 = 0x0001_0000;
+            open.access_mode(GENERIC_WRITE | DELETE);
+        }
+        match open.open(path) {
             Ok(file) if file.metadata()?.permissions().readonly() => {
                 return Err(anyhow!("Settings are read-only"));
             }

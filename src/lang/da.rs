@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Fra"),
         ("api_server_connection_tip", "Din brugerdefinerede server bruger ukrypteret HTTP. Kontakt din administrator for at aktivere HTTPS."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Når API Server er tom, bruger din brugerdefinerede server HTTP som standard. Kontakt din administrator for at aktivere HTTPS."),
         ("iDesk storage", "iDesk-lager"),
         ("Other folders", "Andre mapper"),

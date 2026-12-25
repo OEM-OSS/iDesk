@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Väljas"),
         ("api_server_connection_tip", "Sinu kohandatud server kasutab krüpteerimata HTTP-d. HTTPS-i lubamiseks võta ühendust administraatoriga."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Kui väli „Rakendusliidese server“ on tühi, kasutab sinu kohandatud server vaikimisi HTTP-d. HTTPS-i lubamiseks võta ühendust administraatoriga."),
         ("iDesk storage", "iDeski salvestusruum"),
         ("Other folders", "Muud kaustad"),

@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Izslēgts"),
         ("api_server_connection_tip", "Jūsu pielāgotais serveris izmanto nešifrētu HTTP. Sazinieties ar administratoru, lai iespējotu HTTPS."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Ja API serveris nav norādīts, jūsu pielāgotais serveris pēc noklusējuma izmanto HTTP. Sazinieties ar administratoru, lai iespējotu HTTPS."),
         ("iDesk storage", "iDesk krātuve"),
         ("Other folders", "Citas mapes"),

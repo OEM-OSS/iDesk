@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "آف"),
         ("api_server_connection_tip", "آپ کا کسٹم سرور غیر خفیہ کردہ HTTP استعمال کرتا ہے۔ HTTPS فعال کرنے کے لیے اپنے ایڈمنسٹریٹر سے رابطہ کریں۔"),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "\"اے پی آئی سرور\" خالی ہونے پر آپ کا کسٹم سرور بطور ڈیفالٹ HTTP استعمال کرتا ہے۔ HTTPS فعال کرنے کے لیے اپنے ایڈمنسٹریٹر سے رابطہ کریں۔"),
         ("iDesk storage", "iDesk اسٹوریج"),
         ("Other folders", "دیگر فولڈرز"),

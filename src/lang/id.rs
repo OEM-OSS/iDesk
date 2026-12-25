@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Nonaktif"),
         ("api_server_connection_tip", "Server kustom Anda menggunakan HTTP tanpa enkripsi. Hubungi administrator Anda untuk mengaktifkan HTTPS."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Jika Server API dikosongkan, server kustom Anda secara default menggunakan HTTP. Hubungi administrator Anda untuk mengaktifkan HTTPS."),
         ("iDesk storage", "Penyimpanan iDesk"),
         ("Other folders", "Folder lain"),

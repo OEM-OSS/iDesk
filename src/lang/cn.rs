@@ -806,6 +806,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "关"),
         ("api_server_connection_tip", "自定义服务器正在使用未加密的 HTTP。请联系管理员启用 HTTPS。"),
         ("peer_session_conflict", "另一台服务器上仍有此 ID 的会话。请先关闭该 ID 的旧会话，再连接当前服务器。"),
+        ("Server settings changed. Please reconnect.", "服务器设置已更改，请重新连接。"),
         ("api_server_empty_tip", "API 服务器留空时，自定义服务器默认使用 HTTP。请联系管理员启用 HTTPS。"),
         ("iDesk storage", "iDesk 存储空间"),
         ("Other folders", "其他文件夹"),

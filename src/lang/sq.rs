@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Joaktiv"),
         ("api_server_connection_tip", "Serveri juaj i personalizuar përdor HTTP të pakriptuar. Kontaktoni administratorin tuaj për të aktivizuar HTTPS."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Kur Serveri API është bosh, serveri juaj i personalizuar përdor HTTP si parazgjedhje. Kontaktoni administratorin tuaj për të aktivizuar HTTPS."),
         ("iDesk storage", "Hapësira ruajtëse e iDesk"),
         ("Other folders", "Dosje të tjera"),

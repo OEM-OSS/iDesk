@@ -122,7 +122,9 @@ class IDeskImpl {
     throw UnimplementedError("hostStopSystemKeyPropagate");
   }
 
-  bool peerHasSessionConflict({required String id, dynamic hint}) => false;
+  String peerSessionError(
+          {required String id, required String peerScope, dynamic hint}) =>
+      '';
 
   int peerGetSessionsCount(
       {required String id, required int connType, dynamic hint}) {
@@ -134,6 +136,7 @@ class IDeskImpl {
       required UuidValue sessionId,
       required Int32List displays,
       required bool isViewCamera,
+      String? peerScope,
       dynamic hint}) {
     return '';
   }
@@ -152,6 +155,7 @@ class IDeskImpl {
       required bool isSharedPassword,
       String? connToken,
       required String loginMethod,
+      String? peerScope,
       dynamic hint}) {
     return js.context.callMethod('setByName', [
       'session_add_sync',

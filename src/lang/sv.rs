@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Av"),
         ("api_server_connection_tip", "Din anpassade server använder okrypterad HTTP. Kontakta din administratör för att aktivera HTTPS."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "När API Server är tom använder din anpassade server HTTP som standard. Kontakta din administratör för att aktivera HTTPS."),
         ("iDesk storage", "iDesk-lagring"),
         ("Other folders", "Andra mappar"),

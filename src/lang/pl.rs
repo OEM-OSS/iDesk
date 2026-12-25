@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Wyłączone"),
         ("api_server_connection_tip", "Twój własny serwer używa nieszyfrowanego protokołu HTTP. Skontaktuj się z administratorem, aby włączyć HTTPS."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Gdy pole Serwer API jest puste, Twój własny serwer domyślnie używa HTTP. Skontaktuj się z administratorem, aby włączyć HTTPS."),
         ("iDesk storage", "Pamięć iDesk"),
         ("Other folders", "Inne foldery"),

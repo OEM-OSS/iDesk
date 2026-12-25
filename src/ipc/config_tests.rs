@@ -11,9 +11,18 @@ fn assert_synced(record: Option<&str>) {
     }
 }
 
-async fn check_server_write_failure(client: &mut ConnectionTmpl<ConnClient>) -> ResultType<()> {
-    use std::{fs, os::windows::fs::OpenOptionsExt};
+fn lock_settings_against_replacement() -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
     use winapi::um::winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(Config2::file())
+}
+
+async fn check_server_write_failure(client: &mut ConnectionTmpl<ConnClient>) -> ResultType<()> {
+    use std::fs;
 
     let original = Config::get_options();
     let mut changed = original.clone();
@@ -22,11 +31,9 @@ async fn check_server_write_failure(client: &mut ConnectionTmpl<ConnClient>) -> 
     let epoch = Config::server_epoch();
     let path = Config2::file();
     let saved = fs::read(&path)?;
-    // Allow reading and staging, but deny the final replacement.
-    let locked = fs::OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(&path)?;
+    // Reads and writes are allowed, but replacing the file is not.
+    let locked = lock_settings_against_replacement()?;
+    assert!(Config::check_server_options_store(changed.clone()).is_err());
     client.send(&request).await?;
     assert!(matches!(
         client.next_timeout(TIMEOUT_MS).await?,
@@ -51,6 +58,49 @@ async fn check_server_write_failure(client: &mut ConnectionTmpl<ConnClient>) -> 
     cache_ipc_options(original.clone())?;
     assert_eq!(Config::get_options(), changed);
     crate::trusted_devices::config::set_options(original)
+}
+
+fn check_external_cache_retry() -> ResultType<()> {
+    use crate::ui_interface::{accept_host_options, peer_context};
+
+    crate::common::set_server_running(false);
+    let original = Config::get_options();
+    let mut preferences = original.clone();
+    preferences.insert(SETTING.into(), "pending".into());
+    let mut switched = preferences.clone();
+    switched.insert(keys::OPTION_RELAY_SERVER.into(), "relay.invalid".into());
+    let sent = || (Config::server_epoch(), server_cache_failures());
+    let mut retry = false;
+    let locked = lock_settings_against_replacement()?;
+
+    assert!(!peer_context().is_empty());
+    assert!(accept_host_options(preferences.clone(), true, sent(), &mut retry).is_some());
+    assert!(retry);
+    assert!(!peer_context().is_empty());
+    drop(locked);
+    assert_eq!(
+        accept_host_options(preferences.clone(), false, sent(), &mut retry),
+        Some(false)
+    );
+    assert!(!retry);
+    assert_eq!(Config::get_option(SETTING), "pending");
+
+    let locked = lock_settings_against_replacement()?;
+    let stale = sent();
+    assert!(cache_ipc_options(switched.clone()).is_err());
+    assert!(peer_context().is_empty());
+    assert!(accept_host_options(preferences, false, stale, &mut retry).is_none());
+    assert!(accept_host_options(switched.clone(), false, sent(), &mut retry).is_none());
+    assert!(peer_context().is_empty());
+
+    drop(locked);
+    assert!(accept_host_options(switched.clone(), false, sent(), &mut retry).is_some());
+    assert!(!retry);
+    assert_eq!(Config::get_options(), switched);
+    assert!(!peer_context().is_empty());
+    assert!(accept_host_options(original, false, sent(), &mut retry).is_some());
+    crate::common::set_server_running(true);
+    Ok(())
 }
 
 async fn check_writes(client: &mut ConnectionTmpl<ConnClient>, base: &Config2) -> ResultType<()> {
@@ -105,6 +155,7 @@ pub(crate) async fn ipc_preserves_reg_recovery() -> ResultType<()> {
     crate::common::set_server_running(true);
     Config::set_option(RECORD.into(), "active".into());
     check_server_write_failure(&mut client).await?;
+    check_external_cache_retry()?;
     let mut options = get_options_(TIMEOUT_MS).await?;
     options.insert(SETTING.into(), "gui".into());
     tokio::task::spawn_blocking(move || set_options(options)).await??;

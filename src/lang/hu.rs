@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "Ki"),
         ("api_server_connection_tip", "Az egyéni kiszolgálója titkosítatlan HTTP-t használ. A HTTPS engedélyezéséhez forduljon a rendszergazdához."),
         ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Ha az API-kiszolgáló mező üres, az egyéni kiszolgáló alapértelmezés szerint HTTP-t használ. A HTTPS engedélyezéséhez forduljon a rendszergazdához."),
         ("iDesk storage", "iDesk-tárhely"),
         ("Other folders", "Egyéb mappák"),
