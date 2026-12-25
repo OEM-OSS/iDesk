@@ -804,6 +804,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "روشن"),
         ("Off", "خاموش"),
         ("api_server_connection_tip", "سرور سفارشی شما از HTTP رمزنگاری‌نشده استفاده می‌کند. برای فعال‌سازی HTTPS با مدیر سیستم خود تماس بگیرید."),
+        ("peer_session_conflict", ""),
         ("api_server_empty_tip", "وقتی «سرور API» خالی باشد، سرور سفارشی شما به‌طور پیش‌فرض از HTTP استفاده می‌کند. برای فعال‌سازی HTTPS با مدیر سیستم خود تماس بگیرید."),
         ("iDesk storage", "حافظه iDesk"),
         ("Other folders", "پوشه‌های دیگر"),

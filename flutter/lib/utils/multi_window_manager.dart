@@ -8,6 +8,7 @@ import 'package:idesk/consts.dart';
 import 'package:idesk/common.dart';
 import 'package:idesk/main.dart';
 import 'package:idesk/models/input_model.dart';
+import 'package:idesk/models/platform_model.dart';
 
 /// must keep the order
 // ignore: constant_identifier_names
@@ -49,6 +50,27 @@ class MultiWindowCallResult {
   MultiWindowCallResult(this.windowId, this.result);
 }
 
+// Check the destination again in the receiving isolate before it jumps to a
+// tab. Moving an existing tab keeps its exact session UUID and never looks up
+// a new connection by ID.
+@visibleForTesting
+String? sessionPeerForWindowCall(MethodCall call) {
+  switch (call.method) {
+    case kWindowEventActiveSession:
+      return call.arguments as String;
+    case kWindowEventActiveDisplaySession:
+    case kWindowEventNewRemoteDesktop:
+    case kWindowEventNewFileTransfer:
+    case kWindowEventNewViewCamera:
+    case kWindowEventNewPortForward:
+    case kWindowEventNewTerminal:
+      final args = jsonDecode(call.arguments) as Map<String, dynamic>;
+      return args['session_id'] == null ? args['id'] as String : null;
+    default:
+      return null;
+  }
+}
+
 /// Window Manager
 /// mainly use it in `Main Window`
 /// use it in sub window is not recommended
@@ -65,6 +87,44 @@ class IDeskMultiWindowManager {
   final List<int> _viewCameraWindows = List.empty(growable: true);
   final List<int> _portForwardWindows = List.empty(growable: true);
   final List<int> _terminalWindows = List.empty(growable: true);
+
+  MultiWindowCallResult _showConflict(String id, WindowType type) {
+    if (type == WindowType.Terminal) {
+      // A rejected request never reaches session_add_sync's cleanup.
+      bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: null);
+    }
+    windowOnTop(null);
+    gFFI.dialogManager.dismissByTag(kPeerSessionConflict);
+    gFFI.dialogManager.show<void>(
+        (_, close, context) => CustomAlertDialog(
+              title: Text('${translate('Connection Error')} ($id)'),
+              content: Text(translate(kPeerSessionConflict)),
+              actions: [dialogButton('OK', onPressed: close)],
+              onSubmit: close,
+              onCancel: close,
+            ),
+        tag: kPeerSessionConflict);
+    return MultiWindowCallResult(kInvalidWindowId, kPeerSessionConflict);
+  }
+
+  Future<MultiWindowCallResult?> _tryActivate(
+      WindowType type, String id, Iterable<int> windows,
+      {int? display}) async {
+    // Even a single tabbed window can activate an existing tab without
+    // creating a Rust session. Check before sending any connection arguments.
+    if (bind.peerHasSessionConflict(id: id)) return _showConflict(id, type);
+    for (final windowId in windows) {
+      final result = display == null
+          ? await DesktopMultiWindow.invokeMethod(
+              windowId, kWindowEventActiveSession, id)
+          : await DesktopMultiWindow.invokeMethod(windowId,
+              kWindowEventActiveDisplaySession,
+              jsonEncode({'id': id, 'display': display}));
+      if (result == kPeerSessionConflict) return _showConflict(id, type);
+      if (result == true) return MultiWindowCallResult(windowId, null);
+    }
+    return null;
+  }
 
   moveTabToNewWindow(int windowId, String peerId, String sessionId,
       WindowType windowType) async {
@@ -101,19 +161,10 @@ class IDeskMultiWindowManager {
       Rect? screenRect, int windowType) async {
     final isCamera = windowType == WindowType.ViewCamera.index;
     final windowIDs = isCamera ? _viewCameraWindows : _remoteDesktopWindows;
-    if (windowIDs.length > 1) {
-      for (final windowId in windowIDs) {
-        if (await DesktopMultiWindow.invokeMethod(
-            windowId,
-            kWindowEventActiveDisplaySession,
-            jsonEncode({
-              'id': peerId,
-              'display': display,
-            }))) {
-          return;
-        }
-      }
-    }
+    final active = await _tryActivate(windowType.windowType, peerId,
+        windowIDs.length > 1 ? windowIDs : const <int>[],
+        display: display);
+    if (active != null) return;
 
     final displays = display == kAllDisplayValue
         ? List.generate(displayCount, (index) => index)
@@ -194,7 +245,10 @@ class IDeskMultiWindowManager {
             type, remoteId, msg, windows, screenRect != null);
         return MultiWindowCallResult(windowId, null);
       } else {
-        return call(type, methodName, msg);
+        final result = await call(type, methodName, msg);
+        return result.result == kPeerSessionConflict
+            ? _showConflict(remoteId, type)
+            : result;
       }
     } else {
       if (_inactiveWindows.isNotEmpty) {
@@ -204,7 +258,11 @@ class IDeskMultiWindowManager {
               await restoreWindowPosition(type,
                   windowId: windowId, peerId: remoteId);
             }
-            await DesktopMultiWindow.invokeMethod(windowId, methodName, msg);
+            final result =
+                await DesktopMultiWindow.invokeMethod(windowId, methodName, msg);
+            if (result == kPeerSessionConflict) {
+              return _showConflict(remoteId, type);
+            }
             if (methodName != kWindowEventNewRemoteDesktop) {
               WindowController.fromWindowId(windowId).show();
             }
@@ -259,14 +317,9 @@ class IDeskMultiWindowManager {
     bool openInTabs = type != WindowType.RemoteDesktop ||
         mainGetLocalBoolOptionSync(kOptionOpenNewConnInTabs);
 
-    if (windows.length > 1 || !openInTabs) {
-      for (final windowId in windows) {
-        if (await DesktopMultiWindow.invokeMethod(
-            windowId, kWindowEventActiveSession, remoteId)) {
-          return MultiWindowCallResult(windowId, null);
-        }
-      }
-    }
+    final active = await _tryActivate(type, remoteId,
+        windows.length > 1 || !openInTabs ? windows : const <int>[]);
+    if (active != null) return active;
 
     return _newSession(openInTabs, type, methodName, remoteId, windows, msg);
   }
@@ -370,12 +423,9 @@ class IDeskMultiWindowManager {
     // Iterate through terminal windows in reverse order to prioritize
     // the most recently added or used windows, as they are more likely
     // to have an active session.
-    for (final windowId in _terminalWindows.reversed) {
-      if (await DesktopMultiWindow.invokeMethod(
-          windowId, kWindowEventActiveSession, remoteId)) {
-        return MultiWindowCallResult(windowId, null);
-      }
-    }
+    final active = await _tryActivate(
+        WindowType.Terminal, remoteId, _terminalWindows.reversed);
+    if (active != null) return active;
 
     // Terminal windows should always create new windows, not reuse
     // This avoids the MissingPluginException when trying to invoke
@@ -462,7 +512,17 @@ class IDeskMultiWindowManager {
 
   void setMethodHandler(
       Future<dynamic> Function(MethodCall call, int fromWindowId)? handler) {
-    DesktopMultiWindow.setMethodHandler(handler);
+    if (handler == null) {
+      DesktopMultiWindow.setMethodHandler(null);
+      return;
+    }
+    DesktopMultiWindow.setMethodHandler((call, fromWindowId) async {
+      final id = sessionPeerForWindowCall(call);
+      if (id != null && bind.peerHasSessionConflict(id: id)) {
+        return kPeerSessionConflict;
+      }
+      return handler(call, fromWindowId);
+    });
   }
 
   Future<void> closeAllSubWindows() async {

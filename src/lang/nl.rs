@@ -804,6 +804,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Aan"),
         ("Off", "Uit"),
         ("api_server_connection_tip", "De door jou gebruikte aangepaste server maakt gebruik van onversleuteld HTTP. Neem contact op met de beheerder om HTTPS in te schakelen."),
+        ("peer_session_conflict", ""),
         ("api_server_empty_tip", "Als de API-server leeg is, wordt de aangepaste server standaard ingesteld op HTTP. Neem contact op met de beheerder om HTTPS in te schakelen."),
         ("iDesk storage", "iDesk-gegevensopslag"),
         ("Other folders", "Andere mappen"),

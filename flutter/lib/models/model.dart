@@ -4123,6 +4123,20 @@ class FFI {
     ffiModel.waitForImageTimer = null;
   }
 
+  void _showSessionStartError(String id, String error) {
+    this.id = id;
+    // The page installs its "Connecting..." overlay in the first frame.
+    // Replace it afterwards and close only the failed tab on acknowledgement.
+    Future.delayed(Duration.zero, () {
+      if (closed || this.id != id) return;
+      final reason = error.endsWith(kPeerSessionConflict)
+          ? kPeerSessionConflict
+          : 'Failed';
+      msgBox(sessionId, 'error', 'Connection Error', reason, '', dialogManager,
+          onSubmit: () => closeConnection(id: id));
+    });
+  }
+
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
   void start(
     String id, {
@@ -4171,7 +4185,6 @@ class FFI {
     // If tabWindowId != null, this session is a "tab -> window" one.
     // Else this session is a new one.
     if (isNewPeer) {
-      // ignore: unused_local_variable
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
@@ -4187,6 +4200,10 @@ class FFI {
         connToken: connToken,
         loginMethod: loginMethod,
       );
+      if (isDesktop && addRes.isNotEmpty) {
+        _showSessionStartError(id, addRes);
+        return;
+      }
     } else if (display != null) {
       if (displays == null) {
         debugPrint(
@@ -4198,9 +4215,8 @@ class FFI {
           sessionId: sessionId,
           displays: Int32List.fromList(displays),
           isViewCamera: isViewCamera);
-      if (addRes != '') {
-        debugPrint(
-            'Unreachable, failed to add existed session to $id, $addRes');
+      if (addRes.isNotEmpty) {
+        _showSessionStartError(id, addRes);
         return;
       }
       ffiModel.pi.currentDisplay = display;

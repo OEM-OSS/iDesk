@@ -804,6 +804,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Ŝaltita"),
         ("Off", "Malŝaltita"),
         ("api_server_connection_tip", "Via propra servilo uzas neĉifritan HTTP. Kontaktu vian administranton por ebligi HTTPS."),
+        ("peer_session_conflict", ""),
         ("api_server_empty_tip", "Kiam \"Servilo de API\" estas malplena, via propra servilo implicite uzas HTTP. Kontaktu vian administranton por ebligi HTTPS."),
         ("iDesk storage", "Konservejo de iDesk"),
         ("Other folders", "Aliaj dosierujoj"),

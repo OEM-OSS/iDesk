@@ -11,6 +11,48 @@ fn assert_synced(record: Option<&str>) {
     }
 }
 
+async fn check_server_write_failure(client: &mut ConnectionTmpl<ConnClient>) -> ResultType<()> {
+    use std::{fs, os::windows::fs::OpenOptionsExt};
+    use winapi::um::winnt::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+    let original = Config::get_options();
+    let mut changed = original.clone();
+    changed.insert(keys::OPTION_RELAY_SERVER.into(), "relay.invalid".into());
+    let request = Data::Options(Some(changed.clone()));
+    let epoch = Config::server_epoch();
+    let path = Config2::file();
+    let saved = fs::read(&path)?;
+    // Allow reading and staging, but deny the final replacement.
+    let locked = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(&path)?;
+    client.send(&request).await?;
+    assert!(matches!(
+        client.next_timeout(TIMEOUT_MS).await?,
+        Some(Data::SecurityConfigError(_))
+    ));
+    assert_eq!(Config::server_epoch(), epoch);
+    assert_eq!(Config::get_options(), original);
+    assert_eq!(fs::read(&path)?, saved);
+    drop(locked);
+
+    for _ in 0..2 {
+        client.send(&request).await?;
+        assert!(matches!(
+            client.next_timeout(TIMEOUT_MS).await?,
+            Some(Data::Options(None))
+        ));
+        assert_eq!(Config::server_epoch(), epoch + 1);
+        assert_eq!(Config::get_options(), changed);
+        let disk: Config2 = config::load_path(path.clone());
+        assert_eq!(disk.options[keys::OPTION_RELAY_SERVER], "relay.invalid");
+    }
+    cache_ipc_options(original.clone())?;
+    assert_eq!(Config::get_options(), changed);
+    crate::trusted_devices::config::set_options(original)
+}
+
 async fn check_writes(client: &mut ConnectionTmpl<ConnClient>, base: &Config2) -> ResultType<()> {
     let original = Config::get();
     let mut changed = original.clone();
@@ -62,6 +104,7 @@ pub(crate) async fn ipc_preserves_reg_recovery() -> ResultType<()> {
     let mut client = connect(TIMEOUT_MS, "").await?;
     crate::common::set_server_running(true);
     Config::set_option(RECORD.into(), "active".into());
+    check_server_write_failure(&mut client).await?;
     let mut options = get_options_(TIMEOUT_MS).await?;
     options.insert(SETTING.into(), "gui".into());
     tokio::task::spawn_blocking(move || set_options(options)).await??;

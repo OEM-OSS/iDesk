@@ -122,6 +122,8 @@ class IDeskImpl {
     throw UnimplementedError("hostStopSystemKeyPropagate");
   }
 
+  bool peerHasSessionConflict({required String id, dynamic hint}) => false;
+
   int peerGetSessionsCount(
       {required String id, required int connType, dynamic hint}) {
     return 0;

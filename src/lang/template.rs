@@ -804,6 +804,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", ""),
         ("Off", ""),
         ("api_server_connection_tip", ""),
+        ("peer_session_conflict", ""),
         ("api_server_empty_tip", ""),
         ("iDesk storage", ""),
         ("Other folders", ""),

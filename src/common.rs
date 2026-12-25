@@ -1237,11 +1237,7 @@ pub(crate) fn set_server_config(server: crate::custom_server::CustomServer) -> R
     {
         let mut options = Config::get_options();
         replace_server_options(&mut options, server);
-        crate::trusted_devices::config::set_options(options)?;
-        crate::ui_interface::reconcile_account();
-        #[cfg(target_os = "android")]
-        crate::rendezvous_mediator::RendezvousMediator::restart();
-        test_rendezvous_server();
+        crate::ui_interface::try_set_options(options)?;
     }
     Ok(())
 }

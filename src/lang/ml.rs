@@ -804,6 +804,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "ഓൺ"),
         ("Off", "ഓഫ്"),
         ("api_server_connection_tip", "നിങ്ങളുടെ കസ്റ്റം സെർവർ എൻക്രിപ്റ്റ് ചെയ്യാത്ത HTTP ആണ് ഉപയോഗിക്കുന്നത്. HTTPS പ്രവർത്തനക്ഷമമാക്കാൻ നിങ്ങളുടെ അഡ്മിനിസ്ട്രേറ്ററെ ബന്ധപ്പെടുക."),
+        ("peer_session_conflict", ""),
         ("api_server_empty_tip", "API സെർവർ ശൂന്യമാണെങ്കിൽ, നിങ്ങളുടെ കസ്റ്റം സെർവർ ഡിഫോൾട്ടായി HTTP ഉപയോഗിക്കും. HTTPS പ്രവർത്തനക്ഷമമാക്കാൻ നിങ്ങളുടെ അഡ്മിനിസ്ട്രേറ്ററെ ബന്ധപ്പെടുക."),
         ("iDesk storage", "iDesk സ്റ്റോറേജ്"),
         ("Other folders", "മറ്റ് ഫോൾഡറുകൾ"),

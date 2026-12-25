@@ -457,8 +457,14 @@ pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()>
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        let epoch = Config::server_epoch();
         crate::trusted_devices::config::set_options(m)?;
-        reconcile_account();
+        if epoch != Config::server_epoch() {
+            reconcile_account();
+            #[cfg(target_os = "android")]
+            crate::rendezvous_mediator::RendezvousMediator::restart();
+            crate::common::test_rendezvous_server();
+        }
     }
     Ok(())
 }
@@ -1640,7 +1646,14 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                                     let mut options = OPTIONS.lock().unwrap();
                                     let changed = *options != v;
                                     if (first || changed) && !crate::common::is_server_running() {
-                                        ipc::cache_ipc_options(v.clone());
+                                        if let Err(error) = ipc::cache_ipc_options(v.clone()) {
+                                            // Keep the last confirmed UI state and retry on the next poll.
+                                            hbb_common::throttled_log!(
+                                                std::time::Duration::from_secs(30), error,
+                                                "Could not save host settings: {error:#}"
+                                            );
+                                            continue;
+                                        }
                                     }
                                     *options = v;
                                     changed

@@ -804,6 +804,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "เปิด"),
         ("Off", "ปิด"),
         ("api_server_connection_tip", "เซิร์ฟเวอร์ที่กำหนดเองของคุณใช้ HTTP ที่ไม่มีการเข้ารหัส โปรดติดต่อผู้ดูแลระบบของคุณเพื่อเปิดใช้งาน HTTPS"),
+        ("peer_session_conflict", ""),
         ("api_server_empty_tip", "เมื่อเว้นว่างเซิร์ฟเวอร์ API ไว้ เซิร์ฟเวอร์ที่กำหนดเองของคุณจะใช้ HTTP เป็นค่าเริ่มต้น โปรดติดต่อผู้ดูแลระบบของคุณเพื่อเปิดใช้งาน HTTPS"),
         ("iDesk storage", "พื้นที่จัดเก็บของ iDesk"),
         ("Other folders", "โฟลเดอร์อื่น"),

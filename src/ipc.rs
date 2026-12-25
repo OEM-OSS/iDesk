@@ -47,7 +47,7 @@ use hbb_common::anyhow;
 use hbb_common::{
     allow_err, bail, bytes,
     bytes_codec::BytesCodec,
-    config::{self, Config, Config2},
+    config::{self, Config, Config2, SERVER_OPTIONS},
     futures::StreamExt as _,
     futures_util::sink::SinkExt,
     log, password_security as password, timeout,
@@ -1116,9 +1116,7 @@ async fn handle(data: Data, stream: &mut Connection, postfix: &str) {
             Some(value) => {
                 let _chk = CheckIfRestart::new();
                 let _nat = CheckTestNatType::new();
-                if let Some(v) = value.get("privacy-mode-impl-key") {
-                    crate::privacy_mode::switch(v);
-                }
+                let privacy_mode = value.get("privacy-mode-impl-key").cloned();
                 #[cfg(all(target_os = "linux", feature = "drm"))]
                 let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
                 if let Err(error) = crate::trusted_devices::config::update_options(value).await {
@@ -1134,6 +1132,9 @@ async fn handle(data: Data, stream: &mut Connection, postfix: &str) {
                             .await;
                     }
                     return;
+                }
+                if let Some(key) = privacy_mode {
+                    crate::privacy_mode::switch(&key);
                 }
                 allow_err!(stream.send(&Data::Options(None)).await);
                 // Not from a UI that hosts this IPC itself: its copy of the config can be older
@@ -2119,27 +2120,45 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
     }
 }
 
-pub(crate) fn cache_ipc_options(options: HashMap<String, String>) {
-    if crate::trusted_devices::config::uses_windows_host_profile() {
-        Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
-    } else {
-        Config::set_options(options);
+pub(crate) fn cache_ipc_options(options: HashMap<String, String>) -> ResultType<()> {
+    // In a self-hosted process the IPC handler already owns CONFIG2. Replaying
+    // a delayed reply could undo a more recent change.
+    if crate::common::is_server_running() {
+        return Ok(());
     }
+    let preserved_keys = if crate::trusted_devices::config::uses_windows_host_profile() {
+        keys::IPC_PRESERVED_KEYS
+    } else {
+        &[]
+    };
+    Config::set_options_preserving_keys(options, preserved_keys)
 }
 
-async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
+async fn read_host_options(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
     let mut c = connect(ms_timeout, "").await?;
     c.send(&Data::Options(None)).await?;
     if let Some(Data::Options(Some(value))) = c.next_timeout(ms_timeout).await? {
-        cache_ipc_options(value.clone());
         Ok(value)
     } else {
         bail!("The host did not return its configuration")
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
+    let options = read_host_options(ms_timeout).await?;
+    cache_ipc_options(options.clone())?;
+    Ok(options)
+}
+
 pub async fn get_options_async() -> HashMap<String, String> {
-    get_options_(1000).await.unwrap_or(Config::get_options())
+    let Ok(options) = read_host_options(1000).await else {
+        return Config::get_options();
+    };
+    // A passive read (including key resolution) must not fall back to an
+    // unrelated server just because this user's cache is read-only.
+    allow_err!(cache_ipc_options(options.clone()));
+    options
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -2170,14 +2189,6 @@ pub async fn get_option_async(key: &str) -> String {
 pub fn set_option(key: &str, value: &str) {
     allow_err!(try_set_option(key, value));
 }
-
-const SERVER_OPTIONS: &[&str] = &[
-    keys::OPTION_CUSTOM_RENDEZVOUS_SERVER,
-    keys::OPTION_API_SERVER,
-    keys::OPTION_RELAY_SERVER,
-    keys::OPTION_KEY,
-    keys::OPTION_WEBSOCKET_PORT,
-];
 
 pub(crate) fn is_server_option(key: &str) -> bool {
     SERVER_OPTIONS.contains(&key)
@@ -2250,6 +2261,13 @@ pub(crate) async fn set_options_with_ack(
         bail!("The host is unavailable; server settings were not changed");
     }
     if let Ok(mut c) = connection {
+        if server_update && !crate::common::is_server_running() {
+            let local = value.clone();
+            crate::trusted_devices::config::update(move || {
+                Config::check_server_options_store(local)
+            })
+            .await?;
+        }
         c.send(&Data::Options(Some(value.clone()))).await?;
         // do not put below before connect, because we need to check should_exit
         match c.next_timeout(1000).await {
@@ -2263,9 +2281,10 @@ pub(crate) async fn set_options_with_ack(
             _ if require_ack => bail!("The host did not confirm the configuration update"),
             _ => {}
         }
-        cache_ipc_options(value);
+        use hbb_common::anyhow::Context;
+        cache_ipc_options(value).context("Could not save the local copy of the host settings")?;
     } else {
-        Config::set_options_preserving_keys(value, keys::IPC_PRESERVED_KEYS);
+        Config::set_options_preserving_keys(value, keys::IPC_PRESERVED_KEYS)?;
     }
     Ok(())
 }

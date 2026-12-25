@@ -804,6 +804,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Вкл."),
         ("Off", "Изкл."),
         ("api_server_connection_tip", "Вашият собствен сървър използва некриптиран HTTP. Свържете се с администратора си, за да включи HTTPS."),
+        ("peer_session_conflict", ""),
         ("api_server_empty_tip", "Когато полето „API сървър“ е празно, вашият собствен сървър по подразбиране използва HTTP. Свържете се с администратора си, за да включи HTTPS."),
         ("iDesk storage", "Хранилище на iDesk"),
         ("Other folders", "Други папки"),

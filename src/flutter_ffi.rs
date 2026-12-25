@@ -118,6 +118,10 @@ pub fn host_stop_system_key_propagate(_stopped: bool) {
     crate::platform::windows::stop_system_key_propagate(_stopped);
 }
 
+pub fn peer_has_session_conflict(id: String) -> SyncReturn<bool> {
+    SyncReturn(sessions::has_session_conflict(&id))
+}
+
 // This function is only used to count the number of control sessions.
 pub fn peer_get_sessions_count(id: String, conn_type: i32) -> SyncReturn<usize> {
     let conn_type = if conn_type == ConnType::VIEW_CAMERA as i32 {
@@ -1030,6 +1034,16 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         ui_interface::refresh_options();
         return Ok(());
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if config::SERVER_OPTIONS.contains(&key.as_str()) {
+        let mut options = config::Config::get_options();
+        if value.is_empty() {
+            options.remove(&key);
+        } else {
+            options.insert(key, value);
+        }
+        return try_set_options(options);
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -1077,11 +1091,8 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
     // and restarting mediator is safe even https proxy is not used.
     let is_allow_tls_fallback = key.eq(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
     if is_allow_tls_fallback
-        || key.eq("custom-rendezvous-server")
         || key.eq(keys::OPTION_ALLOW_WEBSOCKET)
-        || key.eq(keys::OPTION_WEBSOCKET_PORT)
         || key.eq(keys::OPTION_DISABLE_UDP)
-        || key.eq("api-server")
     {
         if is_allow_tls_fallback {
             hbb_common::tls::reset_tls_cache();
