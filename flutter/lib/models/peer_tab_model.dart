@@ -22,21 +22,22 @@ enum PeerTabIndex {
 // Keep the original view even if a switch later returns to the same ID.
 class PeerAction {
   final PeerTabModel _model;
-  final String _scope = isWeb ? 'web' : bind.mainGetLocalOption(key: 'peer-scope');
+  final String peerScope =
+      isWeb ? 'web' : bind.mainGetLocalOption(key: 'peer-scope');
   final String _token = bind.mainGetLocalOption(key: 'access_token');
 
   PeerAction._(this._model);
 
   bool get active =>
-      identical(this, _model._view) && _scope.isNotEmpty && _sameSession;
+      identical(this, _model._view) && peerScope.isNotEmpty && _sameSession;
 
   bool get _sameSession =>
-      (isWeb || _scope == bind.mainGetLocalOption(key: 'peer-scope')) &&
+      (isWeb || peerScope == bind.mainGetLocalOption(key: 'peer-scope')) &&
       _token == bind.mainGetLocalOption(key: 'access_token');
 
   Future<bool> removeRecent(String id) async {
     if (!active) return false;
-    final removed = await bind.mainRemovePeer(id: id, peerScope: _scope);
+    final removed = await bind.mainRemovePeer(id: id, peerScope: peerScope);
     return removed && active;
   }
 
@@ -49,7 +50,8 @@ class PeerAction {
     } else {
       favs.removeAll(ids);
     }
-    final saved = await bind.mainStoreFav(favs: favs.toList(), peerScope: _scope);
+    final saved =
+        await bind.mainStoreFav(favs: favs.toList(), peerScope: peerScope);
     return saved && active;
   }
 }

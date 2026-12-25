@@ -4189,7 +4189,7 @@ class FFI {
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
-        peerScope: isDesktop ? peerScope ?? '' : null,
+        peerScope: isWeb ? null : peerScope ?? '',
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
         isPortForward: isPortForward,
@@ -4203,7 +4203,7 @@ class FFI {
         connToken: connToken,
         loginMethod: loginMethod,
       );
-      if (isDesktop && addRes.isNotEmpty) {
+      if (!isWeb && addRes.isNotEmpty) {
         _showSessionStartError(id, addRes);
         return;
       }

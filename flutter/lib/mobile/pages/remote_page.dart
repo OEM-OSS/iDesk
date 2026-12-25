@@ -71,6 +71,7 @@ class RemotePage extends StatefulWidget {
   RemotePage(
       {Key? key,
       required this.id,
+      required this.peerScope,
       this.loginMethod = '',
       this.password,
       this.isSharedPassword,
@@ -79,6 +80,7 @@ class RemotePage extends StatefulWidget {
       : super(key: key);
 
   final String id;
+  final String peerScope;
   final String loginMethod;
   final String? password;
   final bool? isSharedPassword;
@@ -131,6 +133,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+      peerScope: widget.peerScope,
       addressBookRelay: widget.addressBookRelay,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {

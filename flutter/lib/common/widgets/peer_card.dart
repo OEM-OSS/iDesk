@@ -1579,8 +1579,8 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     String loginMethod = ''}) async {
   var password = '';
   bool isSharedPassword = false;
+  final action = gFFI.peerTabModel.view;
   if (tab == PeerTabIndex.ab) {
-    final action = gFFI.peerTabModel.view;
     if (!action.active || !gFFI.abModel.ownsSession) return;
     // If recent peer's alias is empty, set it to ab's alias
     // Because the platform is not set, it may not take effect, but it is more important not to display if the connection is not successful
@@ -1608,6 +1608,7 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
     }
   }
   connect(context, peer.id,
+      requestedPeerScope: action.peerScope,
       addressBookRelay: addressBookRelayFor(tab, peer),
       loginMethod: loginMethod,
       password: password,

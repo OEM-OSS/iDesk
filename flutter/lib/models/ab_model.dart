@@ -96,6 +96,7 @@ class AbModel {
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   int _sessionRevision = 0;
+  Future<void> _preferenceWrite = Future.value();
   var _pulledOnce = false;
   var listInitialized = false;
   var _maxPeerOneAb = 0;
@@ -195,12 +196,13 @@ class AbModel {
           if (revision != _sessionRevision || !ownsSession) return;
         }
         final books = <String, BaseAb>{};
+        var profilesComplete = false;
         if (guid.isNotEmpty) {
           final profiles = {
             guid: AbProfile(guid, _personalAddressBookName,
                 gFFI.userModel.userName.value, null, ShareRule.read.value, null)
           };
-          await _getSharedAbProfiles(profiles, quiet: quiet);
+          profilesComplete = await _getSharedAbProfiles(profiles, quiet: quiet);
           if (revision != _sessionRevision || !ownsSession) return;
           for (final p in profiles.values) {
             final personal = p.guid == guid;
@@ -219,9 +221,10 @@ class AbModel {
         final previous = current;
         addressbooks.value = books;
         legacyMode.value = guid.isEmpty;
+        final saved = _lastBookKey(migrate: profilesComplete);
         final next = listInitialized && books.containsKey(currentKey)
             ? currentKey
-            : _lastBookKey();
+            : saved;
         listInitialized = true;
         _selectBook(next, previous);
         // pull current address book
@@ -335,6 +338,7 @@ class AbModel {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
       var total = 0;
+      final received = <String>{};
       int current = 0;
       do {
         current += 1;
@@ -365,21 +369,18 @@ class AbModel {
         if (statusCode != 200) {
           throw 'HTTP $statusCode';
         }
-        if (json.containsKey('total')) {
-          if (total == 0) total = json['total'];
-          if (json.containsKey('data')) {
-            final data = json['data'];
-            if (data is List) {
-              for (final profile in data) {
-                final u = AbProfile.fromJson(profile);
-                // A shared profile must never replace the personal profile.
-                if (u.guid.isNotEmpty) profiles.putIfAbsent(u.guid, () => u);
-              }
-            }
-          }
+        if (current == 1) total = json['total'] ?? 0;
+        final data = json['data'];
+        if (json['total'] != total || data is! List) return false;
+        for (final profile in data) {
+          final u = AbProfile.fromJson(profile);
+          if (u.guid.isEmpty) continue;
+          received.add(u.guid);
+          // A shared profile must never replace the personal profile.
+          profiles.putIfAbsent(u.guid, () => u);
         }
       } while (current * pageSize < total);
-      return true;
+      return received.length == total;
     } catch (err) {
       debugPrint('_getSharedAbProfiles err: ${err.toString()}');
       _setListPullError(err, quiet: quiet, statusCode: statusCode);
@@ -683,7 +684,7 @@ class AbModel {
     return res;
   }
 
-  String _lastBookKey() {
+  String _lastBookKey({bool migrate = false}) {
     final saved = bind.getLocalFlutterOption(k: kOptionCurrentAbName);
     final personal = personalKey;
     if (saved.startsWith('guid:')) {
@@ -703,7 +704,30 @@ class AbModel {
     // multiple books. A fixed deployment option may still supply a name.
     if (saved.isEmpty || saved == _personalAddressBookName) return personal;
     final matches = addressbooks.entries.where((e) => e.value.name() == saved);
-    return matches.length == 1 ? matches.first.key : personal;
+    if (matches.length != 1) return personal;
+    final key = matches.first.key;
+    if (migrate) _rememberBook(key, replacing: saved);
+    return key;
+  }
+
+  // Serialize migration and manual selection so an old write cannot win
+  // after a newer choice. Cached or partial lists cannot prove uniqueness.
+  void _rememberBook(String key, {String? replacing}) {
+    final revision = _sessionRevision;
+    final personal = personalKey;
+    final identity = jsonEncode([_owner?.api, personal, key]);
+    _preferenceWrite = _preferenceWrite.then((_) async {
+      if (revision != _sessionRevision ||
+          !ownsSession ||
+          key != currentKey ||
+          personal != personalKey ||
+          isOptionFixed(kOptionCurrentAbName)) return;
+      if (replacing != null &&
+          bind.getLocalFlutterOption(k: kOptionCurrentAbName) != replacing) return;
+      await bind.setLocalFlutterOption(k: kOptionCurrentAbName, v: 'guid:$identity');
+    }).catchError((Object err) {
+      debugPrint('Could not save the selected address book: $err');
+    });
   }
 
   Future<void> loadCache() async {
@@ -829,11 +853,13 @@ class AbModel {
   }
 
   Future<void> setCurrentBook(String key) async {
-    if (!ownsSession || !addressbooks.containsKey(key) || key == currentKey) return;
+    if (!ownsSession ||
+        !addressbooks.containsKey(key) ||
+        key == currentKey ||
+        isOptionFixed(kOptionCurrentAbName)) return;
     _selectBook(key, current);
     final book = current;
-    final identity = jsonEncode([accountScope, personalKey, key]);
-    bind.setLocalFlutterOption(k: kOptionCurrentAbName, v: 'guid:$identity');
+    _rememberBook(key);
     if (!book.initialized) await book.pullAb(quiet: false);
     if (!ownsSession || !identical(book, current)) return;
     _refreshTab();

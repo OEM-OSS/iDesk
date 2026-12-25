@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 
+import 'package:flutter/widgets.dart' show BuildContext;
 import 'package:flutter_test/flutter_test.dart';
 import 'package:idesk/common.dart';
 import 'package:idesk/common/widgets/peer_card.dart';
@@ -11,6 +12,8 @@ import 'package:idesk/models/peer_model.dart';
 import 'package:idesk/models/peer_tab_model.dart';
 import 'package:idesk/models/platform_model.dart';
 
+class _Context extends Fake implements BuildContext {}
+
 class _Binding extends Fake implements IDeskImpl {
   String token = 'first';
   String scope = '1:server';
@@ -18,7 +21,12 @@ class _Binding extends Fake implements IDeskImpl {
   String personal = 'mine';
   String preference = '';
   String cache = '';
+  String firstName = 'Team';
   String secondName = 'Team';
+  bool fixed = false;
+  bool truncated = false;
+  String? checkedScope;
+  Completer<String>? pendingId;
   final writes = <String>[];
   Completer<String>? nextServer;
 
@@ -50,7 +58,19 @@ class _Binding extends Fake implements IDeskImpl {
   }
 
   @override
-  bool mainIsOptionFixed({required String key, dynamic hint}) => false;
+  bool mainIsOptionFixed({required String key, dynamic hint}) =>
+      fixed && key == kOptionCurrentAbName;
+
+  @override
+  Future<String> mainHandleRelayId({required String id, dynamic hint}) =>
+      pendingId?.future ?? Future.value(id);
+
+  @override
+  String peerSessionError(
+      {required String id, required String peerScope, dynamic hint}) {
+    checkedScope = peerScope;
+    return peerScope == scope ? '' : kPeerScopeChanged;
+  }
 
   @override
   bool isDisableAb({dynamic hint}) => false;
@@ -97,7 +117,7 @@ class _Binding extends Fake implements IDeskImpl {
     final path = uri.path;
     final key = uri.queryParameters['ab'];
     final profiles = [
-      {'guid': 'a', 'name': 'Team', 'owner': 'Ben', 'rule': 2},
+      {'guid': 'a', 'name': firstName, 'owner': 'Ben', 'rule': 2},
       {'guid': 'b', 'name': secondName, 'owner': 'Jo', 'rule': 2},
       {'guid': 'c', 'name': 'My address book', 'owner': 'Jo', 'rule': 1},
       {'guid': 'd', 'name': 'Legacy address book', 'owner': 'Jo', 'rule': 2},
@@ -105,7 +125,10 @@ class _Binding extends Fake implements IDeskImpl {
     ];
     final Object data = switch (path) {
       '/api/ab/personal' => {'guid': personal},
-      '/api/ab/shared/profiles' => {'total': profiles.length, 'data': profiles},
+      '/api/ab/shared/profiles' => {
+          'total': profiles.length + (truncated ? 1 : 0),
+          'data': profiles,
+        },
       '/api/ab/peers' => {
           'total': 1,
           'data': [
@@ -142,7 +165,12 @@ void main() {
       ..api = 'https://example.com'
       ..personal = 'mine'
       ..preference = ''
+      ..firstName = 'Team'
       ..secondName = 'Team'
+      ..fixed = false
+      ..truncated = false
+      ..checkedScope = null
+      ..pendingId = null
       ..nextServer = null;
     binding.writes.clear();
     gFFI.userModel.userName.value = 'user';
@@ -155,6 +183,7 @@ void main() {
     final model = gFFI.abModel;
     expect(model.addressbooks.keys, ['mine', 'a', 'b', 'c', 'd']);
     expect(model.currentKey, 'mine');
+    expect(binding.preference, 'Team');
     expect(model.translatedName('a'), 'Team (Ben)');
     expect(model.translatedName('b'), 'Team (Jo)');
     expect(model.addressbooks['c']!.isPersonal(), isFalse);
@@ -187,6 +216,54 @@ void main() {
     binding.api = 'https://other.example.com';
     await refresh();
     expect(model.currentKey, 'mine');
+  });
+
+  test('a legacy choice follows its original GUID when another book takes its name',
+      () async {
+    binding.preference = 'Solo';
+    binding.secondName = 'Solo';
+    await refresh();
+    expect(gFFI.abModel.currentKey, 'b');
+    expect(binding.preference, startsWith('guid:'));
+    await gFFI.abModel.reset(clearDisk: false);
+    binding.firstName = 'Solo';
+    binding.secondName = 'Renamed';
+    await refresh();
+    expect(gFFI.abModel.currentKey, 'b');
+  });
+
+  test('fixed options and incomplete profile lists do not migrate', () async {
+    binding.preference = 'Solo';
+    binding.secondName = 'Solo';
+    binding.fixed = true;
+    await refresh();
+    await gFFI.abModel.setCurrentBook('a');
+    expect(gFFI.abModel.currentKey, 'b');
+    expect(binding.preference, 'Solo');
+    await gFFI.abModel.reset(clearDisk: false);
+    binding.fixed = false;
+    binding.truncated = true;
+    await refresh();
+    expect(binding.preference, 'Solo');
+    binding.truncated = false;
+    await refresh();
+    expect(binding.preference, startsWith('guid:'));
+  });
+
+  test('mobile connection keeps the server across asynchronous /r resolution',
+      () async {
+    final original = isMobile;
+    addTearDown(() => isMobile = original);
+    isMobile = true;
+    final pending = Completer<String>();
+    binding.pendingId = pending;
+    final connecting = connect(_Context(), '123/r');
+    binding.scope = '2:other';
+    pending.complete('123');
+    await connecting;
+    expect(binding.checkedScope, '1:server');
+    await connect(_Context(), '123', requestedPeerScope: '0:earlier');
+    expect(binding.checkedScope, '0:earlier');
   });
 
   test('book switch retires delayed filters, selection and pending delete', () async {

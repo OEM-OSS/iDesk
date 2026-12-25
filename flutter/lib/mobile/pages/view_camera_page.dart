@@ -40,6 +40,7 @@ class ViewCameraPage extends StatefulWidget {
   ViewCameraPage(
       {Key? key,
       required this.id,
+      required this.peerScope,
       this.loginMethod = '',
       this.password,
       this.isSharedPassword,
@@ -48,6 +49,7 @@ class ViewCameraPage extends StatefulWidget {
       : super(key: key);
 
   final String id;
+  final String peerScope;
   final String loginMethod;
   final String? password;
   final bool? isSharedPassword;
@@ -98,6 +100,7 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+      peerScope: widget.peerScope,
       addressBookRelay: widget.addressBookRelay,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {

@@ -2640,6 +2640,7 @@ connect(BuildContext context, String id,
     bool isRDP = false,
     bool forceRelay = false,
     bool addressBookRelay = false,
+    String? requestedPeerScope,
     String? password,
     String? connToken,
     bool? isSharedPassword,
@@ -2659,8 +2660,18 @@ connect(BuildContext context, String id,
   }
   id = id.replaceAll(' ', '');
   final oldId = id;
-  final peerScope = isDesktop ? bind.mainGetLocalOption(key: 'peer-scope') : '';
+  // Freeze the request before resolving /r or pushing a deferred mobile route.
+  final peerScope = isWeb
+      ? ''
+      : requestedPeerScope ?? bind.mainGetLocalOption(key: 'peer-scope');
   id = await bind.mainHandleRelayId(id: id);
+  if (isMobile && !isWeb) {
+    final error = bind.peerSessionError(id: id, peerScope: peerScope);
+    if (error.isNotEmpty) {
+      showToast(translate(error));
+      return;
+    }
+  }
   forceRelay = id != oldId || forceRelay;
   assert(!(isFileTransfer && isTcpTunneling && isRDP),
       "more than one connect type");
@@ -2719,6 +2730,7 @@ connect(BuildContext context, String id,
           MaterialPageRoute(
             builder: (BuildContext context) => FileManagerPage(
                 id: id,
+                peerScope: peerScope,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
@@ -2750,6 +2762,7 @@ connect(BuildContext context, String id,
           MaterialPageRoute(
             builder: (BuildContext context) => ViewCameraPage(
                 id: id,
+                peerScope: peerScope,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
@@ -2764,6 +2777,7 @@ connect(BuildContext context, String id,
         MaterialPageRoute(
           builder: (BuildContext context) => TerminalPage(
             id: id,
+            peerScope: peerScope,
             loginMethod: loginMethod,
             password: password,
             isSharedPassword: isSharedPassword,
@@ -2794,6 +2808,7 @@ connect(BuildContext context, String id,
           MaterialPageRoute(
             builder: (BuildContext context) => RemotePage(
                 id: id,
+                peerScope: peerScope,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
