@@ -2731,14 +2731,15 @@ serde_field_bool!(
 pub struct LocalConfig {
     #[serde(default, deserialize_with = "deserialize_string")]
     remote_id: String, // legacy, only explicit destinations have an unambiguous owner
-    #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
-    server_remote_ids: HashMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_string")]
     kb_layout_type: String,
     #[serde(default, deserialize_with = "deserialize_size")]
     size: Size,
     #[serde(default, deserialize_with = "deserialize_vec_string")]
     pub fav: Vec<String>,
+    // confy uses TOML 0.5: keep scalar and array values above all tables.
+    #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
+    server_remote_ids: HashMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_server_favorites")]
     server_favorites: HashMap<String, Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
@@ -3688,6 +3689,29 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
+
+    #[test]
+    fn server_remote_ids_round_trip_with_local_settings() {
+        // Exercise the production confy serializer, not the newer direct toml dependency.
+        let file = StagedConfig(std::env::temp_dir().join(format!(
+            "idesk-local-{}.toml", uuid::Uuid::new_v4()
+        )));
+        let mut local = LocalConfig::default();
+        local.kb_layout_type = "layout".into();
+        local.fav.push("123456@host".into());
+        local.options.insert("theme".into(), "dark".into());
+        for scope in ["server-a", "server-b"] {
+            local.server_remote_ids.insert(scope.into(), "123456".into());
+            local.server_favorites.insert(scope.into(), vec!["654321".into()]);
+        }
+        store_path(file.0.clone(), &local).unwrap();
+        let saved: LocalConfig = confy::load_path(&file.0).unwrap();
+        assert_eq!(saved.server_remote_ids, local.server_remote_ids);
+        assert_eq!(saved.server_favorites, local.server_favorites);
+        assert_eq!(saved.options, local.options);
+        assert_eq!(saved.fav, local.fav);
+        assert_eq!(saved.kb_layout_type, local.kb_layout_type);
+    }
 
     #[test]
     fn last_remote_id_never_adopts_unscoped_numbers() {
