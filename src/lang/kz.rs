@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Қосулы"),
         ("Off", "Өшірулі"),
         ("api_server_connection_tip", "Сіздің жеке серберіңіз шифрланбаған HTTP қолданады. HTTPS қосу үшін әкімшіңізге хабарласыңыз."),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "«API Сербері» бос болса, сіздің жеке серберіңіз әдепкі бойынша HTTP қолданады. HTTPS қосу үшін әкімшіңізге хабарласыңыз."),
         ("iDesk storage", "iDesk қоймасы"),
         ("Other folders", "Басқа бумалар"),

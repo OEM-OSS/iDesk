@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "מופעל"),
         ("Off", "כבוי"),
         ("api_server_connection_tip", "השרת המותאם אישית שלך משתמש ב-HTTP לא מוצפן. פנה למנהל המערכת שלך כדי להפעיל HTTPS."),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "כשהשדה \"שרת API\" ריק, השרת המותאם אישית שלך משתמש ב-HTTP כברירת מחדל. פנה למנהל המערכת שלך כדי להפעיל HTTPS."),
         ("iDesk storage", "אחסון iDesk"),
         ("Other folders", "תיקיות אחרות"),

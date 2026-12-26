@@ -2354,11 +2354,13 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
     password = null;
   }
   if (type != null && id != null) {
+    final peerScope = bind.mainGetLocalOption(key: 'peer-scope');
     switch (type) {
       case UriLinkType.remoteDesktop:
         Future.delayed(Duration.zero, () {
           iDeskWinManager.newRemoteDesktop(id!,
               loginMethod: loginMethod,
+              peerScope: peerScope,
               password: password,
               switchUuid: switchUuid,
               forceRelay: forceRelay);
@@ -2368,6 +2370,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         Future.delayed(Duration.zero, () {
           iDeskWinManager.newFileTransfer(id!,
               loginMethod: loginMethod,
+              peerScope: peerScope,
               password: password, forceRelay: forceRelay);
         });
         break;
@@ -2375,6 +2378,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         Future.delayed(Duration.zero, () {
           iDeskWinManager.newViewCamera(id!,
               loginMethod: loginMethod,
+              peerScope: peerScope,
               password: password, forceRelay: forceRelay);
         });
         break;
@@ -2382,6 +2386,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         Future.delayed(Duration.zero, () {
           iDeskWinManager.newPortForward(id!, false,
               loginMethod: loginMethod,
+              peerScope: peerScope,
               password: password, forceRelay: forceRelay);
         });
         break;
@@ -2389,6 +2394,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         Future.delayed(Duration.zero, () {
           iDeskWinManager.newPortForward(id!, true,
               loginMethod: loginMethod,
+              peerScope: peerScope,
               password: password, forceRelay: forceRelay);
         });
         break;
@@ -2397,6 +2403,7 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         Future.delayed(Duration.zero, () {
           iDeskWinManager.newTerminal(id!,
               loginMethod: loginMethod,
+              peerScope: peerScope,
               password: password, forceRelay: forceRelay);
         });
         break;
@@ -2561,12 +2568,14 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
 }
 
 connectMainDesktop(String id,
-    {required bool isFileTransfer,
+    {required String peerScope,
+    required bool isFileTransfer,
     required bool isViewCamera,
     required bool isTerminal,
     required bool isTcpTunneling,
     required bool isRDP,
     bool? forceRelay,
+    bool addressBookRelay = false,
     String? password,
     String? connToken,
     bool? isSharedPassword,
@@ -2574,37 +2583,47 @@ connectMainDesktop(String id,
   if (isFileTransfer) {
     await iDeskWinManager.newFileTransfer(id,
         loginMethod: loginMethod,
+        peerScope: peerScope,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   } else if (isViewCamera) {
     await iDeskWinManager.newViewCamera(id,
         loginMethod: loginMethod,
+        peerScope: peerScope,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   } else if (isTcpTunneling || isRDP) {
     await iDeskWinManager.newPortForward(id, isRDP,
         loginMethod: loginMethod,
+        peerScope: peerScope,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   } else if (isTerminal) {
     await iDeskWinManager.newTerminal(id,
         loginMethod: loginMethod,
+        peerScope: peerScope,
         password: password,
         isSharedPassword: isSharedPassword,
         connToken: connToken,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   } else {
     await iDeskWinManager.newRemoteDesktop(id,
         loginMethod: loginMethod,
+        peerScope: peerScope,
         password: password,
         isSharedPassword: isSharedPassword,
-        forceRelay: forceRelay);
+        forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay);
   }
 }
 
@@ -2620,6 +2639,8 @@ connect(BuildContext context, String id,
     bool isTcpTunneling = false,
     bool isRDP = false,
     bool forceRelay = false,
+    bool addressBookRelay = false,
+    String? requestedPeerScope,
     String? password,
     String? connToken,
     bool? isSharedPassword,
@@ -2639,7 +2660,18 @@ connect(BuildContext context, String id,
   }
   id = id.replaceAll(' ', '');
   final oldId = id;
+  // Freeze the request before resolving /r or pushing a deferred mobile route.
+  final peerScope = isWeb
+      ? ''
+      : requestedPeerScope ?? bind.mainGetLocalOption(key: 'peer-scope');
   id = await bind.mainHandleRelayId(id: id);
+  if (isMobile && !isWeb) {
+    final error = bind.peerSessionError(id: id, peerScope: peerScope);
+    if (error.isNotEmpty) {
+      showToast(translate(error));
+      return;
+    }
+  }
   forceRelay = id != oldId || forceRelay;
   assert(!(isFileTransfer && isTcpTunneling && isRDP),
       "more than one connect type");
@@ -2649,6 +2681,7 @@ connect(BuildContext context, String id,
       await connectMainDesktop(
         id,
         loginMethod: loginMethod,
+        peerScope: peerScope,
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
         isTerminal: isTerminal,
@@ -2657,6 +2690,7 @@ connect(BuildContext context, String id,
         password: password,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
+        addressBookRelay: addressBookRelay,
       );
     } else {
       await iDeskWinManager.call(WindowType.Main, kWindowConnect, {
@@ -2669,8 +2703,10 @@ connect(BuildContext context, String id,
         'password': password,
         'isSharedPassword': isSharedPassword,
         'forceRelay': forceRelay,
+        'addressBookRelay': addressBookRelay,
         'connToken': connToken,
         'loginMethod': loginMethod,
+        'peerScope': peerScope,
       });
     }
   } else {
@@ -2684,7 +2720,8 @@ connect(BuildContext context, String id,
                     id: id,
                     loginMethod: loginMethod,
                     password: password,
-                    isSharedPassword: isSharedPassword),
+                    isSharedPassword: isSharedPassword,
+                    addressBookRelay: addressBookRelay),
           ),
         );
       } else {
@@ -2693,10 +2730,12 @@ connect(BuildContext context, String id,
           MaterialPageRoute(
             builder: (BuildContext context) => FileManagerPage(
                 id: id,
+                peerScope: peerScope,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
+                forceRelay: forceRelay,
+                addressBookRelay: addressBookRelay),
           ),
         );
       }
@@ -2713,6 +2752,7 @@ connect(BuildContext context, String id,
               toolbarState: ToolbarState(),
               password: password,
               isSharedPassword: isSharedPassword,
+              addressBookRelay: addressBookRelay,
             ),
           ),
         );
@@ -2722,10 +2762,12 @@ connect(BuildContext context, String id,
           MaterialPageRoute(
             builder: (BuildContext context) => ViewCameraPage(
                 id: id,
+                peerScope: peerScope,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
+                forceRelay: forceRelay,
+                addressBookRelay: addressBookRelay),
           ),
         );
       }
@@ -2735,10 +2777,12 @@ connect(BuildContext context, String id,
         MaterialPageRoute(
           builder: (BuildContext context) => TerminalPage(
             id: id,
+            peerScope: peerScope,
             loginMethod: loginMethod,
             password: password,
             isSharedPassword: isSharedPassword,
             forceRelay: forceRelay,
+            addressBookRelay: addressBookRelay,
           ),
         ),
       );
@@ -2754,6 +2798,7 @@ connect(BuildContext context, String id,
               toolbarState: ToolbarState(),
               password: password,
               isSharedPassword: isSharedPassword,
+              addressBookRelay: addressBookRelay,
             ),
           ),
         );
@@ -2763,10 +2808,12 @@ connect(BuildContext context, String id,
           MaterialPageRoute(
             builder: (BuildContext context) => RemotePage(
                 id: id,
+                peerScope: peerScope,
                 loginMethod: loginMethod,
                 password: password,
                 isSharedPassword: isSharedPassword,
-                forceRelay: forceRelay),
+                forceRelay: forceRelay,
+                addressBookRelay: addressBookRelay),
           ),
         );
       }

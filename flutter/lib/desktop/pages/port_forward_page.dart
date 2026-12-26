@@ -30,18 +30,22 @@ class PortForwardPage extends StatefulWidget {
     required this.id,
     required this.password,
     this.loginMethod = '',
+    this.peerScope,
     required this.tabController,
     required this.isRDP,
     required this.isSharedPassword,
     this.forceRelay,
+    this.addressBookRelay = false,
     this.connToken,
   }) : super(key: key);
   final String id;
   final String? password;
   final String loginMethod;
+  final String? peerScope;
   final DesktopTabController tabController;
   final bool isRDP;
   final bool? forceRelay;
+  final bool addressBookRelay;
   final bool? isSharedPassword;
   final String? connToken;
   final SimpleWrapper<State<PortForwardPage>?> _lastState = SimpleWrapper(null);
@@ -72,8 +76,10 @@ class _PortForwardPageState extends State<PortForwardPage>
         isPortForward: true,
         password: widget.password,
         loginMethod: widget.loginMethod,
+        peerScope: widget.peerScope,
         isSharedPassword: widget.isSharedPassword,
         forceRelay: widget.forceRelay,
+        addressBookRelay: widget.addressBookRelay,
         connToken: widget.connToken,
         isRdp: widget.isRDP);
     Get.put<FFI>(_ffi, tag: 'pf_${widget.id}');

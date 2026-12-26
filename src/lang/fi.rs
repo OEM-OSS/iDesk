@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Päällä"),
         ("Off", "Pois"),
         ("api_server_connection_tip", "Mukautettu palvelimesi käyttää salaamatonta HTTP-yhteyttä. Pyydä järjestelmänvalvojaa ottamaan HTTPS käyttöön."),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Kun ”API palvelin” on tyhjä, mukautettu palvelimesi käyttää oletuksena HTTP:tä. Pyydä järjestelmänvalvojaa ottamaan HTTPS käyttöön."),
         ("iDesk storage", "iDesk-tallennustila"),
         ("Other folders", "Muut kansiot"),

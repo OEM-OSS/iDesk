@@ -23,6 +23,11 @@ class GroupModel {
   var _cacheLoadOnceFlag = false;
   var _statusCode = 200;
   int _sessionRevision = 0;
+  int get sessionRevision => _sessionRevision;
+  ({String api, String token})? _owner;
+  ({String api, String token}) get _session =>
+      (api: accountScope, token: bind.mainGetLocalOption(key: 'access_token'));
+  bool get ownsSession => _owner != null && _owner == _session;
 
   final Map<String, VoidCallback> _peerIdUpdateListeners = {};
 
@@ -39,9 +44,13 @@ class GroupModel {
 
   Future<void> pull({force = true, quiet = false}) async {
     if (bind.isDisableGroupPanel()) return;
-    if (!gFFI.userModel.isLogin || groupLoading.value) return;
+    if (!gFFI.userModel.isLogin) return;
+    final session = _session;
+    if (_owner != null && _owner != session) reset(clearDisk: false);
+    if (session.token.isEmpty || groupLoading.value) return;
     if (gFFI.userModel.networkError.isNotEmpty) return;
     if (!force && initialized) return;
+    _owner = session;
     if (!quiet) {
       groupLoading.value = true;
       groupLoadError.value = "";
@@ -49,12 +58,12 @@ class GroupModel {
     final revision = _sessionRevision;
     try {
       await _pull(revision);
-      if (revision != _sessionRevision) return;
+      if (revision != _sessionRevision || !ownsSession) return;
       _tryHandlePullError();
     } catch (e) {
       print("pull accessibles error: $e");
     }
-    if (revision != _sessionRevision) return;
+    if (revision != _sessionRevision || !ownsSession) return;
     groupLoading.value = false;
     initialized = true;
     platformFFI.tryHandle({'name': LoadEvent.group});
@@ -71,14 +80,18 @@ class GroupModel {
       // old hbbs doesn't support this api
       // return;
     }
-    if (revision != _sessionRevision) return;
+    if (revision != _sessionRevision || !ownsSession) return;
     tmpDeviceGroups.sort((a, b) => a.name.compareTo(b.name));
     List<UserPayload> tmpUsers = List.empty(growable: true);
-    if (!await _getUsers(tmpUsers) || revision != _sessionRevision) {
+    if (!await _getUsers(tmpUsers) ||
+        revision != _sessionRevision ||
+        !ownsSession) {
       return;
     }
     List<Peer> tmpPeers = List.empty(growable: true);
-    if (!await _getPeers(tmpPeers) || revision != _sessionRevision) {
+    if (!await _getPeers(tmpPeers) ||
+        revision != _sessionRevision ||
+        !ownsSession) {
       return;
     }
     deviceGroups.value = tmpDeviceGroups;
@@ -323,13 +336,15 @@ class GroupModel {
       _cacheLoadOnceFlag = true;
       final access_token = bind.mainGetLocalOption(key: 'access_token');
       if (access_token.isEmpty) return;
+      final revision = _sessionRevision;
       final cache = await bind.mainLoadGroup();
-      if (groupLoading.value) return;
+      if (groupLoading.value || initialized || revision != _sessionRevision) return;
       final data = jsonDecode(cache);
       if (data == null ||
           data['access_token'] != access_token ||
           access_token != bind.mainGetLocalOption(key: 'access_token') ||
           (!isWeb && data['account_scope'] != accountScope)) return;
+      _owner = _session;
       deviceGroups.clear();
       users.clear();
       peers.clear();
@@ -347,8 +362,8 @@ class GroupModel {
         for (final peer in data['peers']) {
           peers.add(Peer.fromJson(peer));
         }
-        _callbackPeerUpdate();
       }
+      _callbackPeerUpdate();
     } catch (e) {
       debugPrint("load group cache: $e");
     }
@@ -356,6 +371,7 @@ class GroupModel {
 
   Future<void> reset({bool clearDisk = true}) async {
     _sessionRevision++;
+    _owner = null;
     _statusCode = 200;
     groupLoading.value = false;
     initialized = false;
@@ -364,6 +380,7 @@ class GroupModel {
     users.clear();
     peers.clear();
     selectedAccessibleItemName.value = '';
+    _callbackPeerUpdate();
     if (clearDisk) await bind.mainClearGroup();
   }
 
@@ -388,6 +405,7 @@ class GroupModel {
       users.clear();
       peers.clear();
       deviceGroups.clear();
+      _callbackPeerUpdate();
     }
   }
 }

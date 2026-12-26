@@ -55,9 +55,11 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
           id: params['id'],
           password: params['password'],
           loginMethod: params['loginMethod'] ?? '',
+          peerScope: params['peerScope'],
           isSharedPassword: params['isSharedPassword'],
           tabController: tabController,
           forceRelay: params['forceRelay'],
+          addressBookRelay: params['addressBookRelay'] == true,
           connToken: params['connToken'],
         )));
   }
@@ -93,9 +95,11 @@ class _FileManagerTabPageState extends State<FileManagerTabPage> {
               id: id,
               password: args['password'],
               loginMethod: args['loginMethod'] ?? '',
+              peerScope: args['peerScope'],
               isSharedPassword: args['isSharedPassword'],
               tabController: tabController,
               forceRelay: args['forceRelay'],
+              addressBookRelay: args['addressBookRelay'] == true,
               connToken: args['connToken'],
             )));
       } else if (call.method == "onDestroy") {

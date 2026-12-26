@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "オン"),
         ("Off", "オフ"),
         ("api_server_connection_tip", "カスタムサーバーは暗号化されていない HTTP を使用しています。HTTPS を有効にするには管理者に連絡してください。"),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "API サーバーが空の場合、カスタムサーバーは既定で HTTP を使用します。HTTPS を有効にするには管理者に連絡してください。"),
         ("iDesk storage", "iDesk ストレージ"),
         ("Other folders", "その他のフォルダー"),

@@ -42,6 +42,7 @@ class UserModel {
 
   UserModel(this.parent) {
     userName.listen((p0) {
+      parent.target?.peerTabModel.resetPeerView();
       // When user name becomes empty, show login button
       // When user name becomes non-empty:
       //  For _updateLocalUserInfo, network error will be set later
@@ -50,7 +51,8 @@ class UserModel {
     });
   }
 
-  void refreshCurrentUser() async {
+  Future<void> refreshCurrentUser() async {
+    parent.target?.peerTabModel.refreshPeerContext();
     if (bind.isDisableAccount()) return;
     networkError.value = '';
     networkErrorFromServer.value = false;
@@ -87,7 +89,9 @@ class UserModel {
       if (token != bind.mainGetLocalOption(key: 'access_token')) return;
       final status = response.statusCode;
       if (status == 401 || status == 400) {
-        reset(resetOther: status == 401);
+        // Both responses invalidate this login. Retire account data before
+        // the finally block attempts to refresh the other models.
+        await reset(resetOther: true);
         return;
       }
       final data = json.decode(decode_http_response(response));
@@ -161,6 +165,7 @@ class UserModel {
   }
 
   _parseAndUpdateUser(UserPayload user, {String? refreshToken}) {
+    parent.target?.peerTabModel.refreshPeerContext();
     userName.value = user.name;
     displayName.value = user.displayName;
     avatar.value = user.avatar;

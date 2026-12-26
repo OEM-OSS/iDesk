@@ -47,7 +47,7 @@ use hbb_common::anyhow;
 use hbb_common::{
     allow_err, bail, bytes,
     bytes_codec::BytesCodec,
-    config::{self, Config, Config2},
+    config::{self, Config, Config2, SERVER_OPTIONS},
     futures::StreamExt as _,
     futures_util::sink::SinkExt,
     log, password_security as password, timeout,
@@ -101,7 +101,7 @@ use std::cell::Cell;
 use std::os::unix::fs::PermissionsExt;
 use std::{
     collections::HashMap,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
 // IPC actions here.
@@ -392,6 +392,12 @@ pub enum Data {
     OnlineStatus(Option<(i64, bool)>),
     Config((String, Option<String>)),
     Options(Option<HashMap<String, String>>),
+    // Older hosts must reject a write they cannot distinguish from a server
+    // switch. The existing Options exchange remains available for polling.
+    UpdateOptions {
+        value: HashMap<String, String>,
+        server_update: bool,
+    },
     NatType(Option<i32>),
     ConfirmedKey(Option<(Vec<u8>, Vec<u8>)>),
     RawMessage(Vec<u8>),
@@ -886,6 +892,10 @@ impl Drop for CheckIfRestart {
 }
 
 async fn handle(data: Data, stream: &mut Connection, postfix: &str) {
+    let server_update = matches!(
+        &data,
+        Data::UpdateOptions { server_update: true, .. }
+    );
     match data {
         Data::SystemInfo(_) => {
             let info = format!(
@@ -1107,43 +1117,52 @@ async fn handle(data: Data, stream: &mut Connection, postfix: &str) {
                 }
             }
         },
-        Data::Options(value) => match value {
-            None => {
-                let mut v = Config::get_options();
-                remove_preserved_keys(&mut v);
-                allow_err!(stream.send(&Data::Options(Some(v))).await);
+        Data::Options(None) => {
+            let mut v = Config::get_options();
+            remove_preserved_keys(&mut v);
+            allow_err!(stream.send(&Data::Options(Some(v))).await);
+        }
+        Data::Options(Some(value)) | Data::UpdateOptions { value, .. } => {
+            // A desktop that failed to cache the service's new destination
+            // may still send the previous table. Legacy writes carry no
+            // explicit intent to switch, so apply the same check to them.
+            if !server_update && changes_server(&value) {
+                let error = "The server settings have changed. Refresh settings and retry.";
+                allow_err!(stream.send(&Data::SecurityConfigError(error.into())).await);
+                return;
             }
-            Some(value) => {
-                let _chk = CheckIfRestart::new();
-                let _nat = CheckTestNatType::new();
-                if let Some(v) = value.get("privacy-mode-impl-key") {
-                    crate::privacy_mode::switch(v);
-                }
-                #[cfg(all(target_os = "linux", feature = "drm"))]
-                let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
-                if let Err(error) = crate::trusted_devices::config::update_options(value).await {
-                    allow_err!(
-                        stream
-                            .send(&Data::SecurityConfigError(error.to_string()))
-                            .await
-                    );
-                    // Also after a rejected update: the options can be applied by then.
-                    #[cfg(all(target_os = "linux", feature = "drm"))]
-                    if crate::is_server() {
-                        crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on)
-                            .await;
-                    }
-                    return;
-                }
-                allow_err!(stream.send(&Data::Options(None)).await);
-                // Not from a UI that hosts this IPC itself: its copy of the config can be older
-                // than the service's, and the sync sends all of it.
+            let _chk = CheckIfRestart::new();
+            let _nat = CheckTestNatType::new();
+            let privacy_mode = value.get("privacy-mode-impl-key").cloned();
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            let drm_capture_was_on = crate::platform::linux::drm_capture_enabled();
+            if let Err(error) =
+                crate::trusted_devices::config::update_ipc_options(value, server_update).await
+            {
+                allow_err!(
+                    stream
+                        .send(&Data::SecurityConfigError(error.to_string()))
+                        .await
+                );
+                // Also after a rejected update: the options can be applied by then.
                 #[cfg(all(target_os = "linux", feature = "drm"))]
                 if crate::is_server() {
-                    crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on).await;
+                    crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on)
+                        .await;
                 }
+                return;
             }
-        },
+            if let Some(key) = privacy_mode {
+                crate::privacy_mode::switch(&key);
+            }
+            allow_err!(stream.send(&Data::Options(None)).await);
+            // Not from a UI that hosts this IPC itself: its copy of the config can be older
+            // than the service's, and the sync sends all of it.
+            #[cfg(all(target_os = "linux", feature = "drm"))]
+            if crate::is_server() {
+                crate::platform::linux::sync_drm_capture_to_service(drm_capture_was_on).await;
+            }
+        }
         Data::NatType(_) => {
             let t = Config::get_nat_type();
             allow_err!(stream.send(&Data::NatType(Some(t))).await);
@@ -2119,27 +2138,76 @@ fn remove_preserved_keys(options: &mut HashMap<String, String>) {
     }
 }
 
-pub(crate) fn cache_ipc_options(options: HashMap<String, String>) {
-    if crate::trusted_devices::config::uses_windows_host_profile() {
-        Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
-    } else {
-        Config::set_options(options);
-    }
+// A poll sent before a failed server change cannot confirm that the UI and
+// the host agree. Count failures so a delayed reply cannot lift a newer block.
+static SERVER_CACHE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn server_cache_failures() -> u64 {
+    SERVER_CACHE_FAILURES.load(Ordering::Acquire)
 }
 
-async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
+pub(crate) fn cache_ipc_options(options: HashMap<String, String>, epoch: u64) -> ResultType<()> {
+    if Config::server_epoch() != epoch {
+        bail!("Server settings changed while reading host options");
+    }
+    cache_options(options, true, Some(epoch))
+}
+
+fn cache_options(
+    options: HashMap<String, String>,
+    server_update: bool,
+    expected_epoch: Option<u64>,
+) -> ResultType<()> {
+    // In a self-hosted process the IPC handler already owns CONFIG2. Replaying
+    // a delayed reply could undo a more recent change.
+    if crate::common::is_server_running() {
+        return Ok(());
+    }
+    let mut preserved_keys = if crate::trusted_devices::config::uses_windows_host_profile() {
+        keys::IPC_PRESERVED_KEYS.to_vec()
+    } else {
+        Vec::new()
+    };
+    if !server_update {
+        preserved_keys.extend(SERVER_OPTIONS);
+    }
+    let server_change = server_update && changes_server(&options);
+    let result = Config::set_options_at_epoch(options, &preserved_keys, expected_epoch);
+    if result.is_err()
+        && server_change
+        && expected_epoch.map_or(true, |e| e == Config::server_epoch())
+    {
+        SERVER_CACHE_FAILURES.fetch_add(1, Ordering::AcqRel);
+    }
+    result
+}
+
+async fn read_host_options(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
     let mut c = connect(ms_timeout, "").await?;
     c.send(&Data::Options(None)).await?;
     if let Some(Data::Options(Some(value))) = c.next_timeout(ms_timeout).await? {
-        cache_ipc_options(value.clone());
         Ok(value)
     } else {
         bail!("The host did not return its configuration")
     }
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+async fn get_options_(ms_timeout: u64) -> ResultType<HashMap<String, String>> {
+    let epoch = Config::server_epoch();
+    let options = read_host_options(ms_timeout).await?;
+    cache_ipc_options(options.clone(), epoch)?;
+    Ok(options)
+}
+
 pub async fn get_options_async() -> HashMap<String, String> {
-    get_options_(1000).await.unwrap_or(Config::get_options())
+    // Passive reads (including key resolution) never write the desktop cache.
+    // A reply from before a switch must not supply the previous server's key.
+    let epoch = Config::server_epoch();
+    match read_host_options(1000).await {
+        Ok(options) if epoch == Config::server_epoch() => options,
+        _ => Config::get_options(),
+    }
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -2170,14 +2238,6 @@ pub async fn get_option_async(key: &str) -> String {
 pub fn set_option(key: &str, value: &str) {
     allow_err!(try_set_option(key, value));
 }
-
-const SERVER_OPTIONS: &[&str] = &[
-    keys::OPTION_CUSTOM_RENDEZVOUS_SERVER,
-    keys::OPTION_API_SERVER,
-    keys::OPTION_RELAY_SERVER,
-    keys::OPTION_KEY,
-    keys::OPTION_WEBSOCKET_PORT,
-];
 
 pub(crate) fn is_server_option(key: &str) -> bool {
     SERVER_OPTIONS.contains(&key)
@@ -2212,11 +2272,7 @@ fn server_updates_and_resets_require_confirmation() {
 pub(crate) fn try_set_option(key: &str, value: &str) -> ResultType<()> {
     let server = is_server_option(key);
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let mut options = if server {
-        get_server_options()?
-    } else {
-        get_options()
-    };
+    let mut options = get_server_options()?;
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let mut options = get_options();
     if value.is_empty() {
@@ -2239,33 +2295,62 @@ pub(crate) async fn set_options_with_ack(
     remove_preserved_keys(&mut value);
     let _nat = CheckTestNatType::new();
     let affected = crate::trusted_devices::config::changes_authentication(&value);
-    let server_update = server_update || changes_server(&value);
-    let require_ack = affected || server_update;
+    if !server_update && changes_server(&value) {
+        bail!("The local server settings are out of sync");
+    }
     let connection = connect(1000, "").await;
     if affected && connection.is_err() {
         bail!("The host is unavailable; authentication settings were not changed");
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if server_update && connection.is_err() && crate::platform::is_installed() {
-        bail!("The host is unavailable; server settings were not changed");
+    if connection.is_err() && crate::platform::is_installed() {
+        bail!("The host is unavailable; settings were not changed");
     }
     if let Ok(mut c) = connection {
-        c.send(&Data::Options(Some(value.clone()))).await?;
+        if server_update && !crate::common::is_server_running() {
+            let local = value.clone();
+            crate::trusted_devices::config::update(move || {
+                Config::check_server_options_store(local)
+            })
+            .await?;
+        }
+        let update_epoch = server_update.then(Config::server_epoch);
+        c.send(&Data::UpdateOptions {
+            value: value.clone(),
+            server_update,
+        })
+        .await?;
         // do not put below before connect, because we need to check should_exit
         match c.next_timeout(1000).await {
             #[cfg(target_os = "windows")]
             Ok(Some(Data::Options(None))) if affected => {
-                sync_security_config_from_server(&mut c).await?;
+                if let Err(error) = sync_security_config_from_server(&mut c).await {
+                    if changes_server(&value) {
+                        SERVER_CACHE_FAILURES.fetch_add(1, Ordering::AcqRel);
+                    }
+                    return Err(error);
+                }
             }
             Ok(Some(Data::Options(None))) => {}
             Ok(Some(Data::SecurityConfigError(error))) => bail!(error),
-            Err(error) if require_ack => return Err(error),
-            _ if require_ack => bail!("The host did not confirm the configuration update"),
-            _ => {}
+            Err(error) => return Err(error),
+            _ => bail!("The host did not confirm the configuration update"),
         }
-        cache_ipc_options(value);
+        if !server_update && changes_server(&value) {
+            bail!("The server changed while saving preferences");
+        }
+        use hbb_common::anyhow::Context;
+        // The poll or security sync may have already applied this switch.
+        // Never replay the ACK over a later destination.
+        if update_epoch.is_some_and(|epoch| epoch != Config::server_epoch())
+            && !changes_server(&value)
+        {
+            return Ok(());
+        }
+        cache_options(value, server_update, update_epoch)
+            .context("Could not save the local copy of the host settings")?;
     } else {
-        Config::set_options_preserving_keys(value, keys::IPC_PRESERVED_KEYS);
+        crate::trusted_devices::config::store_ipc_options(value, server_update)?;
     }
     Ok(())
 }

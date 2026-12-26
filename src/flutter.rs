@@ -252,6 +252,9 @@ enum RenderType {
 
 #[derive(Clone)]
 pub struct FlutterHandler {
+    // Keep the login's original scope available under the session map lock
+    // without taking an active connection's login-config lock.
+    peer_scope: String,
     // ui session id -> display handler data
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
@@ -262,6 +265,7 @@ pub struct FlutterHandler {
 impl Default for FlutterHandler {
     fn default() -> Self {
         Self {
+            peer_scope: String::new(),
             session_handlers: Default::default(),
             display_rgbas: Default::default(),
             peer_info: Default::default(),
@@ -1285,14 +1289,14 @@ pub fn session_add_existed(
     session_id: SessionID,
     displays: Vec<i32>,
     is_view_camera: bool,
+    peer_scope: Option<&str>,
 ) -> ResultType<()> {
     let conn_type = if is_view_camera {
         ConnType::VIEW_CAMERA
     } else {
         ConnType::DEFAULT_CONN
     };
-    sessions::insert_peer_session_id(peer_id, conn_type, session_id, displays);
-    Ok(())
+    sessions::insert_peer_session_id(peer_id, conn_type, session_id, displays, peer_scope)
 }
 
 /// Create a new remote session with the given id.
@@ -1313,10 +1317,12 @@ pub fn session_add(
     is_terminal: bool,
     switch_uuid: &str,
     force_relay: bool,
+    address_book_relay: bool,
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
     login_method: &str,
+    peer_scope: Option<&str>,
 ) -> ResultType<FlutterSession> {
     let conn_type = if is_file_transfer {
         ConnType::FILE_TRANSFER
@@ -1343,7 +1349,9 @@ pub fn session_add(
         bail!("same session id is found");
     }
 
-    LocalConfig::set_remote_id(&id);
+    if let Some(expected) = peer_scope {
+        sessions::check_request_scope(id, expected, &crate::ui_interface::peer_context(), None)?;
+    }
 
     let mut preset_password = password.clone();
     let shared_password = if is_shared_password {
@@ -1354,7 +1362,7 @@ pub fn session_add(
         None
     };
 
-    let session: Session<FlutterHandler> = Session {
+    let mut session: Session<FlutterHandler> = Session {
         password: preset_password,
         server_keyboard_enabled: Arc::new(RwLock::new(true)),
         server_file_transfer_enabled: Arc::new(RwLock::new(true)),
@@ -1380,8 +1388,27 @@ pub fn session_add(
         login_method,
     );
 
-    let session = Arc::new(session.clone());
-    sessions::insert_session(session_id.to_owned(), conn_type, session.clone());
+    if address_book_relay {
+        // A book can require a relay for this session without changing the
+        // local preference (peer_relay), even if login succeeds.
+        let mut lc = session.lc.write().unwrap();
+        lc.policy_relay = true;
+        lc.force_relay = true;
+    }
+    session.ui_handler.peer_scope = session.lc.read().unwrap().scope.as_str().to_owned();
+    // The service may have switched while the peer's settings were loading.
+    // Reject the request before any shared or preset password reaches io_loop.
+    if let Some(expected) = peer_scope {
+        sessions::check_request_scope(
+            id,
+            expected,
+            &crate::ui_interface::peer_context(),
+            Some(&session.ui_handler.peer_scope),
+        )?;
+    }
+    let session = Arc::new(session);
+    sessions::insert_session(session_id.to_owned(), conn_type, session.clone())?;
+    LocalConfig::set_remote_id(&id);
 
     Ok(session)
 }
@@ -2054,10 +2081,57 @@ pub(super) fn session_update_virtual_display(session: &FlutterSession, index: i3
 pub mod sessions {
 
     use super::*;
+    use hbb_common::config::PeerScope;
+
+    type SessionMap = HashMap<(String, ConnType), FlutterSession>;
 
     lazy_static::lazy_static! {
         // peer -> peer session, peer session -> ui sessions
-        static ref SESSIONS: RwLock<HashMap<(String, ConnType), FlutterSession>> = Default::default();
+        static ref SESSIONS: RwLock<SessionMap> = Default::default();
+    }
+
+    // Several window operations group connections by ID alone, including
+    // closing a desktop and its file/terminal sessions. Check all types.
+    fn scope_conflicts(sessions: &SessionMap, peer_id: &str, scope: &str) -> bool {
+        PeerScope::is_server_id(peer_id)
+            && sessions.iter().any(|((id, _), session)| {
+                id == peer_id && session.ui_handler.peer_scope != scope
+            })
+    }
+
+    fn context_conflicts(sessions: &SessionMap, peer_id: &str, context: &str) -> bool {
+        let peer_id = crate::ui_interface::handle_relay_id(peer_id);
+        // Ignore the epoch when returning to the same server. An empty
+        // context during IPC reconciliation cannot match an open session.
+        let scope = context.split_once(':').map_or("", |(_, scope)| scope);
+        scope_conflicts(sessions, peer_id, scope)
+    }
+
+    // A new window is bound to the request's epoch as well as its server.
+    // An empty context indicates IPC and the peer store are out of sync.
+    pub(super) fn check_request_scope(
+        peer_id: &str,
+        expected: &str,
+        current: &str,
+        loaded: Option<&str>,
+    ) -> ResultType<()> {
+        if !PeerScope::is_server_id(crate::ui_interface::handle_relay_id(peer_id)) {
+            return Ok(());
+        }
+        let scope = expected.split_once(':').map_or("", |(_, scope)| scope);
+        if scope.is_empty() || expected != current || loaded.is_some_and(|s| s != scope) {
+            bail!("Server settings changed. Please reconnect.");
+        }
+        Ok(())
+    }
+
+    pub fn peer_session_error(peer_id: &str, expected: &str) -> ResultType<()> {
+        let context = crate::ui_interface::peer_context();
+        check_request_scope(peer_id, expected, &context, None)?;
+        if context_conflicts(&SESSIONS.read().unwrap(), peer_id, &context) {
+            bail!("peer_session_conflict");
+        }
+        Ok(())
     }
 
     #[inline]
@@ -2124,7 +2198,12 @@ pub mod sessions {
             .read()
             .unwrap()
             .iter()
-            .filter(|((id, conn_type), _)| id == &peer_id && *conn_type != ConnType::DEFAULT_CONN)
+            .filter(|((id, conn_type), session)| {
+                id == &peer_id
+                    && *conn_type != ConnType::DEFAULT_CONN
+                    && (!PeerScope::is_server_id(id)
+                        || session.ui_handler.peer_scope == desktop.ui_handler.peer_scope)
+            })
             .map(|(_, session)| session.clone())
             .collect();
         for session in sessions {
@@ -2138,7 +2217,8 @@ pub mod sessions {
     #[inline]
     pub fn remove_session_by_session_id(id: &SessionID) -> Option<FlutterSession> {
         let mut remove_peer_key = None;
-        for (peer_key, s) in SESSIONS.write().unwrap().iter_mut() {
+        let mut sessions = SESSIONS.write().unwrap();
+        for (peer_key, s) in sessions.iter_mut() {
             let mut write_lock = s.ui_handler.session_handlers.write().unwrap();
             let remove_ret = write_lock.remove(id);
             match remove_ret {
@@ -2153,7 +2233,8 @@ pub mod sessions {
                 None => {}
             }
         }
-        let s = SESSIONS.write().unwrap().remove(&remove_peer_key?);
+        let s = sessions.remove(&remove_peer_key?);
+        drop(sessions);
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
         s
@@ -2305,20 +2386,38 @@ pub mod sessions {
         }
     }
 
-    #[inline]
-    pub fn insert_session(session_id: SessionID, conn_type: ConnType, session: FlutterSession) {
-        SESSIONS
-            .write()
-            .unwrap()
-            .entry((session.get_id(), conn_type))
+    fn try_insert_session(
+        sessions: &mut SessionMap,
+        session_id: SessionID,
+        conn_type: ConnType,
+        session: FlutterSession,
+    ) -> ResultType<()> {
+        let peer_id = session.get_id();
+        // A window may have been created while another window was connecting.
+        // Check and attach the UI handler under the same write lock.
+        if scope_conflicts(sessions, &peer_id, &session.ui_handler.peer_scope) {
+            bail!("peer_session_conflict");
+        }
+        sessions
+            .entry((peer_id, conn_type))
             .or_insert(session)
             .ui_handler
             .session_handlers
             .write()
             .unwrap()
             .insert(session_id, Default::default());
+        Ok(())
+    }
+
+    pub fn insert_session(
+        session_id: SessionID,
+        conn_type: ConnType,
+        session: FlutterSession,
+    ) -> ResultType<()> {
+        try_insert_session(&mut SESSIONS.write().unwrap(), session_id, conn_type, session)?;
         #[cfg(not(any(target_os = "android", target_os = "ios")))]
         update_session_count_to_server();
+        Ok(())
     }
 
     #[inline]
@@ -2333,8 +2432,22 @@ pub mod sessions {
         conn_type: ConnType,
         session_id: SessionID,
         displays: Vec<i32>,
-    ) -> bool {
-        if let Some(s) = SESSIONS.read().unwrap().get(&(peer_id, conn_type)) {
+        peer_scope: Option<&str>,
+    ) -> ResultType<()> {
+        let scope = PeerScope::current();
+        if let Some(expected) = peer_scope {
+            check_request_scope(
+                &peer_id,
+                expected,
+                &crate::ui_interface::peer_context(),
+                Some(scope.as_str()),
+            )?;
+        }
+        let sessions = SESSIONS.read().unwrap();
+        if scope_conflicts(&sessions, &peer_id, scope.as_str()) {
+            bail!("peer_session_conflict");
+        }
+        if let Some(s) = sessions.get(&(peer_id, conn_type)) {
             let mut h = SessionHandler::default();
             h.displays = displays.iter().map(|x| *x as usize).collect::<_>();
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2355,9 +2468,9 @@ pub mod sessions {
             if displays.len() == 1 {
                 s.ui_handler.next_rgba(displays[0] as usize);
             }
-            true
+            Ok(())
         } else {
-            false
+            bail!("Session not found");
         }
     }
 
@@ -2388,6 +2501,70 @@ pub mod sessions {
     mod tests {
         use super::*;
         use hbb_common::{config::OVERWRITE_LOCAL_SETTINGS, tokio::sync::mpsc};
+
+        #[test]
+        fn pending_window_checks_the_request_even_before_any_session_exists() {
+            let check = |expected, current, loaded| {
+                check_request_scope("123/r", expected, current, loaded).is_ok()
+            };
+            assert!(check("0:a", "0:a", Some("a")));
+            assert!(!check("0:a", "1:b", None));
+            assert!(!check("0:a", "2:a", Some("a")));
+            assert!(!check("0:a", "0:a", Some("b")));
+            assert!(!check("0:a", "", None));
+            assert!(!check("", "", None));
+            for id in ["192.0.2.1/r", "host.example:21218", "123@other.example"] {
+                assert!(check_request_scope(id, "0:a", "1:b", Some("b")).is_ok());
+            }
+        }
+
+        #[test]
+        fn same_id_on_another_server_cannot_activate_or_join_existing_sessions() {
+            let id = "scope-test-123";
+            let session = |scope: &str, kind| {
+                let mut session = Session::<FlutterHandler>::default();
+                session.lc.write().unwrap().initialize(
+                    id.into(), kind, None, false, None, None, None, "",
+                );
+                session.ui_handler.peer_scope = scope.to_owned();
+                Arc::new(session)
+            };
+            let mut sessions = SessionMap::new();
+            let desktop = ConnType::DEFAULT_CONN;
+            let original = session("a", desktop);
+            let first = SessionID::new_v4();
+            try_insert_session(&mut sessions, first, desktop, original.clone()).unwrap();
+            assert!(context_conflicts(&sessions, id, "2:b"));
+            assert!(context_conflicts(&sessions, &format!("{id}/r"), "2:b"));
+            assert!(context_conflicts(&sessions, id, ""));
+            assert!(!context_conflicts(&sessions, id, "3:a"));
+            assert!(!context_conflicts(&sessions, "scope-test-456", "2:b"));
+            for kind in [desktop, ConnType::FILE_TRANSFER, ConnType::TERMINAL] {
+                let result =
+                    try_insert_session(&mut sessions, SessionID::new_v4(), kind, session("b", kind));
+                assert_eq!(result.unwrap_err().to_string(), "peer_session_conflict");
+            }
+            assert_eq!(sessions.len(), 1);
+            let second = SessionID::new_v4();
+            try_insert_session(&mut sessions, second, desktop, session("a", desktop)).unwrap();
+            let handlers = original.session_handlers.read().unwrap();
+            assert_eq!(handlers.len(), 2);
+            assert!(handlers.contains_key(&first) && handlers.contains_key(&second));
+            drop(handlers);
+            sessions.clear();
+            try_insert_session(&mut sessions, SessionID::new_v4(), desktop, session("b", desktop))
+                .unwrap();
+            assert!(!context_conflicts(&sessions, id, "4:b"));
+        }
+
+        #[test]
+        fn explicit_destinations_do_not_depend_on_the_default_server() {
+            let mut sessions = SessionMap::new();
+            for id in ["192.0.2.1", "host.example:21218", "123@other.example"] {
+                sessions.insert((id.into(), ConnType::DEFAULT_CONN), FlutterSession::default());
+                assert!(!context_conflicts(&sessions, id, "2:b"));
+            }
+        }
 
         #[test]
         fn closing_last_desktop_window_stops_same_peer_connections_before_ui_cleanup() {
@@ -2467,7 +2644,7 @@ pub(super) mod async_tasks {
         },
     };
 
-    type TxQueryOnlines = SyncSender<Vec<String>>;
+    type TxQueryOnlines = SyncSender<(Vec<String>, String)>;
     lazy_static::lazy_static! {
         static ref TX_QUERY_ONLINES: Arc<Mutex<Option<TxQueryOnlines>>> = Default::default();
     }
@@ -2485,35 +2662,37 @@ pub(super) mod async_tasks {
     #[tokio::main(flavor = "current_thread")]
     async fn start_flutter_async_runner_() {
         // Only one task is allowed to run at the same time.
-        let (tx_onlines, rx_onlines) = sync_channel::<Vec<String>>(1);
+        let (tx_onlines, rx_onlines) = sync_channel(1);
         TX_QUERY_ONLINES.lock().unwrap().replace(tx_onlines);
 
-        loop {
-            match rx_onlines.recv() {
-                Ok(ids) => {
-                    crate::client::peer_online::query_online_states(ids, handle_query_onlines).await
-                }
-                _ => {
-                    // unreachable!
-                    break;
-                }
+        while let Ok((ids, peer_scope)) = rx_onlines.recv() {
+            match crate::client::peer_online::query_online_states(&ids, &peer_scope).await {
+                Ok((onlines, offlines)) => handle_query_onlines(peer_scope, onlines, offlines),
+                Err(e) => hbb_common::log::debug!("query onlines, {e}"),
             }
         }
     }
 
-    pub fn query_onlines(ids: Vec<String>) -> ResultType<()> {
+    pub fn query_onlines(ids: Vec<String>, peer_scope: String) -> ResultType<()> {
+        if ids.is_empty() || crate::ui_interface::checked_peer_scope(&peer_scope).is_none() {
+            return Ok(());
+        }
         if let Some(tx) = TX_QUERY_ONLINES.lock().unwrap().as_ref() {
             // Ignore if the channel is full.
-            let _ = tx.try_send(ids)?;
+            tx.try_send((ids, peer_scope))?;
         } else {
             bail!("No tx_query_onlines");
         }
         Ok(())
     }
 
-    fn handle_query_onlines(onlines: Vec<String>, offlines: Vec<String>) {
+    fn handle_query_onlines(peer_scope: String, onlines: Vec<String>, offlines: Vec<String>) {
+        if crate::ui_interface::checked_peer_scope(&peer_scope).is_none() {
+            return;
+        }
         let data = HashMap::from([
             ("name", "callback_query_onlines".to_owned()),
+            ("peer_scope", peer_scope),
             ("onlines", onlines.join(",")),
             ("offlines", offlines.join(",")),
         ]);

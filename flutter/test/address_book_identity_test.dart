@@ -1,0 +1,551 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:flutter/widgets.dart' show BuildContext;
+import 'package:flutter_test/flutter_test.dart';
+import 'package:idesk/common.dart';
+import 'package:idesk/common/widgets/autocomplete.dart';
+import 'package:idesk/common/widgets/peer_card.dart';
+import 'package:idesk/consts.dart';
+import 'package:idesk/generated_bridge.dart';
+import 'package:idesk/models/ab_model.dart';
+import 'package:idesk/models/peer_model.dart';
+import 'package:idesk/models/peer_tab_model.dart';
+import 'package:idesk/models/platform_model.dart';
+
+class _Context extends Fake implements BuildContext {}
+
+class _Binding extends Fake implements IDeskImpl {
+  String token = 'first';
+  String scope = '1:server';
+  String api = 'https://example.com';
+  String personal = 'mine';
+  String preference = '';
+  String cache = '';
+  String firstName = 'Team';
+  String secondName = 'Team';
+  bool fixed = false;
+  bool truncated = false;
+  bool splitPages = false;
+  bool secondPageFails = false;
+  int currentUserStatus = 200;
+  final cleared = <String>[];
+  String? checkedScope;
+  Completer<String>? pendingId;
+  final writes = <String>[];
+  final onlineScopes = <String>[];
+  Completer<String>? nextServer;
+
+  String get account => jsonEncode([api, 'example.com']);
+
+  @override
+  Future<void> queryOnlines({
+    required List<String> ids,
+    required String peerScope,
+    dynamic hint,
+  }) async {
+    onlineScopes.add(peerScope);
+  }
+
+  @override
+  String translate(
+          {required String name, required String locale, dynamic hint}) =>
+      name;
+
+  @override
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      switch (key) {
+        'access_token' => token,
+        'peer-scope' => scope,
+        'account-scope' => account,
+        kOptionEnableFlutterHttpOnRust => 'Y',
+        _ => '',
+      };
+
+  @override
+  String getLocalFlutterOption({required String k, dynamic hint}) =>
+      k == kOptionCurrentAbName ? preference : '';
+
+  @override
+  Future<void> setLocalFlutterOption(
+      {required String k, required String v, dynamic hint}) async {
+    if (k == kOptionCurrentAbName) preference = v;
+  }
+
+  @override
+  bool mainIsOptionFixed({required String key, dynamic hint}) =>
+      fixed && key == kOptionCurrentAbName;
+
+  @override
+  Future<String> mainHandleRelayId({required String id, dynamic hint}) =>
+      pendingId?.future ?? Future.value(id);
+
+  @override
+  String peerSessionError(
+      {required String id, required String peerScope, dynamic hint}) {
+    checkedScope = peerScope;
+    return peerScope == scope ? '' : kPeerScopeChanged;
+  }
+
+  @override
+  bool isDisableAb({dynamic hint}) => false;
+
+  @override
+  bool isDisableAccount({dynamic hint}) => false;
+
+  @override
+  bool isDisableGroupPanel({dynamic hint}) => false;
+
+  @override
+  Future<String> mainGetApiServer({dynamic hint}) {
+    final next = nextServer;
+    nextServer = null;
+    return next?.future ?? Future.value(api);
+  }
+
+  @override
+  Future<void> mainSaveAb({required String json, dynamic hint}) async {
+    cache = json;
+  }
+
+  @override
+  Future<String> mainLoadAb({dynamic hint}) async => cache;
+
+  @override
+  Future<String> mainGetMyId({dynamic hint}) async => '789';
+
+  @override
+  Future<String> mainGetUuid({dynamic hint}) async => 'test-device';
+
+  @override
+  Future<void> mainSetLocalOption(
+      {required String key, required String value, dynamic hint}) async {
+    if (key == 'access_token') token = value;
+  }
+
+  @override
+  Future<void> mainClearAb({dynamic hint}) async {
+    cache = '';
+    cleared.add('ab');
+  }
+
+  @override
+  Future<void> mainClearGroup({dynamic hint}) async {
+    cleared.add('group');
+  }
+
+  @override
+  Future<String> mainLoadGroup({dynamic hint}) async => jsonEncode({
+        'access_token': token,
+        'account_scope': account,
+        'peers': [
+          {'id': '456', 'hostname': 'group-only'}
+        ],
+      });
+
+  @override
+  Future<List<String>> mainGetFav({dynamic hint}) async => ['123'];
+
+  @override
+  Future<bool> mainStoreFav(
+      {required List<String> favs, required String peerScope, dynamic hint}) async {
+    writes.add('$peerScope:$favs');
+    return true;
+  }
+
+  @override
+  Stream<String> mainHttpRequest(
+      {required String url,
+      required String method,
+      String? body,
+      required String header,
+      dynamic hint}) async* {
+    final uri = Uri.parse(url);
+    final path = uri.path;
+    if (path == '/api/currentUser') {
+      yield jsonEncode({
+        'body': '{}',
+        'headers': {},
+        'status_code': currentUserStatus,
+      });
+      return;
+    }
+    final key = uri.queryParameters['ab'];
+    final profiles = [
+      if (splitPages)
+        for (var i = 0; i < 99; i++)
+          {'guid': 'extra-$i', 'name': 'Book $i', 'owner': 'Jo', 'rule': 2},
+      {'guid': 'a', 'name': firstName, 'owner': 'Ben', 'rule': 2},
+      {'guid': 'b', 'name': secondName, 'owner': 'Jo', 'rule': 2},
+      {'guid': 'c', 'name': 'My address book', 'owner': 'Jo', 'rule': 1},
+      {'guid': 'd', 'name': 'Legacy address book', 'owner': 'Jo', 'rule': 2},
+      {'guid': personal, 'name': 'Unexpected duplicate', 'owner': 'x'}
+    ];
+    final secondPage = uri.queryParameters['current'] == '2';
+    final Object data = switch (path) {
+      '/api/ab/personal' => {'guid': personal},
+      '/api/ab/shared/profiles' => {
+          'total': profiles.length + (truncated ? 1 : 0),
+          'data': profiles.skip(secondPage ? 100 : 0).take(100).toList(),
+        },
+      '/api/ab/peers' => {
+          'total': 1,
+          'data': [
+            {'id': '123', 'alias': key, 'forceAlwaysRelay': (key == 'b').toString()}
+          ]
+        },
+      _ => path.startsWith('/api/ab/tags/') ? [] : {},
+    };
+    if (method == 'delete' || method == 'put') writes.add('$path:$body');
+    yield jsonEncode({
+      'body': method == 'post' ? jsonEncode(data) : '',
+      'headers': {},
+      'status_code': path == '/api/ab/shared/profiles' &&
+              secondPage &&
+              secondPageFails
+          ? 503
+          : 200
+    });
+  }
+}
+
+void main() {
+  final binding = _Binding();
+  Future<void> refresh() =>
+      gFFI.abModel.pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+
+  setUpAll(() async {
+    isTest = true;
+    platformFFI.setBindingForTesting(binding);
+    await initGlobalFFI();
+  });
+
+  setUp(() async {
+    await gFFI.abModel.reset(clearDisk: false);
+    binding
+      ..token = 'first'
+      ..scope = '1:server'
+      ..api = 'https://example.com'
+      ..personal = 'mine'
+      ..preference = ''
+      ..firstName = 'Team'
+      ..secondName = 'Team'
+      ..fixed = false
+      ..truncated = false
+      ..splitPages = false
+      ..secondPageFails = false
+      ..currentUserStatus = 200
+      ..checkedScope = null
+      ..pendingId = null
+      ..nextServer = null;
+    binding.writes.clear();
+    binding.cleared.clear();
+    gFFI.userModel.userName.value = 'user';
+    gFFI.peerTabModel.setCurrentTab(PeerTabIndex.ab.index);
+  });
+
+  test('duplicate names and reserved labels never change the book role', () async {
+    binding.preference = 'Team';
+    await refresh();
+    final model = gFFI.abModel;
+    expect(model.addressbooks.keys, ['mine', 'a', 'b', 'c', 'd']);
+    expect(model.currentKey, 'mine');
+    expect(binding.preference, 'Team');
+    expect(model.translatedName('a'), 'Team (Ben)');
+    expect(model.translatedName('b'), 'Team (Jo)');
+    expect(model.addressbooks['c']!.isPersonal(), isFalse);
+    expect(model.addressbooks['c']!.canWrite(), isFalse);
+    expect(model.addressbooks['d']!.isLegacy(), isFalse);
+    await model.setCurrentBook('c');
+    expect(await model.deletePeers(['123']), isFalse);
+    final entries = jsonDecode(binding.cache)['ab_entries'] as List;
+    expect(entries.map((entry) => entry['personal']), [true, false]);
+    expect(entries.map((entry) => entry['guid']), ['mine', 'c']);
+  });
+
+  test('old names migrate safely and selected GUID survives a rename', () async {
+    final model = gFFI.abModel;
+    binding.preference = 'Legacy address book';
+    await refresh();
+    expect(model.currentKey, 'd');
+    await model.setCurrentBook('b');
+    expect(model.currentAbPeers.single.alias, 'b');
+    binding.secondName = 'Renamed';
+    await model.reset(clearDisk: false);
+    await refresh();
+    expect(model.currentKey, 'b');
+    expect(model.translatedName('b'), 'Renamed');
+    binding.personal = 'another';
+    binding.token = 'second';
+    await refresh();
+    expect(model.currentKey, 'another');
+    binding.personal = 'mine';
+    binding.api = 'https://other.example.com';
+    await refresh();
+    expect(model.currentKey, 'mine');
+  });
+
+  test('a legacy choice follows its original GUID when another book takes its name',
+      () async {
+    binding.preference = 'Solo';
+    binding.secondName = 'Solo';
+    await refresh();
+    expect(gFFI.abModel.currentKey, 'b');
+    expect(binding.preference, startsWith('guid:'));
+    await gFFI.abModel.reset(clearDisk: false);
+    binding.firstName = 'Solo';
+    binding.secondName = 'Renamed';
+    await refresh();
+    expect(gFFI.abModel.currentKey, 'b');
+  });
+
+  test('fixed options and incomplete profile lists do not migrate', () async {
+    binding.preference = 'Solo';
+    binding.secondName = 'Solo';
+    binding.fixed = true;
+    await refresh();
+    await gFFI.abModel.setCurrentBook('a');
+    expect(gFFI.abModel.currentKey, 'b');
+    expect(binding.preference, 'Solo');
+    await gFFI.abModel.reset(clearDisk: false);
+    binding.fixed = false;
+    binding.truncated = true;
+    await refresh();
+    expect(gFFI.abModel.currentKey, 'mine');
+    expect(binding.preference, 'Solo');
+    binding.truncated = false;
+    await refresh();
+    expect(gFFI.abModel.currentKey, 'b');
+    expect(binding.preference, startsWith('guid:'));
+  });
+
+  test('a failed second page cannot make a shared name unique', () async {
+    binding
+      ..preference = 'Team'
+      ..splitPages = true
+      ..secondPageFails = true;
+    final model = gFFI.abModel;
+    await refresh();
+    expect(model.addressbooks.containsKey('a'), isTrue);
+    expect(model.addressbooks.containsKey('b'), isFalse);
+    expect(model.currentKey, 'mine');
+    binding.secondPageFails = false;
+    await refresh();
+    expect(model.addressbooks.containsKey('b'), isTrue);
+    expect(model.currentKey, 'mine');
+    expect(binding.preference, 'Team');
+  });
+
+  test('recovery respects a manual choice and rechecks a fixed name', () async {
+    binding
+      ..preference = 'Other'
+      ..secondName = 'Other'
+      ..splitPages = true
+      ..secondPageFails = true;
+    final model = gFFI.abModel;
+    await refresh();
+    await model.setCurrentBook('a');
+    binding.secondPageFails = false;
+    await refresh();
+    expect(model.currentKey, 'a');
+    await model.reset(clearDisk: false);
+    binding
+      ..preference = 'Team'
+      ..fixed = true
+      ..secondPageFails = true;
+    await refresh();
+    expect(model.currentKey, 'mine');
+    binding.secondPageFails = false;
+    await refresh();
+    expect(model.currentKey, 'a');
+    expect(binding.preference, 'Team');
+    binding.secondName = 'Team';
+    await refresh();
+    expect(model.currentKey, 'mine');
+  });
+
+  test('same ID ignores delayed queries and replies after switching servers',
+      () async {
+    final loader = AllPeersLoader(queryOnlineDebounce: Duration.zero);
+    loader.init((update) => update());
+    addTearDown(loader.clear);
+    final peer = Peer.fromJson({'id': '123'});
+    final event = {'onlines': '123', 'offlines': ''};
+    binding.onlineScopes.clear();
+    loader.queryOnlines([peer]);
+    binding.scope = '2:other';
+    await Future<void>.delayed(Duration.zero);
+    expect(binding.onlineScopes, isEmpty);
+    loader.updateOnlineStateForTesting({...event, 'peer_scope': '1:server'});
+    expect(peer.online, isFalse);
+
+    loader.clear();
+    binding.scope = '3:server';
+    loader.init((update) => update());
+    loader.queryOnlines([peer]);
+    await Future<void>.delayed(Duration.zero);
+    expect(binding.onlineScopes, ['3:server']);
+    for (final scope in [null, '', '1:server', '2:other']) {
+      final old = {...event, if (scope != null) 'peer_scope': scope};
+      expect(onlineEventMatches(old), isFalse);
+      loader.updateOnlineStateForTesting(old);
+      expect(peer.online, isFalse);
+    }
+    final current = {...event, 'peer_scope': '3:server'};
+    expect(onlineEventMatches(current), isTrue);
+    loader.updateOnlineStateForTesting(current);
+    expect(peer.online, isTrue);
+  });
+
+  test('logout invalidates autocomplete copies and pending online queries',
+      () async {
+    final queries = <List<String>>[];
+    final loader = AllPeersLoader(
+      queryOnlines: (ids) async => queries.add(ids),
+      queryOnlineDebounce: Duration.zero,
+    );
+    var invalidated = false;
+    loader.init((update) => update(), onInvalidate: () => invalidated = true);
+    addTearDown(loader.clear);
+    await refresh();
+    await gFFI.groupModel.loadCache();
+    expect(loader.peers.map((p) => p.id), containsAll(['123', '456']));
+    final previous = gFFI.recentPeersModel.peers;
+    gFFI.recentPeersModel.peers = [Peer.fromJson({'id': '789'})];
+    addTearDown(() {
+      gFFI.recentPeersModel.peers = previous;
+    });
+    final generation = loader.generation;
+    loader.queryOnlines(loader.peers);
+    binding.token = '';
+    await gFFI.userModel.clearLocalModels(clearDisk: false);
+    await Future<void>.delayed(Duration.zero);
+    expect(loader.generation, greaterThan(generation));
+    expect(invalidated, isTrue);
+    expect(loader.peers.map((p) => p.id), ['789']);
+    expect(queries, isEmpty);
+  });
+
+  for (final status in [400, 401]) {
+    test('currentUser $status clears account lists and both caches', () async {
+      await refresh();
+      expect(gFFI.abModel.addressbooks, isNotEmpty);
+      gFFI.groupModel.peers.add(Peer.fromJson({'id': '456'}));
+      binding.currentUserStatus = status;
+      await gFFI.userModel.refreshCurrentUser();
+      expect(binding.token, isEmpty);
+      expect(gFFI.userModel.isLogin, isFalse);
+      expect(gFFI.abModel.addressbooks, isEmpty);
+      expect(gFFI.groupModel.peers, isEmpty);
+      expect(binding.cleared, unorderedEquals(['ab', 'group']));
+    });
+  }
+
+  test('mobile connection keeps the server across asynchronous /r resolution',
+      () async {
+    final original = isMobile;
+    addTearDown(() => isMobile = original);
+    isMobile = true;
+    final pending = Completer<String>();
+    binding.pendingId = pending;
+    final connecting = connect(_Context(), '123/r');
+    binding.scope = '2:other';
+    pending.complete('123');
+    await connecting;
+    expect(binding.checkedScope, '1:server');
+    await connect(_Context(), '123', requestedPeerScope: '0:earlier');
+    expect(binding.checkedScope, '0:earlier');
+  });
+
+  test('book switch retires delayed filters, selection and pending delete', () async {
+    await refresh();
+    final model = gFFI.abModel;
+    final tabs = gFFI.peerTabModel;
+    await model.setCurrentBook('a');
+    final peer = model.currentAbPeers.single;
+    tabs.setCurrentTabCachedPeers([peer]);
+    await Future<void>.delayed(Duration.zero);
+    tabs.setMultiSelectionMode(true);
+    tabs.select(peer);
+    final selection = tabs.selection;
+    expect(selection.active, isTrue);
+    tabs.setCurrentTabCachedPeers([peer]);
+    final pending = Completer<String>();
+    binding.nextServer = pending;
+    final deleting = model.deletePeers(selection.ids);
+    await model.setCurrentBook('b');
+    pending.complete(binding.api);
+    expect(await deleting, isFalse);
+    await Future<void>.delayed(Duration.zero);
+    expect(selection.active, isFalse);
+    expect(tabs.selectedPeers, isEmpty);
+    expect(tabs.currentTabCachedPeers, isEmpty);
+    expect(tabs.multiSelectionMode, isFalse);
+    expect(binding.writes, isEmpty);
+    await model.setCurrentBook('a');
+    expect(selection.active, isFalse);
+    expect(await model.deletePeers(['123']), isTrue);
+    expect(binding.writes, ['/api/ab/peer/a:["123"]']);
+  });
+
+  test('startup confirmation and same-name login replace stale views', () {
+    final tabs = gFFI.peerTabModel;
+    binding.scope = '';
+    final startup = tabs.view;
+    expect(startup.active, isFalse);
+    binding.scope = '1:server';
+    tabs.refreshPeerContext();
+    final signedIn = tabs.view;
+    expect(signedIn.active, isTrue);
+    expect(startup.active, isFalse);
+    binding.token = 'renewed';
+    tabs.refreshPeerContext();
+    expect(signedIn.active, isFalse);
+    expect(tabs.view.active, isTrue);
+  });
+
+  test('old favorite and selection actions cannot follow a server or login', () async {
+    final tabs = gFFI.peerTabModel;
+    tabs.setCurrentTab(PeerTabIndex.recent.index);
+    tabs.setCurrentTabCachedPeers([Peer.fromJson({'id': '123'})]);
+    await Future<void>.delayed(Duration.zero);
+    tabs.setMultiSelectionMode(true);
+    tabs.selectAll();
+    final selected = tabs.selection;
+    final pending = selected.action.updateFavorites(selected.ids, add: false);
+    binding.scope = '2:other';
+    expect(await pending, isFalse);
+    expect(selected.active, isFalse);
+    tabs.resetPeerView();
+    final action = tabs.view;
+    binding.token = 'second';
+    expect(await action.updateFavorites(['123'], add: true), isFalse);
+    expect(binding.writes, isEmpty);
+    tabs.resetPeerView();
+    expect(await tabs.view.updateFavorites(['456'], add: true), isTrue);
+    expect(binding.writes, ['2:other:[123, 456]']);
+  });
+
+  test('relay preset survives the cache and applies only to book launches', () async {
+    await refresh();
+    final model = gFFI.abModel;
+    await model.setCurrentBook('b');
+    final data = jsonDecode(binding.cache);
+    final entries = data['ab_entries'] as List;
+    final peer = Peer.fromJson(entries.last['peers'].single);
+    expect(addressBookRelayFor(PeerTabIndex.ab, peer), isTrue);
+    expect(addressBookRelayFor(PeerTabIndex.recent, peer), isFalse);
+    expect(addressBookRelayFor(PeerTabIndex.ab, Peer.fromJson({'id': '123'})),
+        isFalse);
+    // An older cache has no explicit role. Use its GUID to restore the choice.
+    for (final entry in entries) {
+      entry.remove('personal');
+    }
+    binding.cache = jsonEncode(data);
+    await model.reset(clearDisk: false);
+    await model.loadCache();
+    expect(model.personalKey, 'mine');
+    expect(model.currentKey, 'b');
+    expect(model.currentAbPeers.single.forceAlwaysRelay, isTrue);
+  });
+}

@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Bật"),
         ("Off", "Tắt"),
         ("api_server_connection_tip", "Máy chủ tùy chỉnh của bạn đang dùng HTTP không mã hóa. Hãy liên hệ quản trị viên để bật HTTPS."),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Khi để trống Máy chủ API, máy chủ tùy chỉnh của bạn sẽ mặc định dùng HTTP. Hãy liên hệ quản trị viên để bật HTTPS."),
         ("iDesk storage", "Bộ nhớ iDesk"),
         ("Other folders", "Thư mục khác"),

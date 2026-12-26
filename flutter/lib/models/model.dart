@@ -4123,6 +4123,19 @@ class FFI {
     ffiModel.waitForImageTimer = null;
   }
 
+  void _showSessionStartError(String id, String error) {
+    this.id = id;
+    // The page installs its "Connecting..." overlay in the first frame.
+    // Replace it afterwards and close only the failed tab on acknowledgement.
+    Future.delayed(Duration.zero, () {
+      if (closed || this.id != id) return;
+      final reason = [kPeerSessionConflict, kPeerScopeChanged]
+          .firstWhere(error.endsWith, orElse: () => 'Failed');
+      msgBox(sessionId, 'error', 'Connection Error', reason, '', dialogManager,
+          onSubmit: () => closeConnection(id: id));
+    });
+  }
+
   /// Start with the given [id]. Only transfer file if [isFileTransfer], only view camera if [isViewCamera], only port forward if [isPortForward].
   void start(
     String id, {
@@ -4136,10 +4149,12 @@ class FFI {
     bool? isSharedPassword,
     String? connToken,
     bool? forceRelay,
+    bool addressBookRelay = false,
     int? tabWindowId,
     int? display,
     List<int>? displays,
     String loginMethod = '',
+    String? peerScope,
   }) {
     closed = false;
     if (isMobile) mobileReset();
@@ -4171,10 +4186,10 @@ class FFI {
     // If tabWindowId != null, this session is a "tab -> window" one.
     // Else this session is a new one.
     if (isNewPeer) {
-      // ignore: unused_local_variable
       final addRes = bind.sessionAddSync(
         sessionId: sessionId,
         id: id,
+        peerScope: isWeb ? null : peerScope ?? '',
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
         isPortForward: isPortForward,
@@ -4182,11 +4197,16 @@ class FFI {
         isTerminal: isTerminal,
         switchUuid: switchUuid ?? '',
         forceRelay: forceRelay ?? false,
+        addressBookRelay: addressBookRelay,
         password: password ?? '',
         isSharedPassword: isSharedPassword ?? false,
         connToken: connToken,
         loginMethod: loginMethod,
       );
+      if (!isWeb && addRes.isNotEmpty) {
+        _showSessionStartError(id, addRes);
+        return;
+      }
     } else if (display != null) {
       if (displays == null) {
         debugPrint(
@@ -4195,12 +4215,12 @@ class FFI {
       }
       final addRes = bind.sessionAddExistedSync(
           id: id,
+          peerScope: isDesktop ? peerScope ?? '' : null,
           sessionId: sessionId,
           displays: Int32List.fromList(displays),
           isViewCamera: isViewCamera);
-      if (addRes != '') {
-        debugPrint(
-            'Unreachable, failed to add existed session to $id, $addRes');
+      if (addRes.isNotEmpty) {
+        _showSessionStartError(id, addRes);
         return;
       }
       ffiModel.pi.currentDisplay = display;

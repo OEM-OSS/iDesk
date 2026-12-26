@@ -15,8 +15,10 @@ class TerminalConnectionManager {
     required String peerId,
     required String? password,
     String loginMethod = '',
+    String? peerScope,
     required bool? isSharedPassword,
     required bool? forceRelay,
+    bool addressBookRelay = false,
     required String? connToken,
   }) {
     final existingFfi = _connections[peerId];
@@ -34,8 +36,10 @@ class TerminalConnectionManager {
       peerId,
       password: password,
       loginMethod: loginMethod,
+      peerScope: peerScope,
       isSharedPassword: isSharedPassword,
       forceRelay: forceRelay,
+      addressBookRelay: addressBookRelay,
       connToken: connToken,
       isTerminal: true,
     );

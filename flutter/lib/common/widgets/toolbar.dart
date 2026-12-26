@@ -17,7 +17,6 @@ import 'package:idesk/utils/multi_window_manager.dart';
 import 'package:get/get.dart';
 
 bool isEditOsPassword = false;
-const String kPeerOptionAllowWaylandKeyboard = 'allow-wayland-keyboard';
 final Set<String> _waylandKeyboardPromptSuppressedConnectionIds = <String>{};
 
 bool isWaylandKeyboardPromptSuppressedForConnection(String connectionId) {
@@ -270,10 +269,10 @@ handleOsPasswordAction(
 }
 
 void showWaylandKeyboardInputWarningDialog(
-    {required String id,
-    required String connectionId,
+    {required SessionID sessionId,
     required FFI ffi,
     required Future<void> Function() onEnable}) {
+  final connectionId = bind.sessionGetConnSessionId(sessionId: sessionId);
   bool remember = false;
   bool consentInProgress = false;
   bool dialogClosed = false;
@@ -298,8 +297,18 @@ void showWaylandKeyboardInputWarningDialog(
       close();
     }
 
+    bool stillConnected() {
+      if (dialogClosed) return false;
+      if (connectionId.isNotEmpty &&
+          bind.sessionGetConnSessionId(sessionId: sessionId) == connectionId) {
+        return true;
+      }
+      closeDialog();
+      return false;
+    }
+
     Future<void> enableAndContinue() async {
-      if (consentInProgress || dialogClosed) {
+      if (consentInProgress || !stillConnected()) {
         return;
       }
       consentInProgress = true;
@@ -314,21 +323,21 @@ void showWaylandKeyboardInputWarningDialog(
         return;
       }
 
+      if (!stillConnected()) return;
       ffi.inputModel.keyboardInputAllowed = true;
       var rememberPersisted = true;
       if (remember) {
         try {
-          await bind.mainSetPeerOption(
-              id: id,
-              key: kPeerOptionAllowWaylandKeyboard,
-              value: bool2option(kPeerOptionAllowWaylandKeyboard, true));
+          rememberPersisted = await bind.sessionSetWaylandKeyboardConsent(
+              sessionId: sessionId, connectionId: connectionId, allowed: true);
         } catch (e) {
           rememberPersisted = false;
           debugPrint('Failed to persist Wayland keyboard input consent: $e');
         }
       }
+      if (!stillConnected()) return;
       // Always suppress prompt for current connection after explicit consent.
-      setWaylandKeyboardPromptSuppressedForConnection(connectionId, true);
+      setWaylandKeyboardPromptSuppressedForConnection(sessionId.toString(), true);
       closeDialog();
       if (remember && !rememberPersisted) {
         // It's a rare edge case that persisting the user's choice fails.
@@ -430,6 +439,12 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   final sessionId = ffi.sessionId;
   final isDefaultConn = ffi.connType == ConnType.defaultConn;
   final isWaylandPeer = pi.platform == kPeerPlatformLinux && pi.isWayland;
+  final connectionId =
+      isWaylandPeer ? bind.sessionGetConnSessionId(sessionId: sessionId) : '';
+  bool isCurrent() =>
+      !isWaylandPeer ||
+      (connectionId.isNotEmpty &&
+          bind.sessionGetConnSessionId(sessionId: sessionId) == connectionId);
 
   // Wipe stale registrations from previous menu builds before re-registering
   // below; runs unconditionally so mid-session enable works without reconnect.
@@ -488,16 +503,17 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
     v.add(TTextMenu(
         child: Text(translate('Send clipboard keystrokes')),
         onPressed: () async {
+          if (!isCurrent()) return;
           Future<void> sendClipboardKeystrokes() async {
             ClipboardData? data = await Clipboard.getData(Clipboard.kTextPlain);
-            if (data != null && data.text != null) {
+            if (data != null && data.text != null && isCurrent()) {
               bind.sessionInputString(
                   sessionId: sessionId, value: data.text ?? "");
             }
           }
 
-          final allowWaylandKeyboard =
-              mainGetPeerBoolOptionSync(id, kPeerOptionAllowWaylandKeyboard);
+          final allowWaylandKeyboard = isWaylandPeer &&
+              bind.sessionGetWaylandKeyboardConsent(sessionId: sessionId);
           if (shouldShowWaylandKeyboardPrompt(
             connectionId: sessionId.toString(),
             isWaylandPeer: isWaylandPeer,
@@ -505,8 +521,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
           )) {
             ffi.inputModel.keyboardInputAllowed = false;
             showWaylandKeyboardInputWarningDialog(
-              id: id,
-              connectionId: sessionId.toString(),
+              sessionId: sessionId,
               ffi: ffi,
               onEnable: sendClipboardKeystrokes,
             );
@@ -518,7 +533,7 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
   }
   if (isDefaultConn &&
       isWaylandPeer &&
-      (mainGetPeerBoolOptionSync(id, kPeerOptionAllowWaylandKeyboard) ||
+      (bind.sessionGetWaylandKeyboardConsent(sessionId: sessionId) ||
           isWaylandKeyboardPromptSuppressedForConnection(
               sessionId.toString()))) {
     v.add(TTextMenu(
@@ -526,21 +541,18 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
         onPressed: () async {
           var persistedCleared = false;
           try {
-            await bind.mainSetPeerOption(
-                id: id,
-                key: kPeerOptionAllowWaylandKeyboard,
-                value: bool2option(kPeerOptionAllowWaylandKeyboard, false));
-            persistedCleared = true;
+            persistedCleared = await bind.sessionSetWaylandKeyboardConsent(
+                sessionId: sessionId, connectionId: connectionId, allowed: false);
           } catch (e) {
             debugPrint(
                 'Failed to clear persisted Wayland keyboard permission: $e');
-          } finally {
-            clearWaylandKeyboardPromptSuppressedForConnection(
-                sessionId.toString());
-            ffi.inputModel.keyboardInputAllowed = false;
-            if (isMobile) {
-              await ffi.invokeMethod("enable_soft_keyboard", false);
-            }
+          }
+          if (!isCurrent()) return;
+          clearWaylandKeyboardPromptSuppressedForConnection(
+              sessionId.toString());
+          ffi.inputModel.keyboardInputAllowed = false;
+          if (isMobile) {
+            await ffi.invokeMethod("enable_soft_keyboard", false);
           }
           showToast(translate(persistedCleared ? 'Successful' : 'Failed'));
         }));

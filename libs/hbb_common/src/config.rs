@@ -12,7 +12,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use rand::Rng;
 use serde as de;
 use serde_derive::{Deserialize, Serialize};
@@ -122,7 +122,7 @@ pub const RENDEZVOUS_SERVERS: &[&str] =
     &[non_empty_or(option_env!("RENDEZVOUS_SERVER"), "snoss.cc")];
 pub const RS_PUB_KEY: &str = non_empty_or(
     option_env!("RS_PUB_KEY"),
-    "2k3fCVYOwc+Xdyejt9rWw4Hs0RsAkmCWHtsURfJlD0c=",
+    "wOLGtHwSpi4OLElR5+CDeXr0ELgHawCUEkiyyCv9HXk=",
 );
 pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://snoss.cc");
 
@@ -569,19 +569,8 @@ impl Config2 {
     }
 
     fn store(&self) {
-        let mut config = self.clone();
         let stored = match try_load_path_for_store::<Self>(Self::file()) {
-            Ok(mut stored) => {
-                if stored.trusted_devices_v2().is_err() {
-                    crate::throttled_log!(
-                        CONFIG_STORE_LOG_INTERVAL,
-                        warn,
-                        "Invalid trusted-device grants field; saving settings without V2 trust credentials"
-                    );
-                    stored.trusted_devices_v2 = None;
-                }
-                stored
-            }
+            Ok(stored) => stored,
             Err(err) => {
                 crate::throttled_log!(
                     CONFIG_STORE_LOG_INTERVAL,
@@ -592,6 +581,19 @@ impl Config2 {
                 return;
             }
         };
+        Config::store_(&self.for_storage(stored), "2");
+    }
+
+    fn for_storage(&self, mut stored: Self) -> Self {
+        let mut config = self.clone();
+        if stored.trusted_devices_v2().is_err() {
+            crate::throttled_log!(
+                CONFIG_STORE_LOG_INTERVAL,
+                warn,
+                "Invalid trusted-device grants field; saving settings without V2 trust credentials"
+            );
+            stored.trusted_devices_v2 = None;
+        }
         // Ordinary settings must not restore grants from a stale snapshot.
         config.trusted_devices_v2 = stored.trusted_devices_v2;
         config.trusted_devices = stored.trusted_devices;
@@ -607,7 +609,58 @@ impl Config2 {
         }
         config.unlock_pin =
             keep_encrypted_storage_if_plaintext_unchanged(&config.unlock_pin, &stored.unlock_pin);
-        Config::store_(&config, "2");
+        config
+    }
+
+    // Keep the existing file intact on a short write or failed flush. Use the
+    // same serializer and file permissions as normal settings writes.
+    fn stage(&mut self, path: &Path) -> Result<StagedConfig> {
+        let stored = try_load_path::<Self>(path.to_owned())
+            .context("Could not read the existing settings")?;
+        // A writable parent directory must not bypass a read-only file.
+        let mut open = fs::OpenOptions::new();
+        open.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            // Replacement also needs delete access. A reader sharing only
+            // reads and writes must fail the probe before the host switches.
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const DELETE: u32 = 0x0001_0000;
+            open.access_mode(GENERIC_WRITE | DELETE);
+        }
+        match open.open(path) {
+            Ok(file) if file.metadata()?.permissions().readonly() => {
+                return Err(anyhow!("Settings are read-only"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("Could not open settings for writing"),
+        }
+        let temporary = StagedConfig(path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())));
+        let config = self.for_storage(stored);
+        store_path(temporary.0.clone(), &config).context("Could not write settings")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&temporary.0)?
+            .sync_all()
+            .context("Could not flush settings")?;
+        self.trusted_devices = config.trusted_devices;
+        self.trusted_devices_v2 = config.trusted_devices_v2;
+        Ok(temporary)
+    }
+
+    // Called with CONFIG2 locked. No server change is visible until the whole
+    // file has been replaced, including to readers watching only the epoch.
+    fn apply(&mut self, mut incoming: Self, path: &Path) -> Result<bool> {
+        if *self == incoming {
+            return Ok(false);
+        }
+        let staged = incoming.stage(path)?;
+        fs::rename(&staged.0, path).context("Could not replace settings")?;
+        note_server_change(&self.options, &incoming.options);
+        *self = incoming;
+        Ok(true)
     }
 
     pub fn get_trusted_devices_v2() -> crate::ResultType<String> {
@@ -680,27 +733,17 @@ impl Config2 {
     }
 
     pub fn set(cfg: Config2) -> bool {
-        let mut lock = CONFIG2.write().unwrap();
-        if *lock == cfg {
-            return false;
-        }
-        note_server_change(&lock.options, &cfg.options);
-        *lock = cfg;
-        lock.store();
-        true
+        Self::set_preserving_keys(cfg, &[]).unwrap_or_else(|err| {
+            log::error!("Could not sync settings: {err:#}");
+            false
+        })
     }
 
     /// Replaces the configuration while keeping each preserved key's stored value or absence.
-    pub fn set_preserving_keys(mut incoming: Self, preserved_keys: &[&str]) -> bool {
+    pub fn set_preserving_keys(mut incoming: Self, preserved_keys: &[&str]) -> Result<bool> {
         let mut current = CONFIG2.write().unwrap();
         current.preserve_keys(&mut incoming.options, preserved_keys);
-        if *current == incoming {
-            return false;
-        }
-        note_server_change(&current.options, &incoming.options);
-        *current = incoming;
-        current.store();
-        true
+        current.apply(incoming, &Self::file())
     }
 
     fn preserve_keys(&self, options: &mut HashMap<String, String>, preserved_keys: &[&str]) {
@@ -711,6 +754,14 @@ impl Config2 {
                 options.remove(key);
             }
         }
+    }
+}
+
+struct StagedConfig(PathBuf);
+
+impl Drop for StagedConfig {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
     }
 }
 
@@ -798,7 +849,7 @@ pub fn store_path<T: serde::Serialize>(path: PathBuf, cfg: T) -> crate::ResultTy
     }
 }
 
-const SERVER_OPTIONS: [&str; 5] = [
+pub const SERVER_OPTIONS: [&str; 5] = [
     "custom-rendezvous-server",
     "api-server",
     "key",
@@ -1449,15 +1500,10 @@ impl Config {
         v.retain(|k, v| is_option_can_save(&OVERWRITE_SETTINGS, k, &DEFAULT_SETTINGS, v));
     }
 
-    pub fn set_options(mut v: HashMap<String, String>) {
-        Self::purify_options(&mut v);
-        let mut config = CONFIG2.write().unwrap();
-        if config.options == v {
-            return;
+    pub fn set_options(v: HashMap<String, String>) {
+        if let Err(err) = Self::set_options_preserving_keys(v, &[]) {
+            log::error!("Could not save settings: {err:#}");
         }
-        note_server_change(&config.options, &v);
-        config.options = v;
-        config.store();
     }
 
     /// Apply only the supplied policy keys. The epoch check and merge must share
@@ -1497,17 +1543,51 @@ impl Config {
 
     /// Replaces the options while keeping each preserved key's stored value or absence.
     pub fn set_options_preserving_keys(
+        options: HashMap<String, String>,
+        preserved_keys: &[&str],
+    ) -> Result<()> {
+        Self::set_options_at_epoch(options, preserved_keys, None)
+    }
+
+    /// Compare the IPC request generation and apply its reply under one lock.
+    pub fn set_options_at_epoch(
         mut options: HashMap<String, String>,
         preserved_keys: &[&str],
-    ) {
+        expected_epoch: Option<u64>,
+    ) -> Result<()> {
         Self::purify_options(&mut options);
         let mut current = CONFIG2.write().unwrap();
-        current.preserve_keys(&mut options, preserved_keys);
-        if current.options != options {
-            note_server_change(&current.options, &options);
-            current.options = options;
-            current.store();
+        if expected_epoch.is_some_and(|epoch| epoch != Self::server_epoch()) {
+            return Err(anyhow!("Server settings changed while reading host options"));
         }
+        current.preserve_keys(&mut options, preserved_keys);
+        if current.options == options {
+            return Ok(());
+        }
+        let incoming = Config2 {
+            options,
+            ..current.clone()
+        };
+        current.apply(incoming, &Config2::file())?;
+        Ok(())
+    }
+
+    /// Check the local user copy before asking a separate host to switch.
+    /// Never install this probe after IPC: credentials may change in between.
+    pub fn check_server_options_store(mut options: HashMap<String, String>) -> Result<()> {
+        Self::purify_options(&mut options);
+        let current = CONFIG2.read().unwrap();
+        if SERVER_OPTIONS
+            .iter()
+            .any(|&k| current.options.get(k) != options.get(k))
+        {
+            let mut incoming = Config2 {
+                options,
+                ..current.clone()
+            };
+            incoming.stage(&Config2::file())?;
+        }
+        Ok(())
     }
 
     pub fn get_option(k: &str) -> String {
@@ -1525,27 +1605,28 @@ impl Config {
     }
 
     pub fn set_option(k: String, v: String) {
-        if !is_option_can_save(&OVERWRITE_SETTINGS, &k, &DEFAULT_SETTINGS, &v) {
-            let mut config = CONFIG2.write().unwrap();
-            if config.options.remove(&k).is_some() {
-                if SERVER_OPTIONS.contains(&k.as_str()) {
-                    SERVER_EPOCH.fetch_add(1, Ordering::AcqRel);
-                }
-                config.store();
-            }
+        let keep =
+            !v.is_empty() && is_option_can_save(&OVERWRITE_SETTINGS, &k, &DEFAULT_SETTINGS, &v);
+        let mut config = CONFIG2.write().unwrap();
+        if config.options.get(&k) == keep.then_some(&v) {
             return;
         }
-        let mut config = CONFIG2.write().unwrap();
-        let v2 = if v.is_empty() { None } else { Some(&v) };
-        if v2 != config.options.get(&k) {
-            if SERVER_OPTIONS.contains(&k.as_str()) {
-                SERVER_EPOCH.fetch_add(1, Ordering::AcqRel);
-            }
-            if v2.is_none() {
-                config.options.remove(&k);
+        let server = SERVER_OPTIONS.contains(&k.as_str());
+        let update = |options: &mut HashMap<String, String>| {
+            if keep {
+                options.insert(k, v);
             } else {
-                config.options.insert(k, v);
+                options.remove(&k);
             }
+        };
+        if server {
+            let mut incoming = config.clone();
+            update(&mut incoming.options);
+            if let Err(err) = config.apply(incoming, &Config2::file()) {
+                log::error!("Could not save server setting: {err:#}");
+            }
+        } else {
+            update(&mut config.options);
             config.store();
         }
     }
@@ -2003,6 +2084,10 @@ impl PeerConfig {
     }
 
     pub fn load_in(id: &str, scope: &PeerScope) -> PeerConfig {
+        Self::read_in(id, scope, true)
+    }
+
+    fn read_in(id: &str, scope: &PeerScope, migrate_credentials: bool) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
         match confy::load_path(scope.path(id)) {
             Ok(config) => {
@@ -2021,7 +2106,7 @@ impl PeerConfig {
                         store = store || store2;
                     }
                 }
-                if store {
+                if migrate_credentials && store {
                     config.store_(id);
                 }
                 // Credentials must not reach general-purpose peer settings or UI data.
@@ -2076,6 +2161,30 @@ impl PeerConfig {
         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
     }
 
+    /// Update only the consent bit on disk, retaining encrypted fields and any
+    /// newer settings. The session cache must not claim a failed write succeeded.
+    pub fn set_wayland_keyboard_consent(
+        &mut self,
+        id: &str,
+        allowed: bool,
+    ) -> crate::ResultType<()> {
+        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        let path = self.scope.path(id);
+        let mut stored: Self = try_load_path(path.clone())?;
+        let update = |config: &mut Self| {
+            let key = keys::OPTION_ALLOW_WAYLAND_KEYBOARD;
+            if allowed {
+                config.options.insert(key.to_owned(), "Y".to_owned());
+            } else {
+                config.options.remove(key);
+            }
+        };
+        update(&mut stored);
+        store_path(path, stored)?;
+        update(self);
+        Ok(())
+    }
+
     pub fn get_trusted_device_v2(id: &str) -> crate::ResultType<String> {
         Self::get_trusted_device_in(id, &PeerScope::current())
     }
@@ -2109,9 +2218,16 @@ impl PeerConfig {
     }
 
     pub fn remove(id: &str) {
-        let path = Self::path(id);
+        Self::remove_in(id, &PeerScope::current());
+    }
+
+    pub fn remove_in(id: &str, scope: &PeerScope) -> bool {
+        let path = scope.path(id);
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        fs::remove_file(path).ok();
+        match fs::remove_file(path) {
+            Ok(()) => true,
+            Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+        }
     }
 
     pub fn path(id: &str) -> PathBuf {
@@ -2255,17 +2371,15 @@ impl PeerConfig {
         }
 
         let scope = PeerScope::current();
+        // Listing must be read-only. A peer can have preferences before the first
+        // connection, and a read error also produces an empty platform.
         let peers: Vec<_> = all[from..to]
             .iter()
             .filter(|(id, _, p)| *p == scope.path(id))
-            .map(|(id, t, p)| {
-                let c = PeerConfig::load_in(id, &scope);
-                if c.info.platform.is_empty() {
-                    fs::remove_file(p).ok();
-                }
-                (id.clone(), t.clone(), c)
+            .filter_map(|(id, t, _)| {
+                let peer = Self::read_in(id, &scope, false);
+                (!peer.info.platform.is_empty()).then(|| (id.clone(), *t, peer))
             })
-            .filter(|p| !p.2.info.platform.is_empty())
             .collect();
         (peers, to)
     }
@@ -2488,6 +2602,8 @@ pub struct LocalConfig {
     size: Size,
     #[serde(default, deserialize_with = "deserialize_vec_string")]
     pub fav: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_server_favorites")]
+    server_favorites: HashMap<String, Vec<String>>,
     #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
     options: HashMap<String, String>,
     // Various data for flutter ui
@@ -2611,17 +2727,52 @@ impl LocalConfig {
         LOCAL_CONFIG.read().unwrap().remote_id.clone()
     }
 
-    pub fn set_fav(fav: Vec<String>) {
-        let mut lock = LOCAL_CONFIG.write().unwrap();
-        if lock.fav == fav {
-            return;
-        }
-        lock.fav = fav;
-        lock.store();
+    // Old unqualified IDs have no reliable owner. Keep them in the old field
+    // for recovery, but only explicit destinations are shared between servers.
+    fn favorites_for(&self, scope: &str) -> Vec<String> {
+        let mut favorites = self.server_favorites.get(scope).cloned().unwrap_or_default();
+        favorites.extend(self.fav.iter().filter(|id| !PeerScope::is_server_id(id)).cloned());
+        favorites
     }
 
-    pub fn get_fav() -> Vec<String> {
-        LOCAL_CONFIG.read().unwrap().fav.clone()
+    fn replace_favorites(&mut self, scope: &str, favorites: Vec<String>) {
+        let (ids, explicit): (Vec<_>, Vec<_>) = favorites
+            .into_iter()
+            .partition(|id| PeerScope::is_server_id(id));
+        self.fav.retain(|id| PeerScope::is_server_id(id));
+        self.fav.extend(explicit);
+        if ids.is_empty() {
+            self.server_favorites.remove(scope);
+        } else {
+            self.server_favorites.insert(scope.to_owned(), ids);
+        }
+    }
+
+    pub fn has_legacy_favorites() -> bool {
+        let local = LOCAL_CONFIG.read().unwrap();
+        local.fav.iter().any(|id| {
+            PeerScope::is_server_id(id)
+                && !local.server_favorites.values().any(|ids| ids.contains(id))
+        })
+    }
+
+    pub fn set_fav(scope: &str, favorites: Vec<String>) -> bool {
+        let mut local = LOCAL_CONFIG.write().unwrap();
+        let mut next = local.clone();
+        next.replace_favorites(scope, favorites);
+        if next.fav == local.fav && next.server_favorites == local.server_favorites {
+            return true;
+        }
+        if let Err(err) = store_path(Config::file_("_local"), &next) {
+            log::error!("Failed to store favorites: {err}");
+            return false;
+        }
+        *local = next;
+        true
+    }
+
+    pub fn get_fav(scope: &str) -> Vec<String> {
+        LOCAL_CONFIG.read().unwrap().favorites_for(scope)
     }
 
     pub fn get_option(k: &str) -> String {
@@ -2914,6 +3065,13 @@ pub struct AbPeer {
         skip_serializing_if = "String::is_empty"
     )]
     pub alias: String,
+    #[serde(
+        default,
+        rename = "forceAlwaysRelay",
+        deserialize_with = "deserialize_string",
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub force_always_relay: String,
     #[serde(default, deserialize_with = "deserialize_vec_string")]
     pub tags: Vec<String>,
 }
@@ -2932,6 +3090,8 @@ pub struct AbEntry {
         skip_serializing_if = "String::is_empty"
     )]
     pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub personal: Option<bool>,
     #[serde(default, deserialize_with = "deserialize_vec_abpeer")]
     pub peers: Vec<AbPeer>,
     #[serde(default, deserialize_with = "deserialize_vec_string")]
@@ -2946,7 +3106,8 @@ pub struct AbEntry {
 
 impl AbEntry {
     pub fn personal(&self) -> bool {
-        self.name == "My address book" || self.name == "Legacy address book"
+        self.personal
+            .unwrap_or_else(|| self.name == "My address book" || self.name == "Legacy address book")
     }
 }
 
@@ -3143,6 +3304,7 @@ deserialize_default!(deserialize_bool, bool);
 deserialize_default!(deserialize_i32, i32);
 deserialize_default!(deserialize_vec_u8, Vec<u8>);
 deserialize_default!(deserialize_vec_string, Vec<String>);
+deserialize_default!(deserialize_server_favorites, HashMap<String, Vec<String>>);
 deserialize_default!(deserialize_vec_i32_string_i32, Vec<(i32, String, i32)>);
 deserialize_default!(deserialize_vec_discoverypeer, Vec<DiscoveryPeer>);
 deserialize_default!(deserialize_vec_abpeer, Vec<AbPeer>);
@@ -3288,6 +3450,7 @@ pub mod keys {
     pub const OPTION_ALLOW_NUMERNIC_ONE_TIME_PASSWORD: &str = "allow-numeric-one-time-password";
     pub const OPTION_DIRECT_SERVER: &str = "direct-server";
     pub const OPTION_ALLOW_WEBSOCKET: &str = "allow-websocket";
+    pub const OPTION_ALLOW_WAYLAND_KEYBOARD: &str = "allow-wayland-keyboard";
     pub const OPTION_WEBSOCKET_PORT: &str = "websocket-port";
     pub const OPTION_TRACKPAD_SPEED: &str = "trackpad-speed";
     pub const OPTION_REGISTER_DEVICE: &str = "register-device";
@@ -3384,6 +3547,40 @@ mod tests {
     }
 
     #[test]
+    fn favorites_keep_unowned_ids_and_share_only_explicit_destinations() {
+        let mut local: LocalConfig = toml::from_str(
+            r#"fav = ["100", "192.0.2.1", "101@a.invalid", "host.invalid:21218"]"#,
+        ).unwrap();
+        let explicit = vec!["192.0.2.1", "101@a.invalid", "host.invalid:21218"];
+        assert_eq!(local.favorites_for("a"), explicit);
+        let mut saved = local.favorites_for("a");
+        saved.push("100".into());
+        saved.push("custom-id".into());
+        local.replace_favorites("a", saved);
+        assert_eq!(local.favorites_for("b"), explicit);
+        local.replace_favorites("b", vec!["100".into(), "192.0.2.1".into()]);
+        let mut reloaded: LocalConfig = toml::from_str(&toml::to_string(&local).unwrap()).unwrap();
+        assert_eq!(reloaded.favorites_for("b"), ["100", "192.0.2.1"]);
+        reloaded.replace_favorites("b", vec!["192.0.2.1".into()]);
+        assert_eq!(reloaded.favorites_for("b"), ["192.0.2.1"]);
+        assert_eq!(reloaded.favorites_for("a"), ["100", "custom-id", "192.0.2.1"]);
+        assert_eq!(reloaded.fav, ["100", "192.0.2.1"]);
+    }
+
+    #[test]
+    fn address_book_cache_keeps_explicit_kind_and_relay_preference() {
+        let legacy: AbEntry = serde_json::from_str(r#"{"name":"My address book"}"#).unwrap();
+        assert!(legacy.personal());
+        let shared: AbEntry = serde_json::from_str(
+            r#"{"name":"My address book","personal":false,"peers":[{"forceAlwaysRelay":"Y"}]}"#,
+        ).unwrap();
+        let stored = serde_json::to_string(&shared).unwrap();
+        let reloaded: AbEntry = serde_json::from_str(&stored).unwrap();
+        assert!(!reloaded.personal());
+        assert_eq!(reloaded.peers[0].force_always_relay, "Y");
+    }
+
+    #[test]
     fn late_peer_write_stays_on_its_original_server() {
         let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
         let id = format!("scope-test-{}", rand::random::<u64>());
@@ -3397,9 +3594,38 @@ mod tests {
         first.store(&id);
         assert_eq!(PeerConfig::load_in(&id, &a).password, first.password);
         assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
-        for scope in [a, b] {
-            fs::remove_file(scope.path(&id)).unwrap();
-        }
+        assert!(PeerConfig::remove_in(&id, &a));
+        assert!(!a.path(&id).exists());
+        assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
+        fs::remove_file(b.path(&id)).unwrap();
+    }
+
+    #[test]
+    fn wayland_consent_follows_the_session_and_only_caches_successful_writes() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = format!("wayland-test-{}", rand::random::<u64>());
+        let a = PeerScope("test-a".into());
+        let b = PeerScope("test-b".into());
+        let mut first = PeerConfig::load_in(&id, &a);
+        let mut second = PeerConfig::load_in(&id, &b);
+        let key = keys::OPTION_ALLOW_WAYLAND_KEYBOARD;
+        PeerConfig::set_trusted_device_in(&id, &a, "token".into(), Default::default()).unwrap();
+        first.set_wayland_keyboard_consent(&id, true).unwrap();
+        assert_eq!(first.options[key], "Y");
+        assert_eq!(PeerConfig::load_in(&id, &a).options[key], "Y");
+        assert!(!PeerConfig::load_in(&id, &b).options.contains_key(key));
+        second.set_wayland_keyboard_consent(&id, true).unwrap();
+        first.set_wayland_keyboard_consent(&id, false).unwrap();
+        assert!(!first.options.contains_key(key));
+        assert!(!PeerConfig::load_in(&id, &a).options.contains_key(key));
+        assert_eq!(PeerConfig::get_trusted_device_in(&id, &a).unwrap(), "token");
+        assert_eq!(PeerConfig::load_in(&id, &b).options[key], "Y");
+        fs::write(b.path(&id), "invalid = [").unwrap();
+        assert!(second.set_wayland_keyboard_consent(&id, false).is_err());
+        assert_eq!(second.options[key], "Y");
+        assert_eq!(fs::read_to_string(b.path(&id)).unwrap(), "invalid = [");
+        fs::remove_file(a.path(&id)).unwrap();
+        fs::remove_file(b.path(&id)).unwrap();
     }
 
     #[test]
@@ -3765,6 +3991,57 @@ mod tests {
             assert_eq!(stored_id, updated_id);
             assert_eq!(Config::get().id, updated_id);
         });
+    }
+
+    #[test]
+    fn server_settings_are_published_only_after_a_successful_replace() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("idesk-settings-{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.toml");
+        let mut current = Config2::default();
+        current
+            .options
+            .insert("api-server".into(), "https://old.invalid".into());
+        let original = current.clone();
+        let mut next = current.clone();
+        next.options
+            .insert("api-server".into(), "https://new.invalid".into());
+        next.trusted_devices_v2 = Some(toml::Value::String("stale".into()));
+
+        // Never turn an unreadable file into an empty set of credentials.
+        let damaged = b"[options";
+        fs::write(&path, damaged).unwrap();
+        assert!(current.apply(next.clone(), &path).is_err());
+        assert_eq!(current, original);
+        assert_eq!(fs::read(&path).unwrap(), damaged.as_slice());
+
+        let mut saved = original.clone();
+        saved.trusted_devices_v2 = Some(toml::Value::String("newer-grant".into()));
+        store_path(path.clone(), &saved).unwrap();
+        let saved_bytes = fs::read(&path).unwrap();
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut read_only = permissions.clone();
+        read_only.set_readonly(true);
+        fs::set_permissions(&path, read_only).unwrap();
+        assert!(!current.apply(original.clone(), &path).unwrap());
+        assert!(current.apply(next.clone(), &path).is_err());
+        fs::set_permissions(&path, permissions).unwrap();
+        assert_eq!(current, original);
+        assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+
+        // Dropping an uncommitted probe must leave no files or visible changes.
+        drop(next.clone().stage(&path).unwrap());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(fs::read(&path).unwrap(), saved_bytes);
+        assert!(current.apply(next.clone(), &path).unwrap());
+        let reloaded = try_load_path::<Config2>(path.clone()).unwrap();
+        assert_eq!(current.options, next.options);
+        assert_eq!(current.trusted_devices_v2, saved.trusted_devices_v2);
+        assert_eq!(reloaded.options, next.options);
+        assert_eq!(reloaded.trusted_devices_v2, saved.trusted_devices_v2);
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
     }
 
     #[test]

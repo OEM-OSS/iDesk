@@ -5397,39 +5397,17 @@ async fn hc_connection_(
 }
 
 pub mod peer_online {
+    use crate::ui_interface::{account_destination, checked_peer_scope};
     use hbb_common::{
         anyhow::bail,
         config::{Config, CONNECT_TIMEOUT, READ_TIMEOUT},
         log,
         rendezvous_proto::*,
-        sleep,
         socket_client::connect_tcp,
         ResultType, Stream,
     };
 
-    pub async fn query_online_states<F: FnOnce(Vec<String>, Vec<String>)>(ids: Vec<String>, f: F) {
-        let test = false;
-        if test {
-            sleep(1.5).await;
-            let mut onlines = ids;
-            let offlines = onlines.drain((onlines.len() / 2)..).collect();
-            f(onlines, offlines)
-        } else {
-            let query_timeout = std::time::Duration::from_millis(3_000);
-            match query_online_states_(&ids, query_timeout).await {
-                Ok((onlines, offlines)) => {
-                    f(onlines, offlines);
-                }
-                Err(e) => {
-                    log::debug!("query onlines, {}", &e);
-                }
-            }
-        }
-    }
-
-    async fn create_online_stream() -> ResultType<Stream> {
-        let (rendezvous_server, _servers, _contained) =
-            crate::get_rendezvous_server(READ_TIMEOUT).await;
+    async fn create_online_stream(rendezvous_server: &str) -> ResultType<Stream> {
         let tmp: Vec<&str> = rendezvous_server.split(":").collect();
         if tmp.len() != 2 {
             bail!("Invalid server address: {}", rendezvous_server);
@@ -5442,33 +5420,47 @@ pub mod peer_online {
         connect_tcp(online_server, CONNECT_TIMEOUT).await
     }
 
-    async fn query_online_states_(
-        ids: &Vec<String>,
-        timeout: std::time::Duration,
+    pub async fn query_online_states(
+        ids: &[String],
+        peer_scope: &str,
     ) -> ResultType<(Vec<String>, Vec<String>)> {
-        let mut msg_out = RendezvousMessage::new();
-        msg_out.set_online_request(OnlineRequest {
-            id: Config::get_id(),
-            peers: ids.clone(),
-            ..Default::default()
-        });
-
-        let mut socket = match create_online_stream().await {
+        if checked_peer_scope(peer_scope).is_none() {
+            bail!("Stale online query");
+        }
+        // Desktop IPC may already point at another server while the UI still
+        // has the old options. Never send the queued IDs to that destination.
+        let (server, _, _) = crate::get_rendezvous_server(READ_TIMEOUT).await;
+        if !server.eq_ignore_ascii_case(&account_destination().1)
+            || checked_peer_scope(peer_scope).is_none()
+        {
+            bail!("Online query destination changed");
+        }
+        let mut socket = match create_online_stream(&server).await {
             Ok(s) => s,
             Err(e) => {
                 log::debug!("Failed to create peers online stream, {e}");
-                return Ok((vec![], ids.clone()));
+                return Ok((vec![], ids.to_vec()));
             }
         };
+        let mut msg_out = RendezvousMessage::new();
+        msg_out.set_online_request(OnlineRequest {
+            id: Config::get_id(),
+            peers: ids.to_vec(),
+            ..Default::default()
+        });
+        if checked_peer_scope(peer_scope).is_none() {
+            bail!("Stale online query");
+        }
         // TODO: Use long connections to avoid socket creation
         // If we use a Arc<Mutex<Option<FramedStream>>> to hold and reuse the previous socket,
         // we may face the following error:
         // An established connection was aborted by the software in your host machine. (os error 10053)
         if let Err(e) = socket.send(&msg_out).await {
             log::debug!("Failed to send peers online states query, {e}");
-            return Ok((vec![], ids.clone()));
+            return Ok((vec![], ids.to_vec()));
         }
         // Retry for 2 times to get the online response
+        let timeout = std::time::Duration::from_millis(3_000);
         for _ in 0..2 {
             if let Some(msg_in) =
                 crate::get_next_nonkeyexchange_msg(&mut socket, Some(timeout.as_millis() as _))

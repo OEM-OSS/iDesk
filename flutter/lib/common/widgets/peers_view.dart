@@ -97,6 +97,7 @@ class _PeersViewState extends State<_PeersView>
   });
   final space = (isDesktop || isWebDesktop) ? 12.0 : 8.0;
   final _curPeers = <String>{};
+  PeerAction? _querySource;
   var _lastChangeTime = DateTime.now();
   var _lastQueryPeers = <String>{};
   var _lastQueryTime = DateTime.now();
@@ -182,10 +183,18 @@ class _PeersViewState extends State<_PeersView>
     // We should avoid too many rebuilds. MacOS(m1, 14.6.1) on Flutter 3.19.6.
     // Continuous rebuilds of `ChangeNotifierProvider` will cause memory leak.
     // Simple demo can reproduce this issue.
+    final source = context.select<PeerTabModel, PeerAction>((model) => model.view);
+    if (!identical(_querySource, source)) {
+      _querySource = source;
+      _curPeers.clear();
+      _lastQueryPeers.clear();
+      _queryCount = 0;
+    }
     return ChangeNotifierProvider<Peers>.value(
       value: widget.peers,
       child: Consumer<Peers>(builder: (context, peers, child) {
         if (peers.peers.isEmpty) {
+          _curPeers.clear();
           gFFI.peerTabModel.setCurrentTabCachedPeers([]);
           return Center(
             child: Column(
@@ -198,7 +207,11 @@ class _PeersViewState extends State<_PeersView>
                 ).paddingOnly(bottom: 10),
                 Text(
                   translate(
-                    _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
+                    !isWeb &&
+                            widget.peers.loadEvent == LoadEvent.favorite &&
+                            bind.mainGetLocalOption(key: 'has-legacy-favorites') == 'Y'
+                        ? 'legacy_favorites_tip'
+                        : _emptyMessages[widget.peers.loadEvent] ?? 'Empty',
                   ),
                   textAlign: TextAlign.center,
                   style: TextStyle(
@@ -209,13 +222,14 @@ class _PeersViewState extends State<_PeersView>
             ),
           );
         } else {
-          return _buildPeersView(peers);
+          return _buildPeersView(peers, source);
         }
       }),
     );
   }
 
-  onVisibilityChanged(VisibilityInfo info) {
+  void _onVisibilityChanged(VisibilityInfo info, PeerAction source) {
+    if (!mounted || !identical(_querySource, source)) return;
     final peerId = _peerId((info.key as ValueKey).value);
     if (info.visibleFraction > 0.00001) {
       _curPeers.add(peerId);
@@ -228,19 +242,20 @@ class _PeersViewState extends State<_PeersView>
   String _cardId(String id) => widget.peers.name + id;
   String _peerId(String cardId) => cardId.replaceAll(widget.peers.name, '');
 
-  Widget _buildPeersView(Peers peers) {
+  Widget _buildPeersView(Peers peers, PeerAction source) {
     final updateEvent = peers.event;
     final body = ObxValue<RxList>((filters) {
       return FutureBuilder<List<Peer>>(
+        key: ObjectKey(source),
         builder: (context, snapshot) {
-          if (snapshot.hasData) {
+          if (snapshot.hasData && identical(_querySource, source)) {
             var peers = snapshot.data!;
             if (peers.length > 1000) peers = peers.sublist(0, 1000);
             gFFI.peerTabModel.setCurrentTabCachedPeers(peers);
             buildOnePeer(Peer peer, bool isPortrait) {
               final visibilityChild = VisibilityDetector(
                 key: ValueKey(_cardId(peer.id)),
-                onVisibilityChanged: onVisibilityChanged,
+                onVisibilityChanged: (info) => _onVisibilityChanged(info, source),
                 child: widget.peerCardBuilder(peer),
               );
               // `Provider.of<PeerTabModel>(context)` will causes infinete loop.
@@ -332,8 +347,7 @@ class _PeersViewState extends State<_PeersView>
           final skipIfNotActive = skipIfIsWeb || skipIfMobile || !_isActive;
           if (!skipIfNotActive && (_queryCount < _maxQueryCount || !p)) {
             if (now.difference(_lastQueryTime) >= _queryInterval) {
-              if (_curPeers.isNotEmpty) {
-                bind.queryOnlines(ids: _curPeers.toList(growable: false));
+              if (_sendOnlineQuery()) {
                 _lastQueryTime = DateTime.now();
                 _queryCount += 1;
               }
@@ -345,9 +359,16 @@ class _PeersViewState extends State<_PeersView>
     }();
   }
 
+  bool _sendOnlineQuery() {
+    final source = _querySource;
+    if (_curPeers.isEmpty || source == null || !source.active) return false;
+    bind.queryOnlines(
+        ids: _curPeers.toList(growable: false), peerScope: source.peerScope);
+    return true;
+  }
+
   _queryOnlines(bool isLoadEvent) {
-    if (_curPeers.isNotEmpty) {
-      bind.queryOnlines(ids: _curPeers.toList(growable: false));
+    if (_sendOnlineQuery()) {
       _queryCount = 0;
     }
     _lastQueryPeers = {..._curPeers};

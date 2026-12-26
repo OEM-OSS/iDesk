@@ -39,7 +39,8 @@ class Peer {
         platform = json['platform'] ?? '',
         alias = json['alias'] ?? '',
         tags = json['tags'] ?? [],
-        forceAlwaysRelay = json['forceAlwaysRelay'] == 'true',
+        forceAlwaysRelay = json['forceAlwaysRelay'] == 'true' ||
+            json['forceAlwaysRelay'] == true,
         rdpPort = json['rdpPort'] ?? '',
         rdpUsername = json['rdpUsername'] ?? '',
         loginName = json['loginName'] ?? '',
@@ -76,6 +77,9 @@ class Peer {
       "alias": alias,
       "tags": tags,
     };
+    if (forceAlwaysRelay) {
+      res['forceAlwaysRelay'] = 'true';
+    }
     if (includingHash) {
       res['hash'] = hash;
     }
@@ -171,6 +175,13 @@ enum UpdateEvent { online, load }
 
 typedef GetInitPeers = RxList<Peer> Function();
 
+// Only the legacy browser bridge delivers unscoped online events.
+bool onlineEventMatches(Map<String, dynamic> evt, {String? expectedScope}) {
+  if (kIsWeb) return true;
+  final scope = expectedScope ?? bind.mainGetLocalOption(key: 'peer-scope');
+  return scope.isNotEmpty && evt['peer_scope'] == scope;
+}
+
 class Peers extends ChangeNotifier {
   final String name;
   final String loadEvent;
@@ -217,6 +228,7 @@ class Peers extends ChangeNotifier {
   }
 
   void _updateOnlineState(Map<String, dynamic> evt) {
+    if (!onlineEventMatches(evt)) return;
     int changedCount = 0;
     evt['onlines'].split(',').forEach((online) {
       for (var i = 0; i < peers.length; i++) {

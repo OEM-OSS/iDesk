@@ -1961,6 +1961,7 @@ void editAbTagDialog(
 }
 
 void editAbPeerNoteDialog(String id) {
+  final action = gFFI.peerTabModel.view;
   var isInProgress = false;
   final currentNote = gFFI.abModel.getPeerNote(id);
   var controller = TextEditingController(text: currentNote);
@@ -1970,7 +1971,9 @@ void editAbPeerNoteDialog(String id) {
       setState(() {
         isInProgress = true;
       });
-      await gFFI.abModel.changeNote(id: id, note: controller.text);
+      if (action.active) {
+        await gFFI.abModel.changeNote(id: id, note: controller.text);
+      }
       close();
     }
 
@@ -2324,7 +2327,12 @@ void showWindowsSessionsDialog(
 void addPeersToAbDialog(
   List<Peer> peers,
 ) async {
-  Future<bool> addTo(String abname) async {
+  final action = gFFI.peerTabModel.view;
+  final books = Map.of(gFFI.abModel.addressbooks);
+  Future<bool> addTo(String key) async {
+    if (!action.active || !identical(books[key], gFFI.abModel.addressbooks[key])) {
+      return false;
+    }
     final mapList = peers.map((e) {
       var json = e.toJson();
       // remove password when add to another address book to avoid re-share
@@ -2332,7 +2340,7 @@ void addPeersToAbDialog(
       json.remove('hash');
       return json;
     }).toList();
-    final errMsg = await gFFI.abModel.addPeersTo(mapList, abname);
+    final errMsg = await gFFI.abModel.addPeersTo(mapList, key);
     if (errMsg == null) {
       showToast(translate('Successful'));
       return true;
@@ -2345,34 +2353,38 @@ void addPeersToAbDialog(
   // if only one address book and it is personal, add to it directly
   if (gFFI.abModel.addressbooks.length == 1 &&
       gFFI.abModel.current.isPersonal()) {
-    await addTo(gFFI.abModel.currentName.value);
+    await addTo(gFFI.abModel.currentKey);
     return;
   }
 
   RxBool isInProgress = false.obs;
-  final names = gFFI.abModel.addressBooksCanWrite();
-  RxString currentName = gFFI.abModel.currentName.value.obs;
+  final keys = gFFI.abModel.addressBooksCanWrite();
+  RxString currentKey = gFFI.abModel.currentKey.obs;
   TextEditingController controller = TextEditingController();
   if (gFFI.peerTabModel.currentTab == PeerTabIndex.ab.index) {
-    names.remove(currentName.value);
+    keys.remove(currentKey.value);
   }
-  if (names.isEmpty) {
+  if (keys.isEmpty) {
     debugPrint('no address book to add peers to, should not happen');
     return;
   }
-  if (!names.contains(currentName.value)) {
-    currentName.value = names[0];
+  if (!keys.contains(currentKey.value)) {
+    currentKey.value = keys[0];
   }
   gFFI.dialogManager.show((setState, close, context) {
     submit() async {
-      if (controller.text != gFFI.abModel.translatedName(currentName.value)) {
+      if (!action.active) {
+        close();
+        return;
+      }
+      if (controller.text != gFFI.abModel.translatedName(currentKey.value)) {
         BotToast.showText(
             text: 'illegal address book name: ${controller.text}',
             contentColor: Colors.red);
         return;
       }
       isInProgress.value = true;
-      if (await addTo(currentName.value)) {
+      if (await addTo(currentKey.value)) {
         close();
       }
       isInProgress.value = false;
@@ -2395,13 +2407,13 @@ void addPeersToAbDialog(
             children: [
               // https://github.com/flutter/flutter/issues/145081
               DropdownMenu(
-                initialSelection: currentName.value,
+                initialSelection: currentKey.value,
                 onSelected: (value) {
                   if (value != null) {
-                    currentName.value = value;
+                    currentKey.value = value;
                   }
                 },
-                dropdownMenuEntries: names
+                dropdownMenuEntries: keys
                     .map((e) => DropdownMenuEntry(
                         value: e, label: gFFI.abModel.translatedName(e)))
                     .toList(),
@@ -2433,7 +2445,8 @@ void addPeersToAbDialog(
   });
 }
 
-void setSharedAbPasswordDialog(String abName, Peer peer) {
+void setSharedAbPasswordDialog(String bookKey, Peer peer) {
+  final action = gFFI.peerTabModel.view;
   TextEditingController controller = TextEditingController(text: '');
   RxBool isInProgress = false.obs;
   RxBool isInputEmpty = true.obs;
@@ -2443,9 +2456,13 @@ void setSharedAbPasswordDialog(String abName, Peer peer) {
   });
   gFFI.dialogManager.show((setState, close, context) {
     change(String password) async {
+      if (!action.active) {
+        close();
+        return;
+      }
       isInProgress.value = true;
       bool res =
-          await gFFI.abModel.changeSharedPassword(abName, peer.id, password);
+          await gFFI.abModel.changeSharedPassword(bookKey, peer.id, password);
       isInProgress.value = false;
       if (res) {
         showToast(translate('Successful'));

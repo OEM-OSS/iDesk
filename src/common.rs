@@ -1237,11 +1237,7 @@ pub(crate) fn set_server_config(server: crate::custom_server::CustomServer) -> R
     {
         let mut options = Config::get_options();
         replace_server_options(&mut options, server);
-        crate::trusted_devices::config::set_options(options)?;
-        crate::ui_interface::reconcile_account();
-        #[cfg(target_os = "android")]
-        crate::rendezvous_mediator::RendezvousMediator::restart();
-        test_rendezvous_server();
+        crate::ui_interface::try_set_options(options)?;
     }
     Ok(())
 }
@@ -1344,6 +1340,9 @@ pub fn get_local_option(key: &str) -> String {
     match key {
         "account-scope" => return crate::ui_interface::account_scope(),
         "peer-scope" => return crate::ui_interface::peer_context(),
+        "has-legacy-favorites" => {
+            return String::from(if LocalConfig::has_legacy_favorites() { "Y" } else { "" });
+        }
         "access_token" | "user_info" => {
             return LocalConfig::account_option(&crate::ui_interface::account_scope(), key);
         }

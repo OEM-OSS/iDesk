@@ -67,16 +67,20 @@ class TerminalPage extends StatefulWidget {
   const TerminalPage({
     Key? key,
     required this.id,
+    required this.peerScope,
     required this.password,
     required this.isSharedPassword,
     this.forceRelay,
+    this.addressBookRelay = false,
     this.connToken,
     this.loginMethod = '',
   }) : super(key: key);
   final String id;
+  final String peerScope;
   final String loginMethod;
   final String? password;
   final bool? forceRelay;
+  final bool addressBookRelay;
   final bool? isSharedPassword;
   final String? connToken;
   final terminalId = 0;
@@ -147,6 +151,8 @@ class _TerminalPageState extends State<TerminalPage>
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+      peerScope: widget.peerScope,
+      addressBookRelay: widget.addressBookRelay,
       connToken: widget.connToken,
     );
 

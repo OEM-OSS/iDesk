@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Aktibatuta"),
         ("Off", "Desaktibatuta"),
         ("api_server_connection_tip", "Zure zerbitzari pertsonalizatuak zifratu gabeko HTTP erabiltzen du. Jarri harremanetan administratzailearekin HTTPS gaitzeko."),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "API zerbitzaria hutsik badago, zure zerbitzari pertsonalizatuak HTTP erabiltzen du lehenespenez. Jarri harremanetan administratzailearekin HTTPS gaitzeko."),
         ("iDesk storage", "iDesk biltegiratzea"),
         ("Other folders", "Beste karpeta batzuk"),

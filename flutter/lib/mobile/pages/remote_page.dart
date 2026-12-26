@@ -71,17 +71,21 @@ class RemotePage extends StatefulWidget {
   RemotePage(
       {Key? key,
       required this.id,
+      required this.peerScope,
       this.loginMethod = '',
       this.password,
       this.isSharedPassword,
-      this.forceRelay})
+      this.forceRelay,
+      this.addressBookRelay = false})
       : super(key: key);
 
   final String id;
+  final String peerScope;
   final String loginMethod;
   final String? password;
   final bool? isSharedPassword;
   final bool? forceRelay;
+  final bool addressBookRelay;
 
   @override
   State<RemotePage> createState() => _RemotePageState(id);
@@ -129,6 +133,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       password: widget.password,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+      peerScope: widget.peerScope,
+      addressBookRelay: widget.addressBookRelay,
     );
     WidgetsBinding.instance.addPostFrameCallback((_) {
       SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual, overlays: []);
@@ -250,7 +256,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     _waylandKeyboardGateInitialized = true;
 
     final allowWaylandKeyboard =
-        mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
+        bind.sessionGetWaylandKeyboardConsent(sessionId: sessionId);
     if (!shouldShowWaylandKeyboardPrompt(
       connectionId: sessionId.toString(),
       isWaylandPeer: _shouldGateKeyboardForWayland(),
@@ -440,17 +446,17 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   }
 
   void openKeyboard() {
-    final allowWaylandKeyboard =
-        mainGetPeerBoolOptionSync(widget.id, kPeerOptionAllowWaylandKeyboard);
+    final isWaylandPeer = _shouldGateKeyboardForWayland();
+    final allowWaylandKeyboard = isWaylandPeer &&
+        bind.sessionGetWaylandKeyboardConsent(sessionId: sessionId);
     if (shouldShowWaylandKeyboardPrompt(
       connectionId: sessionId.toString(),
-      isWaylandPeer: _shouldGateKeyboardForWayland(),
+      isWaylandPeer: isWaylandPeer,
       allowWaylandKeyboardRemembered: allowWaylandKeyboard,
     )) {
       inputModel.keyboardInputAllowed = false;
       showWaylandKeyboardInputWarningDialog(
-        id: widget.id,
-        connectionId: sessionId.toString(),
+        sessionId: sessionId,
         ffi: gFFI,
         onEnable: () async {
           _openKeyboardUnlocked();

@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Activat"),
         ("Off", "Dezactivat"),
         ("api_server_connection_tip", "Serverul tău personalizat folosește HTTP necriptat. Contactează administratorul pentru a activa HTTPS."),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Dacă Server API este gol, serverul tău personalizat folosește implicit HTTP. Contactează administratorul pentru a activa HTTPS."),
         ("iDesk storage", "Stocare iDesk"),
         ("Other folders", "Alte foldere"),

@@ -18,6 +18,60 @@ enum PeerTabIndex {
   group,
 }
 
+// A dialog or a pending list filter may outlive its tab, book, login or server.
+// Keep the original view even if a switch later returns to the same ID.
+class PeerAction {
+  final PeerTabModel _model;
+  final String peerScope =
+      isWeb ? 'web' : bind.mainGetLocalOption(key: 'peer-scope');
+  final String _token = bind.mainGetLocalOption(key: 'access_token');
+
+  PeerAction._(this._model);
+
+  bool get active =>
+      identical(this, _model._view) && peerScope.isNotEmpty && _sameSession;
+
+  bool get _sameSession =>
+      (isWeb || peerScope == bind.mainGetLocalOption(key: 'peer-scope')) &&
+      _token == bind.mainGetLocalOption(key: 'access_token');
+
+  Future<bool> removeRecent(String id) async {
+    if (!active) return false;
+    final removed = await bind.mainRemovePeer(id: id, peerScope: peerScope);
+    return removed && active;
+  }
+
+  Future<bool> updateFavorites(Iterable<String> ids, {required bool add}) async {
+    if (!active) return false;
+    final favs = (await bind.mainGetFav()).toSet();
+    if (!active) return false;
+    if (add) {
+      favs.addAll(ids);
+    } else {
+      favs.removeAll(ids);
+    }
+    final saved =
+        await bind.mainStoreFav(favs: favs.toList(), peerScope: peerScope);
+    return saved && active;
+  }
+}
+
+class PeerSelection {
+  final PeerAction action;
+  final List<String> ids;
+  final int _revision;
+
+  PeerSelection._(PeerTabModel model)
+      : action = model.view,
+        ids = model.selectedPeers.map((p) => p.id).toList(growable: false),
+        _revision = model._selectionRevision;
+
+  bool get active =>
+      ids.isNotEmpty &&
+      _revision == action._model._selectionRevision &&
+      action.active;
+}
+
 class PeerTabModel with ChangeNotifier {
   WeakReference<FFI> parent;
   int get currentTab => _currentTab;
@@ -58,6 +112,10 @@ class PeerTabModel with ChangeNotifier {
       orders.where((e) => isVisibleEnabled[e]).toList();
   List<Peer> _selectedPeers = List.empty(growable: true);
   List<Peer> get selectedPeers => _selectedPeers;
+  PeerAction? _view;
+  PeerAction get view => _view ??= PeerAction._(this);
+  int _selectionRevision = 0;
+  PeerSelection get selection => PeerSelection._(this);
   bool _multiSelectionMode = false;
   bool get multiSelectionMode => _multiSelectionMode;
   List<Peer> _currentTabCachedPeers = List.empty(growable: true);
@@ -120,8 +178,20 @@ class PeerTabModel with ChangeNotifier {
   setCurrentTab(int index) {
     if (_currentTab != index) {
       _currentTab = index;
-      notifyListeners();
+      resetPeerView();
     }
+  }
+
+  // Native startup can confirm a scope without a server change. Likewise a
+  // fresh login may replace the token without changing the displayed name.
+  void refreshPeerContext() {
+    if (_view?._sameSession == false) resetPeerView();
+  }
+
+  void resetPeerView() {
+    _view = null;
+    _currentTabCachedPeers = [];
+    setMultiSelectionMode(false);
   }
 
   String tabTooltip(int index) {
@@ -139,6 +209,8 @@ class PeerTabModel with ChangeNotifier {
   }
 
   setMultiSelectionMode(bool mode) {
+    if (mode && !view.active) return;
+    _selectionRevision++;
     _multiSelectionMode = mode;
     if (!mode) {
       _selectedPeers.clear();
@@ -148,6 +220,7 @@ class PeerTabModel with ChangeNotifier {
   }
 
   select(Peer peer) {
+    if (!view.active || !_currentTabCachedPeers.contains(peer)) return;
     if (!_multiSelectionMode) {
       // https://github.com/flutter/flutter/issues/101275#issuecomment-1604541700
       // After onTap, the shift key should be pressed for a while when not in multiselection mode,
@@ -155,6 +228,7 @@ class PeerTabModel with ChangeNotifier {
       if (isDesktop || isWebDesktop) return;
       _multiSelectionMode = true;
     }
+    _selectionRevision++;
     final cached = _currentTabCachedPeers.map((e) => e.id).toList();
     int thisIndex = cached.indexOf(peer.id);
     int lastIndex = cached.indexOf(_lastId);
@@ -188,7 +262,9 @@ class PeerTabModel with ChangeNotifier {
   // So, we need to reduce the calls to "notifyListeners()" only when necessary.
   // A better way is to use a new model.
   setCurrentTabCachedPeers(List<Peer> peers) {
+    final source = view;
     Future.delayed(Duration.zero, () {
+      if (!identical(source, _view)) return;
       final isPreEmpty = _currentTabCachedPeers.isEmpty;
       _currentTabCachedPeers = peers;
       final isNowEmpty = _currentTabCachedPeers.isEmpty;
@@ -199,6 +275,8 @@ class PeerTabModel with ChangeNotifier {
   }
 
   selectAll() {
+    if (!_multiSelectionMode || !view.active) return;
+    _selectionRevision++;
     _selectedPeers = _currentTabCachedPeers.toList();
     notifyListeners();
   }
@@ -220,6 +298,7 @@ class PeerTabModel with ChangeNotifier {
     if (index >= 0 && index < maxTabCount) {
       if (_isVisible[index] != visible) {
         _isVisible[index] = visible;
+        final previous = _currentTab;
         if (index == _currentTab && !visible) {
           _trySetCurrentTabToFirstVisibleEnabled();
         } else if (visible && visibleEnabledOrderedIndexs.length == 1) {
@@ -229,7 +308,11 @@ class PeerTabModel with ChangeNotifier {
           bind.setLocalFlutterOption(
               k: kOptionPeerTabVisible, v: jsonEncode(_isVisible));
         } catch (_) {}
-        notifyListeners();
+        if (previous != _currentTab) {
+          resetPeerView();
+        } else {
+          notifyListeners();
+        }
       }
     }
   }

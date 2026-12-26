@@ -72,10 +72,12 @@ mod tests {
                 false,
                 String::new(),
                 false,
+                false,
                 String::new(),
                 false,
                 None,
                 method.to_owned(),
+                None,
             );
             let monitor_session_id = uuid::Uuid::new_v4();
             let monitor_result = crate::flutter_ffi::session_add_existed_sync(
@@ -83,6 +85,7 @@ mod tests {
                 monitor_session_id,
                 vec![0],
                 false,
+                None,
             );
             let methods = [session_id, monitor_session_id].map(|id| {
                 crate::flutter_ffi::session_get_common_sync(

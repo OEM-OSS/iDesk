@@ -460,18 +460,22 @@ class SessionList: Reactor.Component {
             }
             createNewConnect(id, "rdp");
         } else if (action == "add-fav") {
+            var context = handler.get_local_option("peer-scope");
             var favs = handler.get_fav();
             if (favs.indexOf(id) < 0) {
                 favs = [id].concat(favs);
-                handler.store_fav(favs);
+                handler.store_fav(favs, context);
             }
             app.multipleSessions.update();
             app.update();
         } else if (action == "remove-fav") {
+            var context = handler.get_local_option("peer-scope");
             var favs = handler.get_fav();
             var i = favs.indexOf(id);
-            favs.splice(i, 1);
-            handler.store_fav(favs);
+            if (i >= 0) {
+                favs.splice(i, 1);
+                handler.store_fav(favs, context);
+            }
             app.multipleSessions.update();
         } else if (action == "tunnel") {
             createNewConnect(id, "port-forward");
@@ -530,6 +534,9 @@ class Favorites: Reactor.Component {
         var sessions = handler.get_fav().map(function(f) {
             return handler.get_peer(f);
         });
+        if (!sessions.length && handler.get_local_option("has-legacy-favorites") == "Y") {
+            return <div>{translate("legacy_favorites_tip")}</div>;
+        }
         return <SessionList sessions={sessions} type="fav" />;
     }
 }

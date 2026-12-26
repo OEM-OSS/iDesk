@@ -1,6 +1,8 @@
 use super::policy;
 pub(crate) use super::policy::uses_windows_host_profile;
-pub use super::policy::{changes_authentication, update_options};
+pub use super::policy::{changes_authentication, update_ipc_options};
+#[cfg(test)]
+pub use super::policy::update_options;
 use base::config::keys;
 use hbb_common::{
     anyhow::{anyhow, Context},
@@ -60,11 +62,12 @@ pub fn sync_client_config(value: Config, options: Config2) -> ResultType<()> {
 
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos", test))]
 fn sync_options(options: Config2) -> ResultType<()> {
-    if uses_windows_host_profile() {
-        Config2::set_preserving_keys(options.clone(), keys::IPC_PRESERVED_KEYS);
+    let preserved_keys = if uses_windows_host_profile() {
+        keys::IPC_PRESERVED_KEYS
     } else {
-        Config2::set(options.clone());
-    }
+        &[]
+    };
+    Config2::set_preserving_keys(options.clone(), preserved_keys)?;
     snapshot()?;
     // Explicit configuration sync carries the source's grants and removals.
     options.sync_trusted_devices()
@@ -242,9 +245,21 @@ pub(super) fn change<T>(affected: bool, apply: impl FnOnce() -> ResultType<T>) -
 }
 
 pub fn set_options(options: HashMap<String, String>) -> ResultType<()> {
+    store_ipc_options(options, true)
+}
+
+pub(crate) fn store_ipc_options(
+    options: HashMap<String, String>,
+    server_update: bool,
+) -> ResultType<()> {
+    let mut preserved = keys::IPC_PRESERVED_KEYS.to_vec();
+    if !server_update {
+        // Preserve under CONFIG2's write lock even if the server changed
+        // between the IPC validation and the blocking authentication update.
+        preserved.extend(config::SERVER_OPTIONS);
+    }
     policy::change_options(effective_options(options.clone()), || {
-        Config::set_options_preserving_keys(options, keys::IPC_PRESERVED_KEYS);
-        Ok(())
+        Config::set_options_preserving_keys(options, &preserved)
     })
 }
 
@@ -287,10 +302,7 @@ pub fn set_config(value: Config) -> ResultType<bool> {
 
 pub fn set_config2(value: Config2) -> ResultType<bool> {
     policy::change_options(effective_options(value.options.clone()), || {
-        Ok(Config2::set_preserving_keys(
-            value,
-            keys::IPC_PRESERVED_KEYS,
-        ))
+        Config2::set_preserving_keys(value, keys::IPC_PRESERVED_KEYS)
     })
 }
 

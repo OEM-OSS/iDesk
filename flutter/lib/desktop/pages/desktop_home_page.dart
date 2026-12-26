@@ -793,13 +793,16 @@ class _DesktopHomePageState extends State<DesktopHomePage>
       } else if (call.method == kWindowConnect) {
         await connectMainDesktop(
           call.arguments['id'],
+          peerScope: call.arguments['peerScope'] ?? '',
           isFileTransfer: call.arguments['isFileTransfer'],
           isViewCamera: call.arguments['isViewCamera'],
           isTerminal: call.arguments['isTerminal'],
           isTcpTunneling: call.arguments['isTcpTunneling'],
           isRDP: call.arguments['isRDP'],
           password: call.arguments['password'],
+          isSharedPassword: call.arguments['isSharedPassword'],
           forceRelay: call.arguments['forceRelay'],
+          addressBookRelay: call.arguments['addressBookRelay'] == true,
           connToken: call.arguments['connToken'],
           loginMethod: call.arguments['loginMethod'] ?? '',
         );

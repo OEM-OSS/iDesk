@@ -449,7 +449,7 @@ impl UI {
         Value::from_iter(get_fav())
     }
 
-    fn store_fav(&self, fav: Value) {
+    fn store_fav(&self, fav: Value, context: String) {
         let mut tmp = vec![];
         fav.values().for_each(|v| {
             if let Some(v) = v.as_string() {
@@ -458,7 +458,7 @@ impl UI {
                 }
             }
         });
-        store_fav(tmp);
+        store_fav(tmp, &context);
     }
 
     fn get_recent_sessions(&mut self) -> Value {
@@ -730,7 +730,7 @@ impl sciter::EventHandler for UI {
         fn get_recent_sessions();
         fn get_peer(String);
         fn get_fav();
-        fn store_fav(Value);
+        fn store_fav(Value, String);
         fn recent_sessions_updated();
         fn get_icon();
         fn install_me(String, String);

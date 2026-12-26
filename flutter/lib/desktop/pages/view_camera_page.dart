@@ -38,11 +38,13 @@ class ViewCameraPage extends StatefulWidget {
     this.tabWindowId,
     this.password,
     this.loginMethod = '',
+    this.peerScope,
     this.display,
     this.displays,
     this.tabController,
     this.connToken,
     this.forceRelay,
+    this.addressBookRelay = false,
     this.isSharedPassword,
   }) : super(key: key) {
     initSharedStates(id);
@@ -55,8 +57,10 @@ class ViewCameraPage extends StatefulWidget {
   final List<int>? displays;
   final String? password;
   final String loginMethod;
+  final String? peerScope;
   final ToolbarState toolbarState;
   final bool? forceRelay;
+  final bool addressBookRelay;
   final bool? isSharedPassword;
   final String? connToken;
   final SimpleWrapper<State<ViewCameraPage>?> _lastState = SimpleWrapper(null);
@@ -115,8 +119,10 @@ class _ViewCameraPageState extends State<ViewCameraPage>
       isViewCamera: true,
       password: widget.password,
       loginMethod: widget.loginMethod,
+      peerScope: widget.peerScope,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+      addressBookRelay: widget.addressBookRelay,
       tabWindowId: widget.tabWindowId,
       display: widget.display,
       displays: widget.displays,

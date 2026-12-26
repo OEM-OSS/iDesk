@@ -16,6 +16,8 @@ use hbb_common::{
 use serde_derive::Serialize;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::Child;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
@@ -325,7 +327,11 @@ pub fn peer_has_password(id: String) -> bool {
 
 #[inline]
 pub fn forget_password(id: String) {
-    let mut c = PeerConfig::load(&id);
+    forget_password_in(id, &config::PeerScope::current());
+}
+
+pub(crate) fn forget_password_in(id: String, scope: &config::PeerScope) {
+    let mut c = PeerConfig::load_in(&id, scope);
     c.password.clear();
     c.store(&id);
 }
@@ -357,7 +363,16 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
-    let mut c = PeerConfig::load(&id);
+    set_peer_option_in(id, name, value, &config::PeerScope::current());
+}
+
+pub(crate) fn set_peer_option_in(
+    id: String,
+    name: String,
+    value: String,
+    scope: &config::PeerScope,
+) {
+    let mut c = PeerConfig::load_in(&id, scope);
     if value.is_empty() {
         c.options.remove(&name);
     } else {
@@ -448,17 +463,24 @@ pub fn set_options(m: HashMap<String, String>) {
 pub fn try_set_options(m: HashMap<String, String>) -> hbb_common::ResultType<()> {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        let server_update = ipc::changes_server(&m);
-        ipc::set_options_with_ack(m.clone(), server_update)?;
+        // Server changes must come through a dedicated server setter. A
+        // difference in a bulk preferences snapshot can mean it is stale.
+        ipc::set_options(m.clone())?;
         *OPTIONS.lock().unwrap() = m;
-        if server_update || option_synced() {
+        if option_synced() {
             reconcile_account();
         }
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
+        let epoch = Config::server_epoch();
         crate::trusted_devices::config::set_options(m)?;
-        reconcile_account();
+        if epoch != Config::server_epoch() {
+            reconcile_account();
+            #[cfg(target_os = "android")]
+            crate::rendezvous_mediator::RendezvousMediator::restart();
+            crate::common::test_rendezvous_server();
+        }
     }
     Ok(())
 }
@@ -470,7 +492,7 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
         hbb_common::bail!("Invalid trusted-device expiration period");
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let mut options = ipc::get_options();
+    let mut options = ipc::get_server_options()?;
     #[cfg(any(target_os = "android", target_os = "ios"))]
     let mut options = Config::get_options();
     if value.is_empty() {
@@ -483,19 +505,22 @@ pub fn set_auth_option(key: String, value: String) -> hbb_common::ResultType<()>
 
 #[inline]
 pub fn set_option(key: String, value: String) {
+    hbb_common::allow_err!(try_set_option(key, value));
+}
+
+pub fn try_set_option(key: String, value: String) -> hbb_common::ResultType<()> {
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
     {
-        hbb_common::allow_err!(set_auth_option(key, value));
-        return;
+        return set_auth_option(key, value);
     }
     if &key == "stop-service" {
         #[cfg(target_os = "macos")]
         {
             let is_stop = value == "Y";
             if is_stop && crate::platform::uninstall_service(true, false) {
-                return;
+                return Ok(());
             }
         }
         #[cfg(any(target_os = "windows", target_os = "linux"))]
@@ -503,14 +528,14 @@ pub fn set_option(key: String, value: String) {
             if crate::platform::is_installed() {
                 if value == "Y" {
                     if crate::platform::uninstall_service(true, false) {
-                        return;
+                        return Ok(());
                     }
                 } else {
                     if crate::platform::install_service() {
-                        return;
+                        return Ok(());
                     }
                 }
-                return;
+                return Ok(());
             }
         }
     } else if &key == "audio-input" {
@@ -519,19 +544,8 @@ pub fn set_option(key: String, value: String) {
     }
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
-        if ipc::is_server_option(&key) {
-            if ipc::try_set_option(&key, &value).is_ok() {
-                refresh_options();
-            }
-            return;
-        }
-        let mut options = OPTIONS.lock().unwrap();
-        if value.is_empty() {
-            options.remove(&key);
-        } else {
-            options.insert(key.clone(), value.clone());
-        }
-        ipc::set_options(options.clone()).ok();
+        ipc::try_set_option(&key, &value)?;
+        refresh_options();
     }
     #[cfg(any(target_os = "android", target_os = "ios"))]
     {
@@ -539,6 +553,7 @@ pub fn set_option(key: String, value: String) {
         Config::set_option(key, value);
         reconcile_account();
     }
+    Ok(())
 }
 
 #[inline]
@@ -808,12 +823,16 @@ pub fn get_peer(id: String) -> PeerConfig {
 
 #[inline]
 pub fn get_fav() -> Vec<String> {
-    LocalConfig::get_fav()
+    peer_snapshot()
+        .map(|(_, scope)| LocalConfig::get_fav(scope.as_str()))
+        .unwrap_or_default()
 }
 
 #[inline]
-pub fn store_fav(fav: Vec<String>) {
-    LocalConfig::set_fav(fav);
+pub fn store_fav(fav: Vec<String>, context: &str) -> bool {
+    // Use the validated context throughout the write, even if a switch
+    // races the local file update. The epoch is not part of the disk key.
+    checked_peer_scope(context).is_some_and(|scope| LocalConfig::set_fav(scope.as_str(), fav))
 }
 
 #[inline]
@@ -1191,19 +1210,33 @@ pub(crate) fn account_scope() -> String {
     scope_for(&api, &id)
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+static CONFIRMED_CACHE_FAILURES: AtomicU64 = AtomicU64::new(0);
+
 // A desktop IPC update can temporarily put the UI's account and the native
 // peer store on different servers. Do not sync recents during that transition.
 pub(crate) fn peer_context() -> String {
+    peer_snapshot().map(|(context, _)| context).unwrap_or_default()
+}
+
+pub(crate) fn checked_peer_scope(context: &str) -> Option<config::PeerScope> {
+    let (current, scope) = peer_snapshot()?;
+    (context == current).then_some(scope)
+}
+
+fn peer_snapshot() -> Option<(String, config::PeerScope)> {
     let epoch = Config::server_epoch();
-    let scope = Config::peer_scope();
+    let scope = config::PeerScope::current();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    if scope != Config::peer_scope_for(&OPTIONS.lock().unwrap()) {
-        return String::new();
+    if scope.as_str() != Config::peer_scope_for(&OPTIONS.lock().unwrap())
+        || CONFIRMED_CACHE_FAILURES.load(Ordering::Acquire) != ipc::server_cache_failures()
+    {
+        return None;
     }
     if epoch != Config::server_epoch() {
-        return String::new();
+        return None;
     }
-    format!("{epoch}:{scope}")
+    Some((format!("{epoch}:{}", scope.as_str()), scope))
 }
 
 // The rendezvous socket is chosen by the service, which can switch
@@ -1600,6 +1633,44 @@ pub fn get_login_device_info_json() -> String {
     serde_json::to_string(&get_login_device_info()).unwrap_or("{}".to_string())
 }
 
+// Return None for an obsolete reply or an unconfirmed server. A failure to
+// persist unrelated preferences must not block the initial account_ready.
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn accept_host_options(
+    incoming: HashMap<String, String>,
+    first: bool,
+    requested_at: (u64, u64),
+    retry: &mut bool,
+) -> Option<bool> {
+    let mut options = OPTIONS.lock().unwrap();
+    let (epoch, failures) = requested_at;
+    if epoch != Config::server_epoch() || failures != ipc::server_cache_failures() {
+        return None;
+    }
+    // The UI may already match the service while this user's on-disk copy
+    // still points elsewhere. Repair it and notify users of the new epoch.
+    let changed = *options != incoming || ipc::changes_server(&incoming);
+    if first || changed || *retry || failures != CONFIRMED_CACHE_FAILURES.load(Ordering::Acquire) {
+        let saved = ipc::cache_ipc_options(incoming.clone(), epoch);
+        if saved.is_err() && epoch != Config::server_epoch() {
+            return None;
+        }
+        *retry = saved.is_err();
+        if let Err(error) = saved {
+            hbb_common::throttled_log!(
+                std::time::Duration::from_secs(30), error,
+                "Could not save host settings: {error:#}"
+            );
+        }
+        if failures != ipc::server_cache_failures() {
+            return None;
+        }
+    }
+    *options = incoming;
+    CONFIRMED_CACHE_FAILURES.store(failures, Ordering::Release);
+    Some(changed)
+}
+
 // notice: avoiding create ipc connection repeatedly,
 // because windows named pipe has serious memory leak issue.
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -1614,10 +1685,12 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
     #[cfg(not(feature = "flutter"))]
     let mut id = "".to_owned();
     let is_cm = crate::common::is_cm();
+    let mut retry_cache = false;
 
     loop {
         if let Ok(mut c) = ipc::connect(1000, "").await {
             let mut timer = crate::idesk_interval(time::interval(time::Duration::from_secs(1)));
+            let mut options_request = None;
             loop {
                 tokio::select! {
                     res = c.next() => {
@@ -1636,15 +1709,9 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                             }
                             Ok(Some(ipc::Data::Options(Some(v)))) => {
                                 let first = !option_synced();
-                                let changed = {
-                                    let mut options = OPTIONS.lock().unwrap();
-                                    let changed = *options != v;
-                                    if (first || changed) && !crate::common::is_server_running() {
-                                        ipc::cache_ipc_options(v.clone());
-                                    }
-                                    *options = v;
-                                    changed
-                                };
+                                let Some(sent) = options_request.take() else { continue };
+                                let Some(changed) = accept_host_options(v, first, sent, &mut retry_cache)
+                                    else { continue };
                                 if changed || first {
                                     reconcile_account();
                                 }
@@ -1712,7 +1779,13 @@ async fn check_connect_status_(reconnect: bool, rx: mpsc::UnboundedReceiver<ipc:
                     }
                     _ = timer.tick() => {
                         c.send(&ipc::Data::OnlineStatus(None)).await.ok();
-                        c.send(&ipc::Data::Options(None)).await.ok();
+                        // Only one outstanding options request per connection.
+                        if options_request.is_none() {
+                            let sent = (Config::server_epoch(), ipc::server_cache_failures());
+                            if c.send(&ipc::Data::Options(None)).await.is_ok() {
+                                options_request = Some(sent);
+                            }
+                        }
                         c.send(&ipc::Data::Config(("id".to_owned(), None))).await.ok();
                         c.send(&ipc::Data::Config(("temporary-password".to_owned(), None))).await.ok();
                         #[cfg(feature = "flutter")]

@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "இயக்கத்தில்"),
         ("Off", "முடக்கத்தில்"),
         ("api_server_connection_tip", "உங்கள் தனிப்பயன் சர்வர் மறைகுறியாக்கப்படாத HTTP-ஐப் பயன்படுத்துகிறது. HTTPS-ஐ இயக்க உங்கள் நிர்வாகியைத் தொடர்பு கொள்ளவும்."),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "API சர்வர் காலியாக இருக்கும்போது, உங்கள் தனிப்பயன் சர்வர் இயல்பாக HTTP-ஐப் பயன்படுத்தும். HTTPS-ஐ இயக்க உங்கள் நிர்வாகியைத் தொடர்பு கொள்ளவும்."),
         ("iDesk storage", "iDesk சேமிப்பகம்"),
         ("Other folders", "பிற கோப்புறைகள்"),

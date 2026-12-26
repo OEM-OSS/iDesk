@@ -14,11 +14,13 @@ class TerminalPage extends StatefulWidget {
     required this.id,
     required this.password,
     this.loginMethod = '',
+    this.peerScope,
     required this.tabController,
     required this.isSharedPassword,
     required this.terminalId,
     required this.tabKey,
     this.forceRelay,
+    this.addressBookRelay = false,
     this.connToken,
     this.onClipboardWriteBlocked,
     this.onClipboardWriteSucceeded,
@@ -26,8 +28,10 @@ class TerminalPage extends StatefulWidget {
   final String id;
   final String? password;
   final String loginMethod;
+  final String? peerScope;
   final DesktopTabController tabController;
   final bool? forceRelay;
+  final bool addressBookRelay;
   final bool? isSharedPassword;
   final String? connToken;
   final ValueChanged<String>? onClipboardWriteBlocked;
@@ -71,8 +75,10 @@ class _TerminalPageState extends State<TerminalPage>
       peerId: widget.id,
       password: widget.password,
       loginMethod: widget.loginMethod,
+      peerScope: widget.peerScope,
       isSharedPassword: widget.isSharedPassword,
       forceRelay: widget.forceRelay,
+      addressBookRelay: widget.addressBookRelay,
       connToken: widget.connToken,
     );
 

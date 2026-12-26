@@ -804,6 +804,8 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("On", "Vklopljeno"),
         ("Off", "Izklopljeno"),
         ("api_server_connection_tip", "Vaš strežnik po meri uporablja nešifriran HTTP. Za omogočanje HTTPS se obrnite na skrbnika."),
+        ("peer_session_conflict", ""),
+        ("Server settings changed. Please reconnect.", ""),
         ("api_server_empty_tip", "Ko je API strežnik prazen, vaš strežnik po meri privzeto uporablja HTTP. Za omogočanje HTTPS se obrnite na skrbnika."),
         ("iDesk storage", "Shramba iDesk"),
         ("Other folders", "Druge mape"),

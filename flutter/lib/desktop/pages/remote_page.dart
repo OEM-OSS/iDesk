@@ -42,11 +42,13 @@ class RemotePage extends StatefulWidget {
     this.tabWindowId,
     this.password,
     this.loginMethod = '',
+    this.peerScope,
     this.display,
     this.displays,
     this.tabController,
     this.switchUuid,
     this.forceRelay,
+    this.addressBookRelay = false,
     this.isSharedPassword,
   }) : super(key: key) {
     initSharedStates(id);
@@ -59,9 +61,11 @@ class RemotePage extends StatefulWidget {
   final List<int>? displays;
   final String? password;
   final String loginMethod;
+  final String? peerScope;
   final ToolbarState toolbarState;
   final String? switchUuid;
   final bool? forceRelay;
+  final bool addressBookRelay;
   final bool? isSharedPassword;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
@@ -183,9 +187,11 @@ class _RemotePageState extends State<RemotePage>
       widget.id,
       password: widget.password,
       loginMethod: widget.loginMethod,
+      peerScope: widget.peerScope,
       isSharedPassword: widget.isSharedPassword,
       switchUuid: widget.switchUuid,
       forceRelay: widget.forceRelay,
+      addressBookRelay: widget.addressBookRelay,
       tabWindowId: widget.tabWindowId,
       display: widget.display,
       displays: widget.displays,

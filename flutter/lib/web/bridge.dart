@@ -122,6 +122,10 @@ class IDeskImpl {
     throw UnimplementedError("hostStopSystemKeyPropagate");
   }
 
+  String peerSessionError(
+          {required String id, required String peerScope, dynamic hint}) =>
+      '';
+
   int peerGetSessionsCount(
       {required String id, required int connType, dynamic hint}) {
     return 0;
@@ -132,6 +136,7 @@ class IDeskImpl {
       required UuidValue sessionId,
       required Int32List displays,
       required bool isViewCamera,
+      String? peerScope,
       dynamic hint}) {
     return '';
   }
@@ -146,10 +151,12 @@ class IDeskImpl {
       required bool isTerminal,
       required String switchUuid,
       required bool forceRelay,
+      required bool addressBookRelay,
       required String password,
       required bool isSharedPassword,
       String? connToken,
       required String loginMethod,
+      String? peerScope,
       dynamic hint}) {
     return js.context.callMethod('setByName', [
       'session_add_sync',
@@ -157,6 +164,7 @@ class IDeskImpl {
         'id': id,
         'password': password,
         'is_shared_password': isSharedPassword,
+        'forceRelay': forceRelay || addressBookRelay,
         'login_method': loginMethod,
         'isFileTransfer': isFileTransfer,
         'isViewCamera': isViewCamera,
@@ -568,6 +576,31 @@ class IDeskImpl {
         () => js.context.callMethod('getByName', ['option:session', name]));
   }
 
+  bool sessionGetWaylandKeyboardConsent(
+      {required UuidValue sessionId, dynamic hint}) {
+    return js.context.callMethod(
+            'getByName', ['option:session', 'allow-wayland-keyboard']) ==
+        'Y';
+  }
+
+  Future<bool> sessionSetWaylandKeyboardConsent(
+      {required UuidValue sessionId,
+      required String connectionId,
+      required bool allowed,
+      dynamic hint}) async {
+    if (connectionId.isEmpty ||
+        sessionGetConnSessionId(sessionId: sessionId) != connectionId) {
+      return false;
+    }
+    const name = 'allow-wayland-keyboard';
+    final value = allowed ? 'Y' : '';
+    js.context.callMethod('setByName', [
+      'option:session',
+      jsonEncode({'name': name, 'value': value})
+    ]);
+    return js.context.callMethod('getByName', ['option:session', name]) == value;
+  }
+
   Future<void> sessionInputOsPassword(
       {required UuidValue sessionId, required String value, dynamic hint}) {
     return Future(
@@ -901,9 +934,10 @@ class IDeskImpl {
     return Future.value(favs);
   }
 
-  Future<void> mainStoreFav({required List<String> favs, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['fav', jsonEncode(favs)]));
+  Future<bool> mainStoreFav(
+      {required List<String> favs, required String peerScope, dynamic hint}) async {
+    js.context.callMethod('setByName', ['fav', jsonEncode(favs)]);
+    return true;
   }
 
   String mainGetPeerSync({required String id, dynamic hint}) {
@@ -1039,7 +1073,10 @@ class IDeskImpl {
   }
 
   Future<String> mainGetPeerOption(
-      {required String id, required String key, dynamic hint}) {
+      {required String id,
+      required String key,
+      required String peerScope,
+      dynamic hint}) {
     return Future(() => mainGetPeerOptionSync(id: id, key: key, hint: hint));
   }
 
@@ -1088,18 +1125,33 @@ class IDeskImpl {
     return true;
   }
 
-  Future<void> mainSetPeerAlias(
-      {required String id, required String alias, dynamic hint}) {
-    mainSetPeerOptionSync(id: id, key: 'alias', value: alias, hint: hint);
-    return Future.value();
+  Future<bool> mainSetCardOption(
+      {required String id,
+      required String key,
+      required String value,
+      required String peerScope,
+      dynamic hint}) async {
+    return peerScope == 'web' &&
+        mainSetPeerOptionSync(id: id, key: key, value: value, hint: hint);
+  }
+
+  Future<bool> mainSetPeerAlias(
+      {required String id,
+      required String alias,
+      required String peerScope,
+      dynamic hint}) {
+    return mainSetCardOption(
+        id: id, key: 'alias', value: alias, peerScope: peerScope, hint: hint);
   }
 
   Future<String> mainGetNewStoredPeers({dynamic hint}) {
     throw UnimplementedError("mainGetNewStoredPeers");
   }
 
-  Future<void> mainForgetPassword({required String id, dynamic hint}) {
-    return mainSetPeerOption(id: id, key: 'password', value: '');
+  Future<bool> mainForgetPassword(
+      {required String id, required String peerScope, dynamic hint}) {
+    return mainSetCardOption(
+        id: id, key: 'password', value: '', peerScope: peerScope, hint: hint);
   }
 
   Future<bool> mainPeerHasPassword({required String id, dynamic hint}) {
@@ -1282,9 +1334,10 @@ class IDeskImpl {
     throw UnimplementedError("mainDeviceName");
   }
 
-  Future<void> mainRemovePeer({required String id, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['remove_peer', id]));
+  Future<bool> mainRemovePeer(
+      {required String id, required String peerScope, dynamic hint}) async {
+    js.context.callMethod('setByName', ['remove_peer', id]);
+    return true;
   }
 
   bool mainHasHwcodec({dynamic hint}) {
@@ -1547,7 +1600,8 @@ class IDeskImpl {
       required int ptr,
       dynamic hint}) {}
 
-  Future<void> queryOnlines({required List<String> ids, dynamic hint}) {
+  Future<void> queryOnlines(
+      {required List<String> ids, required String peerScope, dynamic hint}) {
     return Future(() =>
         js.context.callMethod('setByName', ['query_onlines', jsonEncode(ids)]));
   }

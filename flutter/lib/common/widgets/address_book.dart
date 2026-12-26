@@ -187,18 +187,17 @@ class _AddressBookState extends State<AddressBook> {
     if (gFFI.abModel.legacyMode.value) {
       return Offstage();
     }
-    final names = gFFI.abModel.addressBookNames();
-    if (!names.contains(gFFI.abModel.currentName.value)) {
-      return Offstage();
-    }
-    // order: personal, divider, character order
-    // https://pub.dev/packages/dropdown_button2#3-dropdownbutton2-with-items-of-different-heights-like-dividers
-    final personalAddressBookName = gFFI.abModel.personalAddressBookName();
-    bool contains = names.remove(personalAddressBookName);
-    names.sort((a, b) => a.toLowerCase().compareTo(b.toLowerCase()));
-    if (contains) {
-      names.insert(0, personalAddressBookName);
-    }
+    final model = gFFI.abModel;
+    final keys = model.addressbooks.keys.toList();
+    if (!keys.contains(model.currentKey)) return Offstage();
+
+    // Keep the personal book first. Only labels participate in display sorting.
+    final labels = {for (final key in keys) key: model.translatedName(key)};
+    final personal = model.personalKey;
+    final contains = keys.remove(personal);
+    keys.sort((a, b) =>
+        labels[a]!.toLowerCase().compareTo(labels[b]!.toLowerCase()));
+    if (contains) keys.insert(0, personal);
 
     Row buildItem(String e, {bool button = false}) {
       return Row(
@@ -206,9 +205,9 @@ class _AddressBookState extends State<AddressBook> {
           Expanded(
             child: Tooltip(
                 waitDuration: Duration(milliseconds: 500),
-                message: gFFI.abModel.translatedName(e),
+                message: labels[e] ?? '',
                 child: Text(
-                  gFFI.abModel.translatedName(e),
+                  labels[e] ?? '',
                   style: button ? null : TextStyle(fontSize: 14.0),
                   maxLines: 1,
                   overflow: TextOverflow.ellipsis,
@@ -219,7 +218,7 @@ class _AddressBookState extends State<AddressBook> {
       );
     }
 
-    final items = names
+    final items = keys
         .map((e) => DropdownMenuItem(value: e, child: buildItem(e)))
         .toList();
     var menuItemStyleData = MenuItemStyleData(height: 36);
@@ -233,21 +232,18 @@ class _AddressBookState extends State<AddressBook> {
 
     final isOptFixed = isOptionFixed(kOptionCurrentAbName);
     return DropdownButton2<String>(
-      value: gFFI.abModel.currentName.value,
+      value: model.currentKey,
       onChanged: isOptFixed
           ? null
           : (value) {
               if (value != null) {
-                gFFI.abModel.setCurrentName(value);
-                bind.setLocalFlutterOption(k: kOptionCurrentAbName, v: value);
+                model.setCurrentBook(value);
               }
             },
       customButton: Obx(() => Container(
             height: stateGlobal.isPortrait.isFalse ? 48 : 40,
             child: Row(children: [
-              Expanded(
-                  child:
-                      buildItem(gFFI.abModel.currentName.value, button: true)),
+              Expanded(child: buildItem(model.currentKey, button: true)),
               Icon(Icons.arrow_drop_down),
             ]),
           )),
@@ -289,8 +285,7 @@ class _AddressBookState extends State<AddressBook> {
           ).workaroundFreezeLinuxMint(),
         ),
         searchMatchFn: (item, searchValue) {
-          return item.value
-              .toString()
+          return (labels[item.value] ?? '')
               .toLowerCase()
               .contains(searchValue.toLowerCase());
         },
@@ -471,10 +466,15 @@ class _AddressBookState extends State<AddressBook> {
     var selectedTag = List<dynamic>.empty(growable: true).obs;
     final style = TextStyle(fontSize: 14.0);
     String? errorMsg;
+    final action = gFFI.peerTabModel.view;
     final isCurrentAbShared = !gFFI.abModel.current.isPersonal();
 
     gFFI.dialogManager.show((setState, close, context) {
       submit() async {
+        if (!action.active) {
+          close();
+          return;
+        }
         setState(() {
           isInProgress = true;
           errorMsg = null;
@@ -678,6 +678,7 @@ class _AddressBookState extends State<AddressBook> {
   }
 
   void abAddTag() async {
+    final action = gFFI.peerTabModel.view;
     var field = "";
     var msg = "";
     var isInProgress = false;
@@ -702,7 +703,7 @@ class _AddressBookState extends State<AddressBook> {
               return;
             }
           }
-          gFFI.abModel.addTags(tags);
+          if (action.active) gFFI.abModel.addTags(tags);
           // final currentPeers
         }
         close();
@@ -817,6 +818,7 @@ class AddressBookTag extends StatelessWidget {
   }
 
   void _showMenu(BuildContext context, RelativeRect pos) {
+    final action = gFFI.peerTabModel.view;
     final items = [
       getEntry(translate("Rename"), () {
         renameDialog(
@@ -832,7 +834,7 @@ class AddressBookTag extends StatelessWidget {
               return null;
             },
             onSubmit: (String newName) {
-              if (name != newName) {
+              if (action.active && name != newName) {
                 gFFI.abModel.renameTag(name, newName);
               }
               Future.delayed(Duration.zero, () => Get.back());
@@ -860,12 +862,12 @@ class AddressBookTag extends StatelessWidget {
               dialogCancelButtonLabel: translate("Cancel")),
           showColorCode: true,
         );
-        if (oldColor != newColor) {
+        if (action.active && oldColor != newColor) {
           model.setTagColor(name, newColor);
         }
       }),
       getEntry(translate("Delete"), () {
-        gFFI.abModel.deleteTag(name);
+        if (action.active) gFFI.abModel.deleteTag(name);
         Future.delayed(Duration.zero, () => Get.back());
       }),
     ];

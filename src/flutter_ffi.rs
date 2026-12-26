@@ -118,6 +118,15 @@ pub fn host_stop_system_key_propagate(_stopped: bool) {
     crate::platform::windows::stop_system_key_propagate(_stopped);
 }
 
+pub fn peer_session_error(id: String, peer_scope: String) -> SyncReturn<String> {
+    SyncReturn(
+        sessions::peer_session_error(&id, &peer_scope)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default(),
+    )
+}
+
 // This function is only used to count the number of control sessions.
 pub fn peer_get_sessions_count(id: String, conn_type: i32) -> SyncReturn<usize> {
     let conn_type = if conn_type == ConnType::VIEW_CAMERA as i32 {
@@ -141,8 +150,11 @@ pub fn session_add_existed_sync(
     session_id: SessionID,
     displays: Vec<i32>,
     is_view_camera: bool,
+    peer_scope: Option<String>,
 ) -> SyncReturn<String> {
-    if let Err(e) = session_add_existed(id.clone(), session_id, displays, is_view_camera) {
+    if let Err(e) = session_add_existed(
+        id.clone(), session_id, displays, is_view_camera, peer_scope.as_deref(),
+    ) {
         SyncReturn(format!("Failed to add session with id {}, {}", &id, e))
     } else {
         SyncReturn("".to_owned())
@@ -159,10 +171,12 @@ pub fn session_add_sync(
     is_terminal: bool,
     switch_uuid: String,
     force_relay: bool,
+    address_book_relay: bool,
     password: String,
     is_shared_password: bool,
     conn_token: Option<String>,
     login_method: String,
+    peer_scope: Option<String>,
 ) -> SyncReturn<String> {
     let add_res = session_add(
         &session_id,
@@ -174,10 +188,12 @@ pub fn session_add_sync(
         is_terminal,
         &switch_uuid,
         force_relay,
+        address_book_relay,
         password,
         is_shared_password,
         conn_token,
         &login_method,
+        peer_scope.as_deref(),
     );
     // We can't put the remove call together with `std::env::var("IS_TERMINAL_ADMIN")`.
     // Because there are some `bail!` in `session_add()`, we must make sure `IS_TERMINAL_ADMIN` is removed at last.
@@ -761,6 +777,32 @@ pub fn session_get_peer_option(session_id: SessionID, name: String) -> String {
     "".to_string()
 }
 
+pub fn session_get_wayland_keyboard_consent(session_id: SessionID) -> SyncReturn<bool> {
+    SyncReturn(
+        session_get_peer_option(session_id, config::keys::OPTION_ALLOW_WAYLAND_KEYBOARD.into())
+            == "Y",
+    )
+}
+
+pub fn session_set_wayland_keyboard_consent(
+    session_id: SessionID,
+    connection_id: String,
+    allowed: bool,
+) -> bool {
+    let Some(session) = sessions::get_session_by_session_id(&session_id) else {
+        return false;
+    };
+    // Mobile reuses a window UUID. Reject a delayed dialog from its previous connection.
+    let mut lc = session.lc.write().unwrap();
+    if lc.session_id.to_string() != connection_id || lc.get_id().is_empty() {
+        return false;
+    }
+    let id = lc.get_id().to_owned();
+    lc.get_config()
+        .set_wayland_keyboard_consent(&id, allowed)
+        .is_ok()
+}
+
 pub fn session_input_os_password(session_id: SessionID, value: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
         session.input_os_password(value, true);
@@ -1030,6 +1072,16 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
         ui_interface::refresh_options();
         return Ok(());
     }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    if config::SERVER_OPTIONS.contains(&key.as_str()) {
+        let mut options = config::Config::get_options();
+        if value.is_empty() {
+            options.remove(&key);
+        } else {
+            options.insert(key, value);
+        }
+        return try_set_options(options);
+    }
     if key == "2fa"
         || key == keys::OPTION_ENABLE_TRUSTED_DEVICES
         || key == keys::OPTION_TRUSTED_DEVICE_EXPIRATION
@@ -1077,22 +1129,19 @@ pub fn main_set_option(key: String, value: String) -> hbb_common::anyhow::Result
     // and restarting mediator is safe even https proxy is not used.
     let is_allow_tls_fallback = key.eq(keys::OPTION_ALLOW_INSECURE_TLS_FALLBACK);
     if is_allow_tls_fallback
-        || key.eq("custom-rendezvous-server")
         || key.eq(keys::OPTION_ALLOW_WEBSOCKET)
-        || key.eq(keys::OPTION_WEBSOCKET_PORT)
         || key.eq(keys::OPTION_DISABLE_UDP)
-        || key.eq("api-server")
     {
         if is_allow_tls_fallback {
             hbb_common::tls::reset_tls_cache();
         }
-        set_option(key, value.clone());
+        ui_interface::try_set_option(key, value)?;
         #[cfg(target_os = "android")]
         crate::rendezvous_mediator::RendezvousMediator::restart();
         #[cfg(any(target_os = "android", target_os = "ios"))]
         crate::common::test_rendezvous_server();
     } else {
-        set_option(key, value.clone());
+        ui_interface::try_set_option(key, value)?;
     }
     Ok(())
 }
@@ -1175,8 +1224,8 @@ pub fn main_get_fav() -> Vec<String> {
     get_fav()
 }
 
-pub fn main_store_fav(favs: Vec<String>) {
-    store_fav(favs)
+pub fn main_store_fav(favs: Vec<String>, peer_scope: String) -> bool {
+    store_fav(favs, &peer_scope)
 }
 
 pub fn main_get_peer_sync(id: String) -> SyncReturn<String> {
@@ -1448,8 +1497,10 @@ pub fn main_get_uuid() -> String {
     get_uuid()
 }
 
-pub fn main_get_peer_option(id: String, key: String) -> String {
-    get_peer_option(id, key)
+pub fn main_get_peer_option(id: String, key: String, peer_scope: String) -> String {
+    checked_peer_scope(&peer_scope)
+        .and_then(|scope| PeerConfig::load_in(&id, &scope).options.remove(&key))
+        .unwrap_or_default()
 }
 
 pub fn main_get_peer_option_sync(id: String, key: String) -> SyncReturn<String> {
@@ -1471,13 +1522,23 @@ pub fn main_set_peer_option(id: String, key: String, value: String) {
     set_peer_option(id, key, value)
 }
 
+// A card can outlive its server selection while the bridge queues work.
+// Keep the validated scope through both the load and the subsequent store.
+pub fn main_set_card_option(id: String, key: String, value: String, peer_scope: String) -> bool {
+    let Some(scope) = checked_peer_scope(&peer_scope) else {
+        return false;
+    };
+    set_peer_option_in(id, key, value, &scope);
+    true
+}
+
 pub fn main_set_peer_option_sync(id: String, key: String, value: String) -> SyncReturn<bool> {
     set_peer_option(id, key, value);
     SyncReturn(true)
 }
 
-pub fn main_set_peer_alias(id: String, alias: String) {
-    set_peer_option(id, "alias".to_owned(), alias)
+pub fn main_set_peer_alias(id: String, alias: String, peer_scope: String) -> bool {
+    main_set_card_option(id, "alias".to_owned(), alias, peer_scope)
 }
 
 pub fn main_get_new_stored_peers() -> String {
@@ -1489,8 +1550,12 @@ pub fn main_get_new_stored_peers() -> String {
     serde_json::to_string(&peers).unwrap_or_default()
 }
 
-pub fn main_forget_password(id: String) {
-    forget_password(id)
+pub fn main_forget_password(id: String, peer_scope: String) -> bool {
+    let Some(scope) = checked_peer_scope(&peer_scope) else {
+        return false;
+    };
+    forget_password_in(id, &scope);
+    true
 }
 
 pub fn main_peer_has_password(id: String) -> bool {
@@ -1627,13 +1692,17 @@ pub fn main_load_fav_peers() {
             serde_json::ser::to_string(&data).unwrap_or("".to_owned()),
         );
     };
-    if peer_config_path_ready() {
+    if !scope.is_empty() && peer_config_path_ready() {
         let favs = get_fav();
         let mut recent = PeerConfig::peers(Some(favs.clone()));
         let mut lan = config::LanPeers::load()
             .peers
             .iter()
-            .filter(|d| favs.contains(&d.id) && recent.iter().all(|r| r.0 != d.id))
+            .filter(|d| {
+                !config::PeerScope::is_server_id(&d.id)
+                    && favs.contains(&d.id)
+                    && recent.iter().all(|r| r.0 != d.id)
+            })
             .map(|d| {
                 (
                     d.id.clone(),
@@ -1650,6 +1719,16 @@ pub fn main_load_fav_peers() {
             })
             .collect();
         recent.append(&mut lan);
+        // A LAN discovery ID alone does not verify the server that owns it.
+        // Keep favorites usable by ID without displaying another host's name.
+        for id in favs {
+            if recent.iter().all(|r| r.0 != id) {
+                recent.push((id, SystemTime::UNIX_EPOCH, PeerConfig::default()));
+            }
+        }
+        if scope != crate::ui_interface::peer_context() {
+            return;
+        }
         let peers: Vec<HashMap<&str, String>> = recent
             .into_iter()
             .map(|(id, _, p)| peer_to_map(id, p, false))
@@ -1920,8 +1999,9 @@ pub fn main_device_name(name: String) {
     *crate::common::DEVICE_NAME.lock().unwrap() = name;
 }
 
-pub fn main_remove_peer(id: String) {
-    PeerConfig::remove(&id);
+pub fn main_remove_peer(id: String, peer_scope: String) -> bool {
+    ui_interface::checked_peer_scope(&peer_scope)
+        .is_some_and(|scope| PeerConfig::remove_in(&id, &scope))
 }
 
 pub fn main_has_hwcodec() -> SyncReturn<bool> {
@@ -2421,8 +2501,8 @@ pub fn session_register_gpu_texture(
     ))
 }
 
-pub fn query_onlines(ids: Vec<String>) {
-    let _ = flutter::async_tasks::query_onlines(ids);
+pub fn query_onlines(ids: Vec<String>, peer_scope: String) {
+    let _ = flutter::async_tasks::query_onlines(ids, peer_scope);
 }
 
 pub fn version_to_number(v: String) -> SyncReturn<i64> {
