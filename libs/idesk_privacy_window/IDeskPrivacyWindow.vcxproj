@@ -24,7 +24,7 @@
     <TargetName>idesk_privacy_window</TargetName>
     <OutDir>$(ProjectDir)$(Platform)\$(Configuration)\</OutDir>
     <IntDir>$(OutDir)obj\</IntDir>
-    <IDeskVersion Condition="'$(IDeskVersion)' == ''">1.5.6</IDeskVersion>
+    <IDeskVersion Condition="'$(IDeskVersion)' == ''">1.5.7</IDeskVersion>
   </PropertyGroup>
   <ItemDefinitionGroup>
     <ClCompile>
