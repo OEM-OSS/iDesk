@@ -55,30 +55,50 @@ fn connection_meta(
 // Relays this peer put in its punch replies, from its `relay-server` option or a rendezvous
 // server. A genuine RequestRelay echoes one back; this bounds where a request can send this peer,
 // it does not authenticate the request.
-static REPORTED_RELAYS: std::sync::Mutex<VecDeque<(String, Instant)>> =
-    std::sync::Mutex::new(VecDeque::new());
+// Share offers across retries and simultaneous hbbs hosts only within one
+// server generation. Late punch tasks retain their old, detached cache.
+#[derive(Default)]
+struct ReportedRelays {
+    epoch: u64,
+    scope: String,
+    entries: std::sync::Mutex<VecDeque<(String, Instant)>>,
+}
 const MAX_REPORTED_RELAYS: usize = 32;
 // Far longer than a controller's direct attempts before it asks for the relay, yet a relay
 // dropped from the configuration stops being accepted.
 const REPORTED_RELAY_TTL: Duration = Duration::from_secs(600);
 
-fn remember_reported_relay(relay_server: &str, now: Instant) {
-    let relay_server = check_port(relay_server, config::RELAY_PORT);
-    let mut relays = REPORTED_RELAYS.lock().unwrap();
-    relays.retain(|(r, at)| {
-        *r != relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
-    });
-    if relays.len() >= MAX_REPORTED_RELAYS {
-        relays.pop_front();
+impl ReportedRelays {
+    fn current() -> Self {
+        Self {
+            epoch: Config::server_epoch(),
+            scope: Config::peer_scope(),
+            ..Default::default()
+        }
     }
-    relays.push_back((relay_server, now));
-}
 
-fn is_reported_relay(relay_server: &str, now: Instant) -> bool {
-    let relay_server = check_port(relay_server, config::RELAY_PORT);
-    REPORTED_RELAYS.lock().unwrap().iter().any(|(r, at)| {
-        *r == relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
-    })
+    fn is_current(&self) -> bool {
+        self.scope == Config::peer_scope() && self.epoch == Config::server_epoch()
+    }
+
+    fn remember(&self, relay_server: &str, now: Instant) {
+        let relay_server = check_port(relay_server, config::RELAY_PORT);
+        let mut relays = self.entries.lock().unwrap();
+        relays.retain(|(r, at)| {
+            *r != relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
+        });
+        if relays.len() >= MAX_REPORTED_RELAYS {
+            relays.pop_front();
+        }
+        relays.push_back((relay_server, now));
+    }
+
+    fn contains(&self, relay_server: &str, now: Instant) -> bool {
+        let relay_server = check_port(relay_server, config::RELAY_PORT);
+        self.entries.lock().unwrap().iter().any(|(r, at)| {
+            *r == relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
+        })
+    }
 }
 
 lazy_static::lazy_static! {
@@ -315,6 +335,7 @@ fn registration_latency_us(latency: i64, published: i64) -> Option<i64> {
 
 #[derive(Clone)]
 pub struct RendezvousMediator {
+    reported_relays: Arc<ReportedRelays>,
     addr: TargetAddr<'static>,
     host: String,
     host_prefix: String,
@@ -361,6 +382,7 @@ impl RendezvousMediator {
         }
         scrap::codec::test_av1();
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
+        let mut reported_relays = Arc::new(ReportedRelays::current());
         loop {
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
@@ -369,14 +391,21 @@ impl RendezvousMediator {
                 && !crate::platform::installing_service()
             {
                 let mut futs = Vec::new();
+                if !reported_relays.is_current() {
+                    reported_relays = Arc::new(ReportedRelays::current());
+                }
                 let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
+                if !reported_relays.is_current() {
+                    continue;
+                }
                 for host in servers.clone() {
+                    let reported_relays = reported_relays.clone();
                     let server = server.clone();
                     let timeout = timeout.clone();
                     futs.push(tokio::spawn(async move {
-                        if let Err(err) = Self::start(server, host).await {
+                        if let Err(err) = Self::start(server, host, reported_relays).await {
                             #[cfg(target_os = "macos")]
                             if crate::platform::is_host_unreachable_error(&err) {
                                 // An app update can briefly invalidate its Local Network policy.
@@ -429,11 +458,16 @@ impl RendezvousMediator {
             .unwrap_or(host.to_owned())
     }
 
-    pub async fn start_udp(server: ServerPtr, host: String) -> ResultType<()> {
+    async fn start_udp(
+        server: ServerPtr,
+        host: String,
+        reported_relays: Arc<ReportedRelays>,
+    ) -> ResultType<()> {
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start udp: {host}");
         let (mut socket, mut addr) = new_udp_for(&host, CONNECT_TIMEOUT).await?;
         let mut rz = Self {
+            reported_relays,
             addr: addr.clone(),
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
@@ -507,7 +541,9 @@ impl RendezvousMediator {
                     }
                 },
                 _ = timer.tick() => {
-                    if SHOULD_EXIT.load(Ordering::SeqCst) {
+                    if SHOULD_EXIT.load(Ordering::SeqCst)
+                        || rz.reported_relays.epoch != Config::server_epoch()
+                    {
                         break;
                     }
                     // The server already told us this device is not deployed. Skip
@@ -665,13 +701,18 @@ impl RendezvousMediator {
         Ok(())
     }
 
-    pub async fn start_tcp(server: ServerPtr, host: String) -> ResultType<()> {
+    async fn start_tcp(
+        server: ServerPtr,
+        host: String,
+        reported_relays: Arc<ReportedRelays>,
+    ) -> ResultType<()> {
         let host = check_port(&host, RENDEZVOUS_PORT);
         log::info!("start tcp: {}", hbb_common::websocket::check_ws(&host));
         let mut conn = connect_tcp(host.clone(), CONNECT_TIMEOUT).await?;
         let key = crate::get_key(true).await;
         crate::secure_tcp(&mut conn, &key).await?;
         let mut rz = Self {
+            reported_relays,
             addr: conn.local_addr().into_target_addr()?,
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
@@ -705,7 +746,9 @@ impl RendezvousMediator {
                     rz.handle_resp(msg.union, Sink::Stream(&mut conn), &server, &mut update_latency).await?
                 }
                 _ = timer.tick() => {
-                    if SHOULD_EXIT.load(Ordering::SeqCst) {
+                    if SHOULD_EXIT.load(Ordering::SeqCst)
+                        || rz.reported_relays.epoch != Config::server_epoch()
+                    {
                         break;
                     }
                     // https://www.emqx.com/en/blog/mqtt-keep-alive
@@ -724,7 +767,11 @@ impl RendezvousMediator {
         Ok(())
     }
 
-    pub async fn start(server: ServerPtr, host: String) -> ResultType<()> {
+    async fn start(
+        server: ServerPtr,
+        host: String,
+        reported_relays: Arc<ReportedRelays>,
+    ) -> ResultType<()> {
         log::info!("start rendezvous mediator of {}", host);
         //If the investment agent type is http or https, then tcp forwarding is enabled.
         if (cfg!(debug_assertions) && option_env!("TEST_TCP").is_some())
@@ -732,9 +779,9 @@ impl RendezvousMediator {
             || use_ws()
             || crate::is_udp_disabled()
         {
-            Self::start_tcp(server, host).await
+            Self::start_tcp(server, host, reported_relays).await
         } else {
-            Self::start_udp(server, host).await
+            Self::start_udp(server, host, reported_relays).await
         }
     }
 
@@ -781,6 +828,9 @@ impl RendezvousMediator {
         webrtc_sdp_answer: String,
         meta: ConnectionMeta,
     ) -> ResultType<()> {
+        if !self.reported_relays.is_current() {
+            return Ok(());
+        }
         let peer_addr = AddrMangle::decode(&socket_addr);
         log::info!(
             "create_relay requested from {:?}, relay_server: {}, uuid: {}, secure: {}",
@@ -806,6 +856,9 @@ impl RendezvousMediator {
             }
         }
 
+        if !self.reported_relays.is_current() {
+            return Ok(());
+        }
         let mut msg_out = Message::new();
         let mut rr = RelayResponse {
             socket_addr: socket_addr.into(),
@@ -821,6 +874,9 @@ impl RendezvousMediator {
         }
         msg_out.set_relay_response(rr);
         socket.send(&msg_out).await?;
+        if !self.reported_relays.is_current() {
+            return Ok(());
+        }
         crate::create_relay_connection(
             server,
             relay_server,
@@ -844,7 +900,10 @@ impl RendezvousMediator {
         }
         let peer_addr_v6 = hbb_common::AddrMangle::decode(&fla.socket_addr_v6);
         let relay_server = self.get_relay_server(fla.relay_server.clone());
-        remember_reported_relay(&relay_server, Instant::now());
+        if !self.reported_relays.is_current() {
+            return Ok(());
+        }
+        self.reported_relays.remember(&relay_server, Instant::now());
         let relay = use_ws() || Config::is_proxy();
         let mut socket_addr_v6 = Default::default();
         let meta = connection_meta(
@@ -1193,7 +1252,10 @@ impl RendezvousMediator {
             .await;
         }
         let relay_server = self.get_relay_server(ph.relay_server);
-        remember_reported_relay(&relay_server, Instant::now());
+        if !self.reported_relays.is_current() {
+            return Ok(());
+        }
+        self.reported_relays.remember(&relay_server, Instant::now());
         // for ensure, websocket go relay directly
         // A symmetric NAT relays the legacy transports but deliberately not WebRTC: the answer
         // built above rides along on the relay request, and ICE probes the candidate pairs rather
@@ -1416,7 +1478,10 @@ impl RendezvousMediator {
 
     fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
         crate::common::check_relay_uuid(&rr.uuid)?;
-        if !is_reported_relay(&rr.relay_server, now)
+        if !self.reported_relays.is_current() {
+            bail!("relay request belongs to a previous server generation");
+        }
+        if !self.reported_relays.contains(&rr.relay_server, now)
             && check_port(&rr.relay_server, config::RELAY_PORT)
                 != check_port(self.get_relay_server(String::new()), config::RELAY_PORT)
         {
@@ -1900,6 +1965,7 @@ mod tests {
         let hbbs = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let host = hbbs.local_addr().unwrap();
         let mediator = RendezvousMediator {
+            reported_relays: std::sync::Arc::new(super::ReportedRelays::current()),
             addr: host.into_target_addr().unwrap(),
             host: host.to_string(),
             host_prefix: String::new(),
@@ -1966,13 +2032,14 @@ mod tests {
     fn relay_request_must_name_a_relay_this_peer_offered() {
         let host: std::net::SocketAddr = "127.0.0.1:21116".parse().unwrap();
         let mediator = RendezvousMediator {
+            reported_relays: std::sync::Arc::new(super::ReportedRelays::current()),
             addr: host.into_target_addr().unwrap(),
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,
         };
         let now = Instant::now();
-        super::remember_reported_relay("reported-relay.example", now);
+        mediator.reported_relays.remember("reported-relay.example", now);
         let request = |relay_server: &str, uuid: &str| super::RequestRelay {
             relay_server: relay_server.to_owned(),
             uuid: uuid.to_owned(),
@@ -1989,25 +2056,36 @@ mod tests {
         assert!(mediator.check_relay_request(&fallback, now).is_ok());
         let expired = now + super::REPORTED_RELAY_TTL;
         assert!(mediator.check_relay_request(&reported, expired).is_err());
-        // Not at `expired`: an insert that late would purge what parallel tests just reported.
-        super::remember_reported_relay(
+        mediator.reported_relays.remember(
             "reported-relay.example",
             now + super::REPORTED_RELAY_TTL / 2,
         );
         assert!(mediator.check_relay_request(&reported, expired).is_ok());
+
+        let mut stale = super::ReportedRelays::current();
+        stale.epoch = stale.epoch.wrapping_add(1);
+        let stale = RendezvousMediator {
+            reported_relays: std::sync::Arc::new(stale),
+            ..mediator.clone()
+        };
+        stale.reported_relays.remember("other-host.example", now);
+        assert!(stale.check_relay_request(&unknown, now).is_err());
+        assert!(stale.check_relay_request(&fallback, now).is_err());
+        assert!(mediator.check_relay_request(&unknown, now).is_err());
     }
 
     #[test]
     fn reported_relay_is_refused_once_it_expires() {
         let reported_at = Instant::now();
-        super::remember_reported_relay("expiring-relay.example", reported_at);
+        let relays = super::ReportedRelays::default();
+        relays.remember("expiring-relay.example", reported_at);
         let just_before = reported_at + super::REPORTED_RELAY_TTL - Duration::from_secs(1);
-        assert!(super::is_reported_relay(
+        assert!(relays.contains(
             "expiring-relay.example:21117",
             just_before
         ));
         let expired = reported_at + super::REPORTED_RELAY_TTL;
-        assert!(!super::is_reported_relay(
+        assert!(!relays.contains(
             "expiring-relay.example:21117",
             expired
         ));
@@ -2017,15 +2095,16 @@ mod tests {
     fn reporting_a_relay_again_restarts_its_expiry() {
         let first = Instant::now();
         let again = first + super::REPORTED_RELAY_TTL / 2;
-        super::remember_reported_relay("refreshed-relay.example", first);
-        super::remember_reported_relay("refreshed-relay.example", again);
+        let relays = super::ReportedRelays::default();
+        relays.remember("refreshed-relay.example", first);
+        relays.remember("refreshed-relay.example", again);
         let past_first = first + super::REPORTED_RELAY_TTL;
-        assert!(super::is_reported_relay(
+        assert!(relays.contains(
             "refreshed-relay.example",
             past_first
         ));
         let past_again = again + super::REPORTED_RELAY_TTL;
-        assert!(!super::is_reported_relay(
+        assert!(!relays.contains(
             "refreshed-relay.example",
             past_again
         ));

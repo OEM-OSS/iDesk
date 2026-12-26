@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/widgets.dart' show BuildContext;
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:idesk/common.dart';
+import 'package:idesk/common/widgets/address_book.dart';
 import 'package:idesk/common/widgets/autocomplete.dart';
 import 'package:idesk/common/widgets/peer_card.dart';
 import 'package:idesk/consts.dart';
@@ -22,6 +23,12 @@ class _Binding extends Fake implements IDeskImpl {
   String personal = 'mine';
   String preference = '';
   String cache = '';
+  bool saveCache = true;
+  bool canForget = true;
+  String localHash = 'previous';
+  int forgetCalls = 0;
+  Completer<void>? pendingWrite;
+  Completer<void>? writeStarted;
   String firstName = 'Team';
   String secondName = 'Team';
   bool fixed = false;
@@ -104,8 +111,25 @@ class _Binding extends Fake implements IDeskImpl {
   }
 
   @override
-  Future<void> mainSaveAb({required String json, dynamic hint}) async {
+  Future<bool> mainSaveAb({required String json, dynamic hint}) async {
+    if (!saveCache) return false;
     cache = json;
+    return true;
+  }
+
+  @override
+  Future<bool> mainForgetPassword(
+      {required String id, required String peerScope, dynamic hint}) async {
+    forgetCalls++;
+    if (!canForget || peerScope != scope) return false;
+    localHash = '';
+    return true;
+  }
+
+  @override
+  Future<String> mainLoadRecentPeersForAb(
+      {required String filter, dynamic hint}) async {
+    return jsonEncode([{'id': '123', 'hash': localHash}]);
   }
 
   @override
@@ -191,12 +215,19 @@ class _Binding extends Fake implements IDeskImpl {
       '/api/ab/peers' => {
           'total': 1,
           'data': [
-            {'id': '123', 'alias': key, 'forceAlwaysRelay': (key == 'b').toString()}
+            {'id': '123', 'alias': key, 'hash': key == personal ? localHash : '',
+              'forceAlwaysRelay': (key == 'b').toString()}
           ]
         },
       _ => path.startsWith('/api/ab/tags/') ? [] : {},
     };
     if (method == 'delete' || method == 'put') writes.add('$path:$body');
+    if (method == 'put' && pendingWrite != null) {
+      final pending = pendingWrite!;
+      pendingWrite = null;
+      writeStarted?.complete();
+      await pending.future;
+    }
     yield jsonEncode({
       'body': method == 'post' ? jsonEncode(data) : '',
       'headers': {},
@@ -235,6 +266,12 @@ void main() {
       ..splitPages = false
       ..secondPageFails = false
       ..currentUserStatus = 200
+      ..saveCache = true
+      ..canForget = true
+      ..localHash = 'previous'
+      ..forgetCalls = 0
+      ..pendingWrite = null
+      ..writeStarted = null
       ..checkedScope = null
       ..pendingId = null
       ..nextServer = null;
@@ -242,6 +279,103 @@ void main() {
     binding.cleared.clear();
     gFFI.userModel.userName.value = 'user';
     gFFI.peerTabModel.setCurrentTab(PeerTabIndex.ab.index);
+  });
+
+  testWidgets('long tags fit the panel while short tags share a row',
+      (tester) async {
+    final model = gFFI.abModel;
+    final label = '标签QA' * 16;
+    model.addressbooks[model.currentKey] = DummyAb()
+      ..tags.addAll([label, 'A', 'B']);
+
+    Future<void> showPanel(double width, {bool portrait = false}) async {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Column(children: [
+            SizedBox(
+              width: width,
+              height: portrait ? null : 240,
+              child: AddressBookTagGrid(isPortrait: portrait),
+            ),
+          ]),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    final text = find.text(label);
+    final tag = find.ancestor(of: text, matching: find.byType(AddressBookTag));
+    final gestures =
+        find.descendant(of: tag, matching: find.byType(GestureDetector));
+    await showPanel(300);
+    expect(tester.getSize(tag).width, 300);
+    await showPanel(150);
+    expect(tester.getSize(tag).width, 150);
+    expect(tester.getTopLeft(find.text('A')).dy,
+        tester.getTopLeft(find.text('B')).dy);
+    expect(tester.widget<Text>(text).maxLines, 1);
+    expect(tester.widget<Text>(text).overflow, TextOverflow.ellipsis);
+    expect(tester.widget<Tooltip>(find.byTooltip(label)).triggerMode,
+        TooltipTriggerMode.longPress);
+    expect(tester.widget<GestureDetector>(gestures).onSecondaryTap, isNull);
+    await tester.tap(text);
+    await tester.pump();
+    expect(model.selectedTags, [label]);
+
+    model.addressbooks[model.currentKey] = LegacyAb()..tags.add(label);
+    await showPanel(360, portrait: true);
+    expect(tester.getSize(tag).width, 360);
+    expect(tester.widget<Tooltip>(find.byTooltip(label)).triggerMode,
+        TooltipTriggerMode.manual);
+    expect(tester.widget<GestureDetector>(gestures).onLongPress, isNotNull);
+    expect(tester.widget<GestureDetector>(gestures).onSecondaryTap, isNotNull);
+  });
+
+  test('a failed local forget leaves the personal book untouched', () async {
+    await refresh();
+    binding.canForget = false;
+    final model = gFFI.abModel;
+    expect(await model.forgetPassword('123', binding.scope), isFalse);
+    expect(binding.writes, isEmpty);
+    expect(model.hasPersonalPassword('123'), isTrue);
+    expect(binding.localHash, 'previous');
+  });
+
+  test('forget follows in-flight sync and rejects a late login event', () async {
+    await refresh();
+    final model = gFFI.abModel;
+    final pending = Completer<void>();
+    final started = Completer<void>();
+    binding.pendingWrite = pending;
+    binding.writeStarted = started;
+    final syncing = model.changePersonalHashPassword('123', 'previous');
+    await started.future;
+    final clearing = model.forgetPassword('123', binding.scope);
+    expect(binding.forgetCalls, 0);
+    pending.complete();
+    expect(await syncing, isTrue);
+    expect(await clearing, isTrue);
+    expect(await model.changePersonalHashPassword('123', 'previous'), isFalse);
+    expect(binding.writes, hasLength(2));
+    expect(binding.writes.last, contains('"hash":""'));
+    expect(model.hasPersonalPassword('123'), isFalse);
+    expect(binding.cache, isNot(contains('previous')));
+    binding.localHash = 'new';
+    expect(await model.changePersonalHashPassword('123', 'new'), isTrue);
+    expect(binding.writes.last, contains('"hash":"new"'));
+  });
+
+  test('a stale scope cannot clear another server and cache failure is retryable', () async {
+    await refresh();
+    final model = gFFI.abModel;
+    expect(await model.forgetPassword('123', '0:old'), isFalse);
+    expect(binding.forgetCalls, 0);
+    binding.saveCache = false;
+    expect(await model.forgetPassword('123', binding.scope), isFalse);
+    expect(model.hasPersonalPassword('123'), isTrue);
+    binding.saveCache = true;
+    expect(await model.forgetPassword('123', binding.scope), isTrue);
+    expect(model.hasPersonalPassword('123'), isFalse);
   });
 
   test('duplicate names and reserved labels never change the book role', () async {

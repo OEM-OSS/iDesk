@@ -1263,26 +1263,27 @@ class FfiModel with ChangeNotifier {
       if (bind.isDisableAccount()) {
         return;
       }
-      if (bind
-          .sessionGetAuditServerSync(sessionId: sessionId, typ: "conn/active")
-          .isEmpty) {
-        return;
-      }
       if (!mainGetLocalBoolOptionSync(
           kOptionAllowAskForNoteAtEndOfConnection)) {
         return;
       }
-      if (bind.sessionGetAuditGuid(sessionId: sessionId).isNotEmpty) {
+      final target = sessionId;
+      if (bind.sessionGetAuditGuid(sessionId: target).isNotEmpty) {
         debugPrint('Get cached audit GUID');
         return;
       }
+      final initialConnSessionId = bind.sessionGetConnSessionId(sessionId: target);
+      final headers = getHttpHeaders()..['Content-Type'] = 'application/json';
       final url = bind.sessionGetAuditServerSync(
-          sessionId: sessionId, typ: "conn/active");
-      if (url.isEmpty) {
+          sessionId: target, typ: "conn/active");
+      if (url.isEmpty || initialConnSessionId.isEmpty) {
         return;
       }
-      final initialConnSessionId =
-          bind.sessionGetConnSessionId(sessionId: sessionId);
+      bool stillCurrent() =>
+          sessionId == target &&
+          bind.sessionGetConnSessionId(sessionId: target) == initialConnSessionId &&
+          getHttpHeaders()['Authorization'] == headers['Authorization'] &&
+          bind.sessionGetAuditServerSync(sessionId: target, typ: 'conn/active') == url;
       final connType = switch (parent.target?.connType) {
         ConnType.defaultConn => 0,
         ConnType.fileTransfer => 1,
@@ -1293,44 +1294,37 @@ class FfiModel with ChangeNotifier {
         _ => 0,
       };
 
+      final fullUrl = Uri.parse(url).replace(queryParameters: {
+        'id': peerId,
+        'session_id': initialConnSessionId,
+        'conn_type': '$connType',
+      });
       const retryIntervals = [1, 1, 2, 2, 3, 3];
 
       for (int attempt = 1; attempt <= retryIntervals.length; attempt++) {
-        final currentConnSessionId =
-            bind.sessionGetConnSessionId(sessionId: sessionId);
-        if (currentConnSessionId != initialConnSessionId) {
-          debugPrint('connSessionId changed, stopping audit GUID query');
-          return;
-        }
-
-        final fullUrl =
-            '$url?id=$peerId&session_id=$currentConnSessionId&conn_type=$connType';
+        if (!stillCurrent()) return;
 
         debugPrint(
             'Querying audit GUID, attempt $attempt/${retryIntervals.length}');
         try {
-          var headers = getHttpHeaders();
-          headers['Content-Type'] = "application/json";
-
-          final response = await http.get(
-            Uri.parse(fullUrl),
-            headers: headers,
-          );
+          final response = await http.get(fullUrl, headers: headers);
+          if (!stillCurrent()) return;
 
           if (response.statusCode == 200) {
             final guid = jsonDecode(response.body) as String?;
             if (guid != null && guid.isNotEmpty) {
-              bind.sessionSetAuditGuid(sessionId: sessionId, guid: guid);
+              bind.sessionSetAuditGuid(
+                  sessionId: target, connectionId: initialConnSessionId, guid: guid);
               debugPrint('Successfully retrieved audit GUID');
               return;
             }
           } else {
             debugPrint(
-                'Failed to query audit GUID. Status: ${response.statusCode}, Body: ${response.body}');
+                'Failed to query audit GUID. Status: ${response.statusCode}');
             return;
           }
-        } catch (e) {
-          debugPrint('Error querying audit GUID (attempt $attempt): $e');
+        } catch (_) {
+          debugPrint('Error querying audit GUID (attempt $attempt)');
         }
 
         if (attempt < retryIntervals.length) {
@@ -1340,8 +1334,8 @@ class FfiModel with ChangeNotifier {
 
       debugPrint(
           'Failed to retrieve audit GUID after ${retryIntervals.length} attempts');
-    } catch (e) {
-      debugPrint('Error in _queryAuditGuid: $e');
+    } catch (_) {
+      debugPrint('Error in _queryAuditGuid');
     }
   }
 

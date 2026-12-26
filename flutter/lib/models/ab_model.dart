@@ -100,6 +100,9 @@ class AbModel {
 
   var _syncAllFromRecent = true;
   var _syncFromRecentLock = false;
+  Future<void> _credentialWrites = Future.value();
+  Future<bool> _cacheWrite = Future.value(true);
+  final _pendingForget = <String, _PeerSync>{};
   var _timerCounter = 0;
   var _cacheLoadOnceFlag = false;
   int _sessionRevision = 0;
@@ -134,6 +137,7 @@ class AbModel {
   Future<void> reset({bool clearDisk = true}) async {
     print("reset ab model");
     _sessionRevision++;
+    _pendingForget.clear();
     reloadRecentPeers();
     _pulling = false;
     _owner = null;
@@ -148,7 +152,13 @@ class AbModel {
     _pulledOnce = false;
     listInitialized = false;
     _callbackPeerUpdate();
-    if (clearDisk) await bind.mainClearAb();
+    if (clearDisk) {
+      _cacheWrite = _cacheWrite.then<bool>((_) async {
+        await bind.mainClearAb();
+        return true;
+      }).catchError((Object _) => false);
+      await _cacheWrite;
+    }
   }
 
   void clearPullErrors() {
@@ -268,7 +278,7 @@ class AbModel {
     if (revision != _sessionRevision || !ownsSession) return;
     _callbackPeerUpdate();
     if (listInitialized && current.initialized) {
-      _saveCache();
+      await _saveCache();
     }
   }
 
@@ -495,17 +505,82 @@ class AbModel {
     return res;
   }
 
-  Future<bool> changePersonalHashPassword(String id, String hash) async {
+  // The timer, successful-login notification and Forget button all write
+  // the same personal entry. Include reading local credentials in the queue.
+  Future<bool> _serializeCredentials(Future<bool> Function() action) {
     final sync = _PeerSync();
-    if (!sync.active) return false;
-    final personalAb = addressbooks[personalKey];
-    if (personalAb == null) return true;
-    if (!ownsSession) return false;
-    final ret = await personalAb.changePersonalHashPassword(id, hash);
-    if (!sync.active) return false;
-    if (!personalAb.isLegacy()) await personalAb.pullAb(quiet: true);
-    if (sync.active) _saveCache();
-    return ret;
+    final result = _credentialWrites.then<bool>((_) async {
+      if (!sync.active) return false;
+      final ok = await action();
+      return ok && sync.active;
+    }).catchError((Object _) => false);
+    _credentialWrites = result.then<void>((_) {});
+    return result;
+  }
+
+  bool hasPersonalPassword(String id) =>
+      _pendingForget[id]?.active == true ||
+      (ownsSession && (addressbooks[personalKey]?.peers
+          .any((p) => p.id == id && p.hash.isNotEmpty) ?? false));
+
+  Future<bool> forgetPassword(String id, String peerScope) {
+    final sync = _PeerSync();
+    return _serializeCredentials(() async {
+      if (!sync.active || peerScope != _peerContext) return false;
+      // Never clear the server first. A failed disk write would leave a
+      // non-empty local hash eligible for the next sync, even on restart.
+      if (!await bind.mainForgetPassword(id: id, peerScope: peerScope)) {
+        return false;
+      }
+      if (!sync.active) return false;
+      if (_session.token.isEmpty || bind.isDisableAb()) return true;
+      _pendingForget[id] = sync;
+      if (addressbooks[personalKey] == null) {
+        await pullAb(force: ForcePullAb.listAndCurrent, quiet: true);
+      }
+      if (!sync.active) return false;
+      return _savePersonalHash(id, '', sync);
+    });
+  }
+
+  Future<bool> changePersonalHashPassword(String id, String hash) {
+    final sync = _PeerSync();
+    return _serializeCredentials(() async {
+      if (hash.isEmpty || !sync.active || !ownsSession) return false;
+      if (!isWeb) {
+        // A delayed login event can arrive even after Forget has completed.
+        final raw = await bind.mainLoadRecentPeersForAb(filter: jsonEncode([id]));
+        if (!sync.active || raw.isEmpty) return false;
+        final recent = jsonDecode(raw) as List;
+        if (!recent.any((p) => p['id'] == id && p['hash'] == hash)) {
+          return false;
+        }
+      }
+      return _savePersonalHash(id, hash, sync);
+    });
+  }
+
+  Future<bool> _savePersonalHash(String id, String hash, _PeerSync sync) async {
+    final book = addressbooks[personalKey];
+    if (!sync.active || !ownsSession || book == null || !book.isPersonal()) {
+      return false;
+    }
+    if (!book.initialized && !book.peers.any((p) => p.id == id)) {
+      await book.pullAb(quiet: true);
+      if (!book.initialized || !sync.active || !ownsSession ||
+          !identical(book, addressbooks[personalKey])) return false;
+    }
+    final ok = await book.changePersonalHashPassword(id, hash);
+    if (!ok || !sync.active || !ownsSession ||
+        !identical(book, addressbooks[personalKey])) return false;
+    book._hashRevision++;
+    for (final peer in book.peers.where((p) => p.id == id)) {
+      peer.hash = hash;
+    }
+    book.peers.refresh();
+    final saved = await _saveCache();
+    if (saved && sync.active) _pendingForget.remove(id);
+    return saved;
   }
 
   Future<bool> changeSharedPassword(
@@ -598,9 +673,14 @@ class AbModel {
   }
 
   Future<void> _syncFromRecent({bool push = true}) async {
-    if (!_syncFromRecentLock) {
-      _syncFromRecentLock = true;
-      await _syncFromRecentWithoutLock(push: push);
+    if (_syncFromRecentLock || !shouldSyncAb()) return;
+    _syncFromRecentLock = true;
+    try {
+      await _serializeCredentials(() async {
+        await _syncFromRecentWithoutLock(push: push);
+        return true;
+      });
+    } finally {
       _syncFromRecentLock = false;
     }
   }
@@ -665,20 +745,20 @@ class AbModel {
 // #endregion
 
 // #region cache
-  _saveCache() {
-    try {
+  Future<bool> _saveCache() {
+    final revision = _sessionRevision;
+    _cacheWrite = _cacheWrite.then<bool>((_) async {
       final token = bind.mainGetLocalOption(key: 'access_token');
-      if (!ownsSession || token.isEmpty) return;
+      if (revision != _sessionRevision || !ownsSession || token.isEmpty) return false;
       var ab_entries = _serializeCache();
       Map<String, dynamic> m = <String, dynamic>{
         "access_token": token,
         "account_scope": accountScope,
         "ab_entries": ab_entries,
       };
-      bind.mainSaveAb(json: jsonEncode(m));
-    } catch (e) {
-      debugPrint('ab save:$e');
-    }
+      return bind.mainSaveAb(json: jsonEncode(m));
+    }).catchError((Object _) => false);
+    return _cacheWrite;
   }
 
   List<dynamic> _serializeCache() {
@@ -882,7 +962,7 @@ class AbModel {
     if (!book.initialized) await book.pullAb(quiet: false);
     if (!ownsSession || !identical(book, current)) return;
     _refreshTab();
-    _saveCache();
+    await _saveCache();
   }
 
   bool isCurrentAbFull(bool warn) {
@@ -987,6 +1067,7 @@ abstract class BaseAb {
   var abPulling =
       false; // Tracks whether a pull operation is currently in progress to prevent concurrent pulls. Unlike abLoading, this is not tied to UI updates.
   bool initialized = false;
+  int _hashRevision = 0;
 
   String name();
 
@@ -1111,6 +1192,7 @@ class LegacyAb extends BaseAb {
   @override
   Future<bool> pullAbImpl({quiet = false}) async {
     bool ret = false;
+    final revision = _hashRevision;
     final api = "${await bind.mainGetApiServer()}/api/ab";
     int? statusCode;
     try {
@@ -1118,6 +1200,7 @@ class LegacyAb extends BaseAb {
       authHeaders['Content-Type'] = "application/json";
       authHeaders['Accept-Encoding'] = "gzip";
       final resp = await http.get(Uri.parse(api), headers: authHeaders);
+      if (revision != _hashRevision) return true;
       statusCode = resp.statusCode;
       if (resp.body.toLowerCase() == "null") {
         // normal reply, empty ab return null
@@ -1255,12 +1338,13 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> changeAlias({required String id, required String alias}) async {
-    final it = peers.where((element) => element.id == id);
-    if (it.isEmpty) {
-      return false;
-    }
-    it.first.alias = alias;
-    return await pushAb();
+    final peer = peers.firstWhereOrNull((element) => element.id == id);
+    if (peer == null) return false;
+    final old = peer.alias;
+    peer.alias = alias;
+    final ok = await pushAb(toastIfSucc: false, toastIfFail: false);
+    if (!ok) peer.alias = old;
+    return ok;
   }
 
   @override
@@ -1319,18 +1403,13 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> changePersonalHashPassword(String id, String hash) async {
-    bool changed = false;
-    final it = peers.where((element) => element.id == id);
-    if (it.isNotEmpty) {
-      if (it.first.hash != hash) {
-        it.first.hash = hash;
-        changed = true;
-      }
-    }
-    if (changed) {
-      return await pushAb(toastIfSucc: false, toastIfFail: false);
-    }
-    return true;
+    final peer = peers.firstWhereOrNull((element) => element.id == id);
+    if (peer == null || peer.hash == hash) return true;
+    final old = peer.hash;
+    peer.hash = hash;
+    final ok = await pushAb(toastIfSucc: false, toastIfFail: false);
+    if (!ok) peer.hash = old;
+    return ok;
   }
 
   @override
@@ -1520,10 +1599,12 @@ class Ab extends BaseAb {
   @override
   Future<bool> pullAbImpl({quiet = false}) async {
     bool ret = true;
+    final revision = _hashRevision;
     List<Peer> tmpPeers = [];
     if (!await _fetchPeers(tmpPeers, quiet: quiet)) {
       ret = false;
     }
+    if (revision != _hashRevision) return true;
     peers.value = tmpPeers;
     List<AbTag> tmpTags = [];
     if (!await _fetchTags(tmpTags, quiet: quiet)) {

@@ -1528,13 +1528,32 @@ pub fn main_set_card_option(id: String, key: String, value: String, peer_scope: 
     let Some(scope) = checked_peer_scope(&peer_scope) else {
         return false;
     };
-    set_peer_option_in(id, key, value, &scope);
-    true
+    PeerConfig::set_options_in(&id, &scope, &[(&key, &value)]).is_ok()
+}
+
+pub fn main_set_card_rdp(
+    id: String,
+    port: String,
+    username: String,
+    password: String,
+    peer_scope: String,
+) -> bool {
+    let Some(scope) = checked_peer_scope(&peer_scope) else {
+        return false;
+    };
+    PeerConfig::set_options_in(
+        &id,
+        &scope,
+        &[("rdp_port", &port), ("rdp_username", &username), ("rdp_password", &password)],
+    ).is_ok()
 }
 
 pub fn main_set_peer_option_sync(id: String, key: String, value: String) -> SyncReturn<bool> {
-    set_peer_option(id, key, value);
-    SyncReturn(true)
+    SyncReturn(PeerConfig::set_options_in(
+        &id,
+        &config::PeerScope::current(),
+        &[(&key, &value)],
+    ).is_ok())
 }
 
 pub fn main_set_peer_alias(id: String, alias: String, peer_scope: String) -> bool {
@@ -1554,8 +1573,7 @@ pub fn main_forget_password(id: String, peer_scope: String) -> bool {
     let Some(scope) = checked_peer_scope(&peer_scope) else {
         return false;
     };
-    forget_password_in(id, &scope);
-    true
+    PeerConfig::forget_password_in(&id, &scope).is_ok()
 }
 
 pub fn main_peer_has_password(id: String) -> bool {
@@ -2043,14 +2061,10 @@ pub fn main_start_dbus_server() {
     }
 }
 
-pub fn main_save_ab(json: String) {
-    if json.len() > 1024 {
-        std::thread::spawn(|| {
-            config::Ab::store(json);
-        });
-    } else {
-        config::Ab::store(json);
-    }
+pub fn main_save_ab(json: String) -> bool {
+    // The bridge already runs this on a worker. Complete the future only
+    // after the replace, so older snapshots cannot finish out of order.
+    config::Ab::store(json).is_ok()
 }
 
 pub fn main_clear_ab() {
@@ -2230,9 +2244,9 @@ pub fn session_get_audit_server_sync(session_id: SessionID, typ: String) -> Sync
     SyncReturn(res)
 }
 
-pub fn session_send_note(session_id: SessionID, note: String) {
+pub fn session_send_note(session_id: SessionID, connection_id: String, note: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.send_note(note)
+        session.send_note_for_connection(Some(&connection_id), note);
     }
 }
 
@@ -2244,9 +2258,14 @@ pub fn session_get_last_audit_note(session_id: SessionID) -> SyncReturn<String> 
     }
 }
 
-pub fn session_set_audit_guid(session_id: SessionID, guid: String) {
+pub fn session_set_audit_guid(session_id: SessionID, connection_id: String, guid: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        *session.audit_guid.lock().unwrap() = guid;
+        let login = session.lc.read().unwrap();
+        if login.session_id.to_string() == connection_id
+            && !login.audit_server("conn/active").is_empty()
+        {
+            *session.audit_guid.lock().unwrap() = guid;
+        }
     }
 }
 

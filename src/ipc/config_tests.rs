@@ -162,7 +162,9 @@ fn check_external_cache_retry() -> ResultType<()> {
 
 #[cfg(feature = "flutter")]
 fn check_delayed_card_actions(old: String) {
-    use crate::flutter_ffi::{main_forget_password, main_set_card_option, main_set_peer_alias};
+    use crate::flutter_ffi::{
+        main_forget_password, main_set_card_option, main_set_card_rdp, main_set_peer_alias,
+    };
     use crate::ui_interface::peer_context;
     use hbb_common::config::PeerConfig;
 
@@ -181,10 +183,22 @@ fn check_delayed_card_actions(old: String) {
     assert!(!loaded.options.contains_key(&key));
     assert_eq!(loaded.password, target.password);
     assert!(main_set_card_option(id.clone(), key.clone(), "Y".into(), current.clone()));
-    assert!(main_forget_password(id.clone(), current));
+    assert!(main_set_card_rdp(
+        id.clone(), "3390".into(), "user".into(), "example".into(), current.clone()
+    ));
+    assert!(main_forget_password(id.clone(), current.clone()));
     let loaded = PeerConfig::load(&id);
     assert_eq!(loaded.options[&key], "Y");
     assert!(loaded.password.is_empty());
+    assert_eq!(loaded.options["rdp_password"], "example");
+    std::fs::write(PeerConfig::path(&id), "invalid = [").unwrap();
+    assert!(!main_set_peer_alias(id.clone(), "other".into(), current.clone()));
+    assert!(!main_set_card_option(id.clone(), key, "".into(), current.clone()));
+    assert!(!main_set_card_rdp(
+        id.clone(), "3389".into(), "".into(), "".into(), current.clone()
+    ));
+    assert!(!main_forget_password(id.clone(), current));
+    assert_eq!(std::fs::read_to_string(PeerConfig::path(&id)).unwrap(), "invalid = [");
     PeerConfig::remove(&id);
 }
 

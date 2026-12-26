@@ -96,7 +96,7 @@ class _AddressBookState extends State<AddressBook> {
                       child: Container(
                         width: double.infinity,
                         height: double.infinity,
-                        child: _buildTags(),
+                        child: const AddressBookTagGrid(isPortrait: false),
                       ),
                     ),
                     _buildAbPermission(),
@@ -130,7 +130,7 @@ class _AddressBookState extends State<AddressBook> {
                     _buildTagHeader().marginOnly(left: 8.0, right: 0),
                     Container(
                       width: double.infinity,
-                      child: _buildTags(),
+                      child: const AddressBookTagGrid(isPortrait: true),
                     ),
                   ],
                 ),
@@ -308,46 +308,6 @@ class _AddressBookState extends State<AddressBook> {
             child: build_more(context, invert: true)),
       ],
     );
-  }
-
-  Widget _buildTags() {
-    return Obx(() {
-      List tags;
-      if (gFFI.abModel.sortTags.value) {
-        tags = gFFI.abModel.currentAbTags.toList();
-        tags.sort();
-      } else {
-        tags = gFFI.abModel.currentAbTags.toList();
-      }
-      tags = [kUntagged, ...tags].toList();
-      final editPermission = gFFI.abModel.current.canWrite();
-      tagBuilder(String e) {
-        return AddressBookTag(
-            name: e,
-            tags: gFFI.abModel.selectedTags,
-            onTap: () {
-              if (gFFI.abModel.selectedTags.contains(e)) {
-                gFFI.abModel.selectedTags.remove(e);
-              } else {
-                gFFI.abModel.selectedTags.add(e);
-              }
-            },
-            showActionMenu: editPermission);
-      }
-
-      gridView(bool isPortrait) => DynamicGridView.builder(
-          shrinkWrap: isPortrait,
-          gridDelegate: SliverGridDelegateWithWrapping(),
-          itemCount: tags.length,
-          itemBuilder: (BuildContext context, int index) {
-            final e = tags[index];
-            return tagBuilder(e);
-          });
-      final maxHeight = max(MediaQuery.of(context).size.height / 6, 100.0);
-      return Obx(() => stateGlobal.isPortrait.isFalse
-          ? gridView(false)
-          : LimitedBox(maxHeight: maxHeight, child: gridView(true)));
-    });
   }
 
   Widget _buildPeersViews() {
@@ -750,6 +710,55 @@ class _AddressBookState extends State<AddressBook> {
   }
 }
 
+class AddressBookTagGrid extends StatelessWidget {
+  final bool isPortrait;
+
+  const AddressBookTagGrid({Key? key, required this.isPortrait})
+      : super(key: key);
+
+  @override
+  Widget build(BuildContext context) {
+    final grid = Obx(() {
+      final tags = gFFI.abModel.currentAbTags.toList();
+      if (gFFI.abModel.sortTags.value) tags.sort();
+      tags.insert(0, kUntagged);
+      final editPermission = gFFI.abModel.current.canWrite();
+      final selected = gFFI.abModel.selectedTags;
+      return LayoutBuilder(builder: (context, constraints) {
+        // The wrapping delegate measures children with unbounded width.
+        // Cap each tag including its margins, leaving short tags compact.
+        final limit = BoxConstraints(maxWidth: constraints.maxWidth);
+        return DynamicGridView.builder(
+          shrinkWrap: isPortrait,
+          gridDelegate: SliverGridDelegateWithWrapping(),
+          itemCount: tags.length,
+          itemBuilder: (context, index) {
+            final name = tags[index];
+            return ConstrainedBox(
+              constraints: limit,
+              child: AddressBookTag(
+                name: name,
+                tags: selected,
+                onTap: () {
+                  if (selected.contains(name)) {
+                    selected.remove(name);
+                  } else {
+                    selected.add(name);
+                  }
+                },
+                showActionMenu: editPermission,
+              ),
+            );
+          },
+        );
+      });
+    });
+    if (!isPortrait) return grid;
+    final maxHeight = max(MediaQuery.of(context).size.height / 6, 100.0);
+    return LimitedBox(maxHeight: maxHeight, child: grid);
+  }
+}
+
 class AddressBookTag extends StatelessWidget {
   final String name;
   final RxList<dynamic> tags;
@@ -777,6 +786,7 @@ class AddressBookTag extends StatelessWidget {
     const double radius = 8;
     final isUnTagged = name == kUntagged;
     final showAction = showActionMenu && !isUnTagged;
+    final label = isUnTagged ? translate(name) : name;
     return GestureDetector(
       onTap: onTap,
       onTapDown: showAction ? setPosition : null,
@@ -805,10 +815,20 @@ class AddressBookTag extends StatelessWidget {
                               : gFFI.abModel.getCurrentAbTagColor(name)),
                     ).marginOnly(right: radius / 2),
                   Expanded(
-                    child: Text(isUnTagged ? translate(name) : name,
-                        style: TextStyle(
-                            overflow: TextOverflow.ellipsis,
-                            color: tags.contains(name) ? Colors.white : null)),
+                    child: Tooltip(
+                      message: label,
+                      excludeFromSemantics: true,
+                      waitDuration: const Duration(milliseconds: 500),
+                      // Keep long press available for the edit menu.
+                      triggerMode: showAction
+                          ? TooltipTriggerMode.manual
+                          : TooltipTriggerMode.longPress,
+                      child: Text(label,
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                              color: tags.contains(name) ? Colors.white : null)),
+                    ),
                   ),
                 ],
               ),

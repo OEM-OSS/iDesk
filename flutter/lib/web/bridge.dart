@@ -1135,6 +1135,15 @@ class IDeskImpl {
         mainSetPeerOptionSync(id: id, key: key, value: value, hint: hint);
   }
 
+  // Native Windows RDP settings are unavailable in a browser.
+  Future<bool> mainSetCardRdp(
+      {required String id,
+      required String port,
+      required String username,
+      required String password,
+      required String peerScope,
+      dynamic hint}) async => false;
+
   Future<bool> mainSetPeerAlias(
       {required String id,
       required String alias,
@@ -1364,8 +1373,8 @@ class IDeskImpl {
     throw UnimplementedError("mainStartDbusServer");
   }
 
-  Future<void> mainSaveAb({required String json, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['save_ab', json]));
+  Future<bool> mainSaveAb({required String json, dynamic hint}) async {
+    return js.context.callMethod('setByName', ['save_ab', json]) != false;
   }
 
   Future<void> mainClearAb({dynamic hint}) {
@@ -1435,9 +1444,15 @@ class IDeskImpl {
   }
 
   Future<void> sessionSendNote(
-      {required UuidValue sessionId, required String note, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['send_note', note]));
+      {required UuidValue sessionId,
+      required String connectionId,
+      required String note,
+      dynamic hint}) {
+    return Future(() {
+      if (sessionGetConnSessionId(sessionId: sessionId) == connectionId) {
+        js.context.callMethod('setByName', ['send_note', note]);
+      }
+    });
   }
 
   Future<String> sessionAlternativeCodecs(
@@ -2106,9 +2121,15 @@ class IDeskImpl {
   }
 
   Future<void> sessionSetAuditGuid(
-      {required UuidValue sessionId, required String guid, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['audit_guid', guid]));
+      {required UuidValue sessionId,
+      required String connectionId,
+      required String guid,
+      dynamic hint}) {
+    return Future(() {
+      if (sessionGetConnSessionId(sessionId: sessionId) == connectionId) {
+        js.context.callMethod('setByName', ['audit_guid', guid]);
+      }
+    });
   }
 
   String sessionGetAuditGuid({required UuidValue sessionId, dynamic hint}) {

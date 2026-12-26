@@ -886,14 +886,14 @@ abstract class BasePeerCard extends StatelessWidget {
             onSubmit: (String newName) async {
               if (_source.active && newName != oldName) {
                 if (tab == PeerTabIndex.ab) {
-                  await gFFI.abModel.changeAlias(id: id, alias: newName);
-                  if (!_source.active) return;
+                  final updated = await gFFI.abModel.changeAlias(id: id, alias: newName);
+                  if (!_cardSaved(_source, updated)) return;
                 }
                 final saved = await bind.mainSetPeerAlias(
                     id: id, alias: newName, peerScope: _source.peerScope);
-                if (saved && _source.active && tab != PeerTabIndex.ab) {
+                if (_cardSaved(_source, saved)) {
                   showToast(translate('Successful'));
-                  _update();
+                  if (tab != PeerTabIndex.ab) _update();
                 }
               }
             });
@@ -966,18 +966,9 @@ abstract class BasePeerCard extends StatelessWidget {
       ),
       proc: () async {
         if (!_source.active) return;
-        bool succ = await gFFI.abModel.changePersonalHashPassword(id, '');
-        if (!_source.active) return;
-        final cleared = await bind.mainForgetPassword(
-            id: id, peerScope: _source.peerScope);
-        if (!cleared || !_source.active) return;
-        if (succ) {
+        final cleared = await gFFI.abModel.forgetPassword(id, _source.peerScope);
+        if (_cardSaved(_source, cleared, operation: 'Forget Password')) {
           showToast(translate('Successful'));
-        } else {
-          if (tab.index == PeerTabIndex.ab.index) {
-            BotToast.showText(
-                contentColor: Colors.red, text: translate("Failed"));
-          }
         }
       },
       padding: menuPadding,
@@ -1090,7 +1081,8 @@ class RecentPeerCard extends BasePeerCard {
     if (isMobile || isDesktop || isWebDesktop) {
       menuItems.add(_renameAction(peer.id));
     }
-    if (await bind.mainPeerHasPassword(id: peer.id)) {
+    if (await bind.mainPeerHasPassword(id: peer.id) ||
+        gFFI.abModel.hasPersonalPassword(peer.id)) {
       menuItems.add(_unrememberPasswordAction(peer.id));
     }
 
@@ -1133,7 +1125,8 @@ class FavoritePeerCard extends BasePeerCard {
     if (isMobile || isDesktop || isWebDesktop) {
       menuItems.add(_renameAction(peer.id));
     }
-    if (await bind.mainPeerHasPassword(id: peer.id)) {
+    if (await bind.mainPeerHasPassword(id: peer.id) ||
+        gFFI.abModel.hasPersonalPassword(peer.id)) {
       menuItems.add(_unrememberPasswordAction(peer.id));
     }
     menuItems.add(_rmFavAction(peer.id, () async {
@@ -1214,7 +1207,9 @@ class AddressBookPeerCard extends BasePeerCard {
       if (isMobile || isDesktop || isWebDesktop) {
         menuItems.add(_renameAction(peer.id));
       }
-      if (gFFI.abModel.current.isPersonal() && peer.hash.isNotEmpty) {
+      if (gFFI.abModel.current.isPersonal() &&
+          (gFFI.abModel.hasPersonalPassword(peer.id) ||
+              await bind.mainPeerHasPassword(id: peer.id))) {
         menuItems.add(_unrememberPasswordAction(peer.id));
       }
       if (!gFFI.abModel.current.isPersonal()) {
@@ -1365,12 +1360,22 @@ class MyGroupPeerCard extends BasePeerCard {
   void _update() => gFFI.groupModel.pull();
 }
 
+bool _cardSaved(PeerAction source, bool saved, {String operation = 'Save'}) {
+  if (!source.active) return false;
+  if (!saved) {
+    BotToast.showText(
+        contentColor: Colors.red,
+        text: '${translate(operation)} · ${translate('Failed')}');
+  }
+  return saved;
+}
+
 Future<bool> _setCardOption(
     PeerAction source, String id, String key, String value) async {
   if (!source.active) return false;
   final saved = await bind.mainSetCardOption(
       id: id, key: key, value: value, peerScope: source.peerScope);
-  return saved && source.active;
+  return _cardSaved(source, saved);
 }
 
 void _rdpDialog(String id, PeerAction source) async {
@@ -1391,12 +1396,19 @@ void _rdpDialog(String id, PeerAction source) async {
       String port = portController.text.trim();
       String username = userController.text;
       String password = passwordController.text;
-      if (await _setCardOption(source, id, 'rdp_port', port) &&
-          await _setCardOption(source, id, 'rdp_username', username) &&
-          await _setCardOption(source, id, 'rdp_password', password)) {
-        showToast(translate('Successful'));
+      if (!source.active) {
+        close();
+        return;
       }
-      close();
+      final saved = await bind.mainSetCardRdp(
+          id: id, port: port, username: username, password: password,
+          peerScope: source.peerScope);
+      if (_cardSaved(source, saved)) {
+        showToast(translate('Successful'));
+        close();
+      } else if (!source.active) {
+        close();
+      }
     }
 
     return CustomAlertDialog(
@@ -1608,7 +1620,8 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
         alias: peer.alias,
         peerScope: action.peerScope,
       );
-      if (!saved) return;
+      // A failed convenience copy must not block an otherwise valid connection.
+      _cardSaved(action, saved);
     }
     if (!action.active) return;
     if (!gFFI.abModel.current.isPersonal()) {
