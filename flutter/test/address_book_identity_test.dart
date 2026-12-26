@@ -1,9 +1,10 @@
 import 'dart:async';
 import 'dart:convert';
 
-import 'package:flutter/widgets.dart' show BuildContext;
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:idesk/common.dart';
+import 'package:idesk/common/widgets/address_book.dart';
 import 'package:idesk/common/widgets/autocomplete.dart';
 import 'package:idesk/common/widgets/peer_card.dart';
 import 'package:idesk/consts.dart';
@@ -278,6 +279,56 @@ void main() {
     binding.cleared.clear();
     gFFI.userModel.userName.value = 'user';
     gFFI.peerTabModel.setCurrentTab(PeerTabIndex.ab.index);
+  });
+
+  testWidgets('long tags fit the panel while short tags share a row',
+      (tester) async {
+    final model = gFFI.abModel;
+    final label = '标签QA' * 16;
+    model.addressbooks[model.currentKey] = DummyAb()
+      ..tags.addAll([label, 'A', 'B']);
+
+    Future<void> showPanel(double width, {bool portrait = false}) async {
+      await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+          body: Column(children: [
+            SizedBox(
+              width: width,
+              height: portrait ? null : 240,
+              child: AddressBookTagGrid(isPortrait: portrait),
+            ),
+          ]),
+        ),
+      ));
+      await tester.pumpAndSettle();
+    }
+
+    final text = find.text(label);
+    final tag = find.ancestor(of: text, matching: find.byType(AddressBookTag));
+    final gestures =
+        find.descendant(of: tag, matching: find.byType(GestureDetector));
+    await showPanel(300);
+    expect(tester.getSize(tag).width, 300);
+    await showPanel(150);
+    expect(tester.getSize(tag).width, 150);
+    expect(tester.getTopLeft(find.text('A')).dy,
+        tester.getTopLeft(find.text('B')).dy);
+    expect(tester.widget<Text>(text).maxLines, 1);
+    expect(tester.widget<Text>(text).overflow, TextOverflow.ellipsis);
+    expect(tester.widget<Tooltip>(find.byTooltip(label)).triggerMode,
+        TooltipTriggerMode.longPress);
+    expect(tester.widget<GestureDetector>(gestures).onSecondaryTap, isNull);
+    await tester.tap(text);
+    await tester.pump();
+    expect(model.selectedTags, [label]);
+
+    model.addressbooks[model.currentKey] = LegacyAb()..tags.add(label);
+    await showPanel(360, portrait: true);
+    expect(tester.getSize(tag).width, 360);
+    expect(tester.widget<Tooltip>(find.byTooltip(label)).triggerMode,
+        TooltipTriggerMode.manual);
+    expect(tester.widget<GestureDetector>(gestures).onLongPress, isNotNull);
+    expect(tester.widget<GestureDetector>(gestures).onSecondaryTap, isNotNull);
   });
 
   test('a failed local forget leaves the personal book untouched', () async {
