@@ -321,7 +321,7 @@ pub struct PeerConfig {
     #[serde(default, deserialize_with = "deserialize_vec_u8")]
     pub password: Vec<u8>,
     // A successful forget retires credential snapshots from older sessions.
-    // The counter is local to this peer file, including its server scope.
+    // The counter stays local to the peer's storage scope, even after removal.
     #[serde(default)]
     pub password_revision: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
@@ -2042,6 +2042,21 @@ impl Config {
 const PEERS: &str = "peers";
 static PEER_CONFIG_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
+// Deleting a recent entry must not make revision-zero login windows current
+// again. Only keep a counter, outside the list of peer TOML files.
+#[derive(Default, Serialize, Deserialize)]
+struct RemovedPeerRevision {
+    password_revision: u64,
+}
+
+impl RemovedPeerRevision {
+    fn path(peer: &Path) -> PathBuf {
+        use sha2::{Digest, Sha256};
+        let name = peer.file_name().unwrap_or_default().to_string_lossy();
+        peer.with_file_name(format!(".{:x}.rev", Sha256::digest(name.as_bytes())))
+    }
+}
+
 /// Keep explicit destinations in their existing locations. An unqualified ID
 /// only identifies a peer within one server. Old unscoped IDs stay on disk but
 /// cannot safely be assigned to whichever server happens to be selected now.
@@ -2097,9 +2112,30 @@ impl PeerConfig {
         Self::read_in(id, scope, true)
     }
 
+    fn read_stored(path: &Path) -> Result<Self> {
+        match confy::load_path(path) {
+            Ok(config) => Ok(config),
+            Err(confy::ConfyError::GeneralLoadError(e))
+                if e.kind() == std::io::ErrorKind::NotFound =>
+            {
+                let removed: RemovedPeerRevision = try_load_path(RemovedPeerRevision::path(path))?;
+                Ok(Self {
+                    password_revision: removed.password_revision,
+                    ..Default::default()
+                })
+            }
+            Err(confy::ConfyError::BadTomlData(_)) => Err(anyhow!("Invalid peer settings")),
+            Err(err) => Err(err.into()),
+        }
+    }
+
     fn read_in(id: &str, scope: &PeerScope, migrate_credentials: bool) -> PeerConfig {
         let _lock = CONFIG.read().unwrap();
-        match confy::load_path(scope.path(id)) {
+        let stored = {
+            let _write = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+            Self::read_stored(&scope.path(id))
+        };
+        match stored {
             Ok(config) => {
                 let mut config: PeerConfig = config;
                 config.scope = scope.clone();
@@ -2126,11 +2162,12 @@ impl PeerConfig {
                 config
             }
             Err(err) => {
-                if !matches!(&err, confy::ConfyError::GeneralLoadError(io) if io.kind() == std::io::ErrorKind::NotFound) {
-                    log::error!("Failed to load peer config '{}': {}", id, err);
-                }
+                log::error!("Failed to load peer config '{}': {}", id, err);
                 Self {
                     scope: scope.clone(),
+                    // Fail closed on an unreadable record or removal marker.
+                    // This sentinel is outside the TOML integer range.
+                    password_revision: u64::MAX,
                     ..Default::default()
                 }
             }
@@ -2160,7 +2197,7 @@ impl PeerConfig {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let path = self.scope.path(id);
         // A malformed peer record cannot safely be treated as revision zero.
-        let stored = try_load_path::<Self>(path.clone())?;
+        let stored = Self::read_stored(&path)?;
         if stored.password_revision != self.password_revision {
             return Err(anyhow!("Peer credentials changed during save"));
         }
@@ -2177,16 +2214,26 @@ impl PeerConfig {
     ) -> Result<()> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let path = scope.path(id);
-        let mut stored: Self = try_load_path(path.clone())?;
+        let mut stored = Self::read_stored(&path)?;
         edit(&mut stored)?;
         stored.commit_locked(id, &path)
     }
 
     // Called under PEER_CONFIG_WRITE_LOCK with credentials in storage form.
     fn commit_locked(&self, id: &str, path: &Path) -> Result<()> {
+        self.replace_stored(path)?;
+        NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
+        Ok(())
+    }
+
+    fn replace_stored(&self, path: &Path) -> Result<()> {
         let staged = StagedConfig::write(path, self)?;
         fs::rename(&staged.0, path).context("Could not replace peer settings")?;
-        NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
+        if self.password_revision != 0 {
+            // The replacement now carries the counter. A leftover marker is
+            // harmless if cleanup fails, since the peer file takes priority.
+            let _ = fs::remove_file(RemovedPeerRevision::path(path));
+        }
         Ok(())
     }
 
@@ -2231,7 +2278,7 @@ impl PeerConfig {
     ) -> crate::ResultType<()> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let path = self.scope.path(id);
-        let mut stored: Self = try_load_path(path.clone())?;
+        let mut stored = Self::read_stored(&path)?;
         let update = |config: &mut Self| {
             let key = keys::OPTION_ALLOW_WAYLAND_KEYBOARD;
             if allowed {
@@ -2241,7 +2288,7 @@ impl PeerConfig {
             }
         };
         update(&mut stored);
-        store_path(path, stored)?;
+        stored.replace_stored(&path)?;
         update(self);
         Ok(())
     }
@@ -2252,7 +2299,7 @@ impl PeerConfig {
 
     pub fn get_trusted_device_in(id: &str, scope: &PeerScope) -> crate::ResultType<String> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        let config: Self = try_load_path(scope.path(id))?;
+        let config = Self::read_stored(&scope.path(id))?;
         Ok(config.trusted_device_v2)
     }
 
@@ -2272,10 +2319,10 @@ impl PeerConfig {
     ) -> crate::ResultType<()> {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let path = scope.path(id);
-        let mut config: Self = try_load_path(path.clone())?;
+        let mut config = Self::read_stored(&path)?;
         config.trusted_device_v2 = value;
         config.info = info;
-        store_path(path, config)
+        config.replace_stored(&path)
     }
 
     pub fn remove(id: &str) {
@@ -2285,10 +2332,31 @@ impl PeerConfig {
     pub fn remove_in(id: &str, scope: &PeerScope) -> bool {
         let path = scope.path(id);
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        if let Err(err) = Self::retain_forgotten_revision(&path) {
+            log::error!("Could not preserve forgotten peer state: {}", err);
+            return false;
+        }
         match fs::remove_file(path) {
             Ok(()) => true,
             Err(error) => error.kind() == std::io::ErrorKind::NotFound,
         }
+    }
+
+    fn retain_forgotten_revision(path: &Path) -> Result<()> {
+        // Ordinary removals still leave no files behind. Removing an already
+        // absent record must not discard an existing removal marker.
+        let stored: Self = try_load_path(path.to_owned())?;
+        if stored.password_revision == 0 {
+            return Ok(());
+        }
+        let next = RemovedPeerRevision {
+            password_revision: stored.password_revision.checked_add(1)
+                .ok_or_else(|| anyhow!("Invalid peer credential revision"))?,
+        };
+        let marker = RemovedPeerRevision::path(path);
+        let staged = StagedConfig::write(&marker, &next)?;
+        fs::rename(&staged.0, marker).context("Could not retain peer credential revision")?;
+        Ok(())
     }
 
     pub fn path(id: &str) -> PathBuf {
@@ -3666,6 +3734,7 @@ mod tests {
         assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
         assert!(PeerConfig::remove_in(&id, &a));
         assert!(!a.path(&id).exists());
+        assert!(!RemovedPeerRevision::path(&a.path(&id)).exists());
         assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
         fs::remove_file(b.path(&id)).unwrap();
     }
@@ -3735,6 +3804,62 @@ mod tests {
         assert_eq!(PeerConfig::load_in(&id, &b).password, other.password);
         fs::remove_file(a.path(&id)).unwrap();
         fs::remove_file(b.path(&id)).unwrap();
+    }
+
+    #[test]
+    fn removing_a_forgotten_peer_retains_only_its_scoped_revision() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = format!("remove-test-{}", rand::random::<u64>());
+        let a = PeerScope("removed-a".into());
+        let b = PeerScope("removed-b".into());
+        let path = a.path(&id);
+        let marker = RemovedPeerRevision::path(&path);
+        let mut original = PeerConfig::load_in(&id, &a);
+        original.password = vec![1; 32];
+        original.options.insert("alias".into(), "old name".into());
+        original.try_store(&id).unwrap();
+        PeerConfig::forget_password_in(&id, &a).unwrap();
+        let cleared = PeerConfig::load_in(&id, &a);
+
+        // No way to save the counter: keep the original record intact.
+        fs::create_dir(&marker).unwrap();
+        assert!(!PeerConfig::remove_in(&id, &a));
+        assert!(path.is_file());
+        fs::remove_dir(&marker).unwrap();
+        assert!(PeerConfig::remove_in(&id, &a));
+        assert!(PeerConfig::remove_in(&id, &a));
+        assert!(!path.exists());
+        assert!(!marker.file_name().unwrap().to_string_lossy().contains(&id));
+        let data = fs::read_to_string(&marker).unwrap();
+        assert_eq!(data.trim(), "password_revision = 2");
+        let removed = PeerConfig::load_in(&id, &a);
+        assert!(removed.password.is_empty());
+        assert_ne!(removed.options.get("alias").map(String::as_str), Some("old name"));
+        assert!(removed.password_revision > cleared.password_revision);
+        assert_eq!(PeerConfig::load_in(&id, &b).password_revision, 0);
+        assert!(original.try_store(&id).is_err());
+        assert!(cleared.try_store(&id).is_err());
+
+        fs::write(&marker, "invalid = [").unwrap();
+        assert_ne!(PeerConfig::load_in(&id, &a).password_revision, 0);
+        assert!(original.try_store(&id).is_err());
+        fs::write(&marker, data).unwrap();
+        PeerConfig::set_options_in(&id, &a, &[("alias", "new name")]).unwrap();
+        assert!(!marker.exists());
+        assert_eq!(PeerConfig::load_in(&id, &a).password_revision, removed.password_revision);
+        assert!(original.try_store(&id).is_err());
+
+        // The trusted-device path can be the first write of a new session.
+        assert!(PeerConfig::remove_in(&id, &a));
+        PeerConfig::set_trusted_device_in(&id, &a, "grant".into(), Default::default()).unwrap();
+        assert!(!marker.exists());
+        let mut fresh = PeerConfig::load_in(&id, &a);
+        assert!(fresh.password_revision > removed.password_revision);
+        fresh.password = vec![3; 32];
+        fresh.try_store(&id).unwrap();
+        assert!(removed.try_store(&id).is_err());
+        assert_eq!(PeerConfig::load_in(&id, &a).password, fresh.password);
+        fs::remove_file(path).unwrap();
     }
 
     #[test]

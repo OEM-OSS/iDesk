@@ -1,6 +1,41 @@
 use super::*;
 use hbb_common::tcp::FramedStream;
 
+#[test]
+fn old_window_and_connection_token_stay_retired_after_removing_a_forgotten_peer() {
+    crate::trusted_devices::tests::initialize_config();
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut saved = PeerConfig::load(&id);
+    saved.password = vec![7; 32];
+    saved.try_store(&id).unwrap();
+    let open = |token: Option<String>| {
+        let mut login = LoginConfigHandler::default();
+        login.initialize(id.clone(), ConnType::DEFAULT_CONN, None, false, None, None, token, "");
+        login
+    };
+    let mut window = open(None);
+    window.password = window.config.password.clone();
+    let token = window.get_conn_token().unwrap();
+    assert_eq!(open(Some(token.clone())).password, saved.password);
+
+    PeerConfig::forget_password_in(&id, &saved.scope).unwrap();
+    assert!(PeerConfig::remove_in(&id, &saved.scope));
+    assert!(!PeerConfig::exists(&id));
+    let reopened = open(Some(token));
+    assert!(reopened.password.is_empty());
+    assert!(reopened.config.password.is_empty());
+    window.refresh_password_revision();
+    assert!(window.password.is_empty() && !window.remember);
+    assert!(window.get_conn_token().is_none());
+    assert!(saved.try_store(&id).is_err());
+
+    let mut next = reopened.config;
+    next.password = vec![8; 32];
+    next.try_store(&id).unwrap();
+    assert_eq!(PeerConfig::load(&id).password, next.password);
+    std::fs::remove_file(PeerConfig::path(&id)).unwrap();
+}
+
 #[tokio::test]
 async fn existing_legacy_consent_is_preserved_across_upgrades() {
     crate::trusted_devices::tests::initialize_config();
