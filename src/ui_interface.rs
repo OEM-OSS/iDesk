@@ -914,8 +914,11 @@ pub fn get_app_name() -> String {
 
 #[cfg(windows)]
 #[inline]
-pub fn create_shortcut(_id: String) {
-    crate::platform::windows::create_shortcut(&_id).ok();
+pub fn create_shortcut(id: String, context: &str) -> bool {
+    let Some(scope) = checked_peer_scope(context) else {
+        return false;
+    };
+    crate::platform::windows::create_shortcut(&id, scope.as_str()).is_ok()
 }
 
 #[cfg(any(target_os = "android", target_os = "ios", feature = "flutter"))]
@@ -927,8 +930,13 @@ pub fn discover() {
 }
 
 #[cfg(feature = "flutter")]
-pub fn peer_to_map(id: String, p: PeerConfig, for_ab: bool) -> HashMap<&'static str, String> {
+pub(crate) fn peer_to_map(
+    id: String,
+    p: PeerConfig,
+    owner: Option<&crate::client::AuditOwner>,
+) -> HashMap<&'static str, String> {
     use hbb_common::sodiumoxide::base64;
+    let sync_password = owner.is_some_and(|owner| owner.can_sync_password(&id, &p));
     let mut peer = HashMap::<&str, String>::from_iter([
         ("id", id),
         ("username", p.info.username.clone()),
@@ -939,8 +947,9 @@ pub fn peer_to_map(id: String, p: PeerConfig, for_ab: bool) -> HashMap<&'static 
             p.options.get("alias").unwrap_or(&"".to_owned()).to_owned(),
         ),
     ]);
-    if for_ab {
+    if sync_password {
         peer.insert("hash", base64::encode(p.password, base64::Variant::Original));
+        peer.insert("password_sync_tag", p.password_sync_tag);
     }
     peer
 }

@@ -7,8 +7,8 @@ import 'package:idesk/models/state_model.dart';
 import 'package:idesk/utils/multi_window_manager.dart';
 import 'package:flutter_test/flutter_test.dart';
 
-const _peerId = '123456789';
-const _peerKey = '$_peerId/${kWindowPrefix}RemoteDesktop';
+const _session = '5b7b12f6-7229-411c-a3da-873a48f4d1a1';
+const _peerKey = '$_session/${kWindowPrefix}RemoteDesktop';
 
 // A fullscreen window that is 1920x1053 and sits at (288, 169). The position is
 // deliberately different from the size, so a frame saved from the offset is
@@ -33,17 +33,17 @@ class _Binding extends Fake implements IDeskImpl {
   }
 
   @override
-  String mainGetPeerFlutterOptionSync(
-          {required String id, required String k, dynamic hint}) =>
-      peerFrames['$id/$k'] ?? '';
+  Future<String?> sessionGetFlutterOption(
+          {required SessionID sessionId, required String k, dynamic hint}) async =>
+      peerFrames['$sessionId/$k'] ?? '';
 
   @override
-  void mainSetPeerFlutterOptionSync(
-      {required String id,
+  Future<void> sessionSetFlutterOption(
+      {required SessionID sessionId,
       required String k,
       required String v,
-      dynamic hint}) {
-    peerFrames['$id/$k'] = v;
+      dynamic hint}) async {
+    peerFrames['$sessionId/$k'] = v;
   }
 
   @override
@@ -72,7 +72,7 @@ void main() {
       return null;
     });
     messenger.setMockMethodCallHandler(windowEventChannel, (call) async {
-      if (call.method == kWindowEventGetRemoteList) return _peerId;
+      if (call.method == kWindowEventGetSessionIdList) return [_session];
       return null;
     });
     addTearDown(() {

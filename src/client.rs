@@ -2806,6 +2806,9 @@ impl VideoHandler {
 enum PasswordSource {
     PersonalAb(Vec<u8>),
     SharedAb(String),
+    // Carried through reconnects and connection tokens. Never infer ownership
+    // from the account active when a saved password is reused.
+    Entered(String),
     Undefined,
 }
 
@@ -2862,14 +2865,14 @@ struct ConnToken {
 // A session can outlive a server switch or a new account login. Keep only
 // the original destination and a fingerprint, never a reusable bearer token.
 #[derive(PartialEq, Eq)]
-struct AuditOwner {
+pub(crate) struct AuditOwner {
     context: String,
     api: String,
     token_hash: [u8; 32],
 }
 
 impl AuditOwner {
-    fn current() -> Option<Self> {
+    pub(crate) fn current() -> Option<Self> {
         let context = crate::ui_interface::peer_context();
         let api = crate::ui_interface::get_api_server();
         let token = crate::get_local_option("access_token");
@@ -2888,12 +2891,70 @@ impl AuditOwner {
         })
     }
 
+    // Only this server login can authorize syncing this exact saved hash.
+    // The switch counter is transient; the peer file is already server scoped.
+    fn password_tag(&self, id: &str, revision: u64, password: &[u8]) -> String {
+        let mut digest = Sha256::new();
+        digest.update(b"idesk/ab-password/v1\0");
+        digest.update(self.token_hash);
+        digest.update(self.api.as_bytes());
+        digest.update([0]);
+        digest.update(id.as_bytes());
+        digest.update([0]);
+        digest.update(revision.to_be_bytes());
+        digest.update(password);
+        base64::encode(&digest.finalize()[..], base64::Variant::Original)
+    }
+
+    pub(crate) fn can_sync_password(&self, id: &str, peer: &PeerConfig) -> bool {
+        !peer.password.is_empty()
+            && !peer.password_sync_tag.is_empty()
+            && config::PeerScope::is_server_id(id)
+            && peer.password_sync_tag
+                == self.password_tag(id, peer.password_revision, &peer.password)
+    }
+
     fn endpoint(&self, current: Option<&Self>, typ: &str) -> String {
         if current != Some(self) || !matches!(typ, "conn" | "conn/active") {
             return String::new();
         }
         format!("{}/api/audit/{typ}", self.api)
     }
+}
+
+#[test]
+fn recent_password_sync_requires_the_original_login_and_credential() {
+    let owner = |token| AuditOwner {
+        context: "1:A".to_owned(),
+        api: "https://api.example".to_owned(),
+        token_hash: [token; 32],
+    };
+    let first = owner(1);
+    let second = owner(2);
+    let id = "123456";
+    let mut peer = PeerConfig::default();
+    peer.password = vec![7; 32];
+    assert!(!first.can_sync_password(id, &peer));
+    peer.password_sync_tag = first.password_tag(id, peer.password_revision, &peer.password);
+    assert!(first.can_sync_password(id, &peer));
+    assert!(!second.can_sync_password(id, &peer));
+    assert!(!first.can_sync_password("654321", &peer));
+    #[cfg(feature = "flutter")]
+    {
+        let recent = |login| crate::ui_interface::peer_to_map(id.to_owned(), peer.clone(), login);
+        assert!(recent(Some(&first)).contains_key("hash"));
+        for other in [None, Some(&second)] {
+            let data = recent(other);
+            assert!(!data.contains_key("hash"));
+            assert!(!data.contains_key("password_sync_tag"));
+            assert_eq!(data["id"], id);
+        }
+    }
+    peer.password_revision += 1;
+    assert!(!first.can_sync_password(id, &peer));
+    peer.password_revision -= 1;
+    peer.password[0] += 1;
+    assert!(!first.can_sync_password(id, &peer));
 }
 
 #[test]
@@ -3160,16 +3221,25 @@ impl LoginConfigHandler {
         self.config.scope.as_str() == Config::peer_scope()
     }
 
-    pub(crate) fn audit_server(&self, typ: &str) -> String {
-        let Some(owner) = &self.audit_owner else {
-            return String::new();
-        };
+    fn session_owner(&self) -> Option<&AuditOwner> {
+        let owner = self.audit_owner.as_ref()?;
         if self.other_server.is_some()
             || owner.context != format!("{}:{}", self.peer_epoch, self.config.scope.as_str())
         {
-            return String::new();
+            return None;
         }
-        owner.endpoint(AuditOwner::current().as_ref(), typ)
+        Some(owner)
+    }
+
+    fn active_owner(&self) -> Option<&AuditOwner> {
+        let owner = self.session_owner()?;
+        (AuditOwner::current().as_ref() == Some(owner)).then_some(owner)
+    }
+
+    pub(crate) fn audit_server(&self, typ: &str) -> String {
+        self.session_owner()
+            .map(|owner| owner.endpoint(AuditOwner::current().as_ref(), typ))
+            .unwrap_or_default()
     }
 
     /// Reload the settings for the original peer even if the global server changed.
@@ -3823,20 +3893,31 @@ impl LoginConfigHandler {
         if remember && update_password {
             // remember is true: use PeerConfig password or ui login
             // not sync shared password to recent
-            if !password.is_empty()
-                && password != password0
-                && !self.password_source.is_shared_ab(&password, &hash)
-            {
-                config.password = password.clone();
-                log::debug!("remember password of {}", self.id);
+            if !password.is_empty() && !self.password_source.is_shared_ab(&password, &hash) {
+                if password != password0 {
+                    config.password = password.clone();
+                    config.password_sync_tag.clear();
+                    log::debug!("remember password of {}", self.id);
+                }
+                if let PasswordSource::Entered(tag) = &self.password_source {
+                    // A connection token can outlive its originating login.
+                    // Reuse must not replace a newer owner's tag on disk.
+                    if self.active_owner().is_some_and(|owner| {
+                        owner.password_tag(&self.id, config.password_revision, &password) == *tag
+                    }) {
+                        config.password_sync_tag = tag.clone();
+                    }
+                }
             }
         } else if update_password {
             if self.password_source.is_personal_ab(&password) {
                 // sync personal ab password to recent automatically
                 config.password = password.clone();
+                config.password_sync_tag.clear();
                 log::debug!("save ab password of {} to recent", self.id);
             } else if !password0.is_empty() {
                 config.password = Default::default();
+                config.password_sync_tag.clear();
                 log::debug!("remove password of {}", self.id);
             }
         }
@@ -3880,14 +3961,15 @@ impl LoginConfigHandler {
         } else {
             #[cfg(feature = "flutter")]
             if update_password
-                && config::PeerScope::is_server_id(&self.id)
-                && self.owns_current_server()
-                && self.peer_epoch == Config::server_epoch()
-                && !self.config.password.is_empty()
+                && self
+                    .active_owner()
+                    .is_some_and(|owner| owner.can_sync_password(&self.id, &self.config))
+                && self.config.password == password
                 && !self.password_source.is_shared_ab(&password, &hash)
                 && !self.password_source.is_personal_ab(&password)
             {
-                let hash = base64::encode(&self.config.password, base64::Variant::Original);
+                // The main window re-reads the matching credential after any
+                // queued forget or account switch. Never queue the hash itself.
                 let evt: HashMap<&str, String> = HashMap::from([
                     ("name", "sync_peer_hash_password_to_personal_ab".to_string()),
                     (
@@ -3895,7 +3977,7 @@ impl LoginConfigHandler {
                         format!("{}:{}", self.peer_epoch, self.config.scope.as_str()),
                     ),
                     ("id", self.id.clone()),
-                    ("hash", hash),
+                    ("password_sync_tag", self.config.password_sync_tag.clone()),
                 ]);
                 let evt = serde_json::ser::to_string(&evt).unwrap_or_default();
                 crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, evt);
@@ -4970,7 +5052,9 @@ fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, passwo
     if !access_token.is_empty()
         && access_token == ab.access_token
         && ab.account_scope == crate::ui_interface::account_scope()
-        && lc.read().unwrap().owns_current_server()
+        && lc.read().unwrap().active_owner().is_some_and(|owner| {
+            owner.token_hash[..] == Sha256::digest(access_token.as_bytes())[..]
+        })
     {
         let id = lc.read().unwrap().id.clone();
         if let Some(ab) = ab.ab_entries.iter().find(|a| a.personal()) {
@@ -5047,13 +5131,24 @@ pub async fn handle_login_from_ui(
         }
         password2
     } else {
-        lc.write().unwrap().password_source = Default::default();
+        let mut login = lc.write().unwrap();
         let mut hasher = Sha256::new();
         hasher.update(password);
-        hasher.update(&lc.read().unwrap().hash.salt);
-        let res = hasher.finalize();
-        lc.write().unwrap().remember = remember;
-        res[..].into()
+        hasher.update(&login.hash.salt);
+        let res = hasher.finalize().to_vec();
+        login.remember = remember;
+        login.password_source = login
+            .active_owner()
+            .filter(|_| remember && config::PeerScope::is_server_id(&login.id))
+            .map(|owner| {
+                PasswordSource::Entered(owner.password_tag(
+                    &login.id,
+                    login.password_revision,
+                    &res,
+                ))
+            })
+            .unwrap_or_default();
+        res
     };
     lc.write().unwrap().password = hash_password.clone();
     let mut hasher2 = Sha256::new();

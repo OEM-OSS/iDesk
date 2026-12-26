@@ -1,6 +1,5 @@
 import 'dart:math';
 
-import 'package:bot_toast/bot_toast.dart';
 import 'package:dropdown_button2/dropdown_button2.dart';
 import 'package:dynamic_layouts/dynamic_layouts.dart';
 import 'package:flutter/material.dart';
@@ -376,10 +375,14 @@ class _AddressBookState extends State<AddressBook> {
   }
 
   void _showMenu(RelativeRect pos) {
-    final canWrite = gFFI.abModel.current.canWrite();
+    final book = gFFI.abModel.current;
+    final canWrite = book.canWrite();
     final items = [
       if (canWrite) getEntry(translate("Add ID"), addIdToCurrentAb),
-      if (canWrite) getEntry(translate("Add Tag"), abAddTag),
+      if (book.fullControl())
+        getEntry(translate("Add Tag"), () {
+          if (identical(book, gFFI.abModel.current)) abAddTag();
+        }),
       getEntry(translate("Unselect all tags"), gFFI.abModel.unsetSelectedTags),
       if (gFFI.abModel.legacyMode.value)
         sortMenuItem(), // It's already sorted after pulling down
@@ -639,32 +642,23 @@ class _AddressBookState extends State<AddressBook> {
 
   void abAddTag() async {
     final action = gFFI.peerTabModel.view;
-    var field = "";
-    var msg = "";
-    var isInProgress = false;
-    TextEditingController controller = TextEditingController(text: field);
+    final book = gFFI.abModel.current;
+    if (!book.fullControl()) return;
+    String? msg;
+    final controller = TextEditingController();
     gFFI.dialogManager.show((setState, close, context) {
-      submit() async {
-        setState(() {
-          msg = "";
-          isInProgress = true;
-        });
-        field = controller.text.trim();
-        if (field.isEmpty) {
-          // pass
-        } else {
-          final tags = field.trim().split(RegExp(r"[\s,;\n]+"));
-          field = tags.join(',');
-          for (var t in [kUntagged, translate(kUntagged)]) {
-            if (tags.contains(t)) {
-              BotToast.showText(
-                  contentColor: Colors.red, text: 'Tag name cannot be "$t"');
-              isInProgress = false;
-              return;
-            }
+      submit() {
+        final tags = controller.text.trim().split(RegExp(r"[\s,;]+"))
+            .where((t) => t.isNotEmpty).toList();
+        for (final tag in tags.isEmpty ? [''] : tags) {
+          final error = validateAbTag(tag);
+          if (error != null) {
+            setState(() => msg = error);
+            return;
           }
-          if (action.active) gFFI.abModel.addTags(tags);
-          // final currentPeers
+        }
+        if (action.active && identical(book, gFFI.abModel.current)) {
+          gFFI.abModel.addTags(tags);
         }
         close();
       }
@@ -683,9 +677,7 @@ class _AddressBookState extends State<AddressBook> {
                 Expanded(
                   child: TextField(
                     maxLines: null,
-                    decoration: InputDecoration(
-                      errorText: msg.isEmpty ? null : translate(msg),
-                    ),
+                    decoration: InputDecoration(errorText: msg),
                     controller: controller,
                     autofocus: true,
                   ).workaroundFreezeLinuxMint(),
@@ -695,8 +687,6 @@ class _AddressBookState extends State<AddressBook> {
             const SizedBox(
               height: 4.0,
             ),
-            // NOT use Offstage to wrap LinearProgressIndicator
-            if (isInProgress) const LinearProgressIndicator(),
           ],
         ),
         actions: [
@@ -722,7 +712,7 @@ class AddressBookTagGrid extends StatelessWidget {
       final tags = gFFI.abModel.currentAbTags.toList();
       if (gFFI.abModel.sortTags.value) tags.sort();
       tags.insert(0, kUntagged);
-      final editPermission = gFFI.abModel.current.canWrite();
+      final editPermission = gFFI.abModel.current.fullControl();
       final selected = gFFI.abModel.selectedTags;
       return LayoutBuilder(builder: (context, constraints) {
         // The wrapping delegate measures children with unbounded width.
@@ -838,23 +828,26 @@ class AddressBookTag extends StatelessWidget {
   }
 
   void _showMenu(BuildContext context, RelativeRect pos) {
+    final book = gFFI.abModel.current;
+    if (!book.fullControl()) return;
     final action = gFFI.peerTabModel.view;
+    bool canEdit() => action.active && identical(book, gFFI.abModel.current) &&
+        book.fullControl();
     final items = [
       getEntry(translate("Rename"), () {
         renameDialog(
             oldName: name,
             validator: (String? newName) {
-              if (newName == null || newName.isEmpty) {
-                return translate('Can not be empty');
-              }
-              if (newName != name &&
-                  gFFI.abModel.currentAbTags.contains(newName)) {
+              final tag = newName?.trim() ?? '';
+              final error = validateAbTag(tag);
+              if (error != null) return error;
+              if (tag != name && book.tags.contains(tag)) {
                 return translate('Already exists');
               }
               return null;
             },
             onSubmit: (String newName) {
-              if (action.active && name != newName) {
+              if (canEdit() && name != newName) {
                 gFFI.abModel.renameTag(name, newName);
               }
               Future.delayed(Duration.zero, () => Get.back());
@@ -882,12 +875,12 @@ class AddressBookTag extends StatelessWidget {
               dialogCancelButtonLabel: translate("Cancel")),
           showColorCode: true,
         );
-        if (action.active && oldColor != newColor) {
+        if (canEdit() && oldColor != newColor) {
           model.setTagColor(name, newColor);
         }
       }),
       getEntry(translate("Delete"), () {
-        if (action.active) gFFI.abModel.deleteTag(name);
+        if (canEdit()) gFFI.abModel.deleteTag(name);
         Future.delayed(Duration.zero, () => Get.back());
       }),
     ];

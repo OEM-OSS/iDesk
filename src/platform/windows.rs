@@ -2479,16 +2479,42 @@ fn get_shortcut_icon_location(install_dir: &str, exe: &str) -> String {
         .unwrap_or_default()
 }
 
-pub fn create_shortcut(id: &str) -> ResultType<()> {
-    if !crate::common::is_valid_untrusted_peer_id(id) {
+fn shortcut_target(id: &str, scope: &str) -> ResultType<(String, String)> {
+    if !crate::common::is_valid_untrusted_peer_id(id) || id.starts_with("--") {
         bail!("Invalid peer id for shortcut");
     }
+    let name = id.replace(':', "_");
+    if !config::PeerScope::is_server_id(id) {
+        return Ok((format!("iDesk - {name}"), format!("--connect {id}")));
+    }
+    if scope.len() != 64 || !scope.bytes().all(|c| c.is_ascii_hexdigit()) {
+        bail!("Invalid shortcut server scope");
+    }
+    Ok((
+        format!("iDesk - {name} ({})", &scope[..12]),
+        format!("--connect-scoped {id} {scope}"),
+    ))
+}
 
-    let exe = std::env::current_exe()?.to_str().unwrap_or("").to_owned();
-    // https://github.com/rustdesk/rustdesk/issues/13735
-    // Replace ':' with '_' for filename since ':' is not allowed in Windows filenames
-    // https://github.com/rustdesk/hbb_common/blob/8b0e25867375ba9e6bff548acf44fe6d6ffa7c0e/src/config.rs#L1384
-    let filename = id.replace(':', "_");
+#[test]
+fn shortcut_target_is_scoped_and_branded() {
+    let a = "a".repeat(64);
+    let b = "b".repeat(64);
+    let (name, args) = shortcut_target("123456", &a).unwrap();
+    assert!(name.starts_with("iDesk - 123456"));
+    assert_ne!(name, shortcut_target("123456", &b).unwrap().0);
+    assert_eq!(args, format!("--connect-scoped 123456 {a}"));
+    assert!(shortcut_target("123456", "").is_err());
+    assert!(shortcut_target("--password", &a).is_err());
+    assert!(shortcut_target("123456@host?key=data", &a).is_err());
+    assert_eq!(shortcut_target("192.0.2.1", &a).unwrap().1, "--connect 192.0.2.1");
+}
+
+pub fn create_shortcut(id: &str, scope: &str) -> ResultType<()> {
+    let (filename, arguments) = shortcut_target(id, scope)?;
+    let exe = std::env::current_exe()?.into_os_string().into_string()
+        .map_err(|_| anyhow!("Invalid executable path"))?;
+    let temporary = uuid::Uuid::new_v4().simple().to_string();
     let shortcut_icon_location = get_shortcut_icon_location("", &exe);
     let cscript = get_system_executable("cscript.exe")?;
     let shortcut = write_vbs(
@@ -2498,11 +2524,20 @@ Set oWS = WScript.CreateObject(\"WScript.Shell\")
 strDesktop = oWS.SpecialFolders(\"Desktop\")
 Set objFSO = CreateObject(\"Scripting.FileSystemObject\")
 sLinkFile = objFSO.BuildPath(strDesktop, \"{filename}.lnk\")
-Set oLink = oWS.CreateShortcut(sLinkFile)
+If objFSO.FileExists(sLinkFile) Then WScript.Quit 1
+strTemp = objFSO.BuildPath(strDesktop, \"iDesk-{temporary}.lnk\")
+Set oLink = oWS.CreateShortcut(strTemp)
     oLink.TargetPath = \"{exe}\"
-    oLink.Arguments = \"--connect {id}\"
+    oLink.Arguments = \"{arguments}\"
     {shortcut_icon_location}
 oLink.Save
+On Error Resume Next
+objFSO.MoveFile strTemp, sLinkFile
+If Err.Number <> 0 Then
+    objFSO.DeleteFile strTemp
+    WScript.Quit 1
+End If
+If Not objFSO.FileExists(sLinkFile) Then WScript.Quit 1
         "
         ),
         "connect_shortcut",
@@ -2512,7 +2547,9 @@ oLink.Save
         .creation_flags(CREATE_NO_WINDOW)
         .output();
     allow_err!(fs::remove_file(shortcut));
-    result?;
+    if !result?.status.success() {
+        bail!("Could not create desktop shortcut");
+    }
     Ok(())
 }
 

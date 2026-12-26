@@ -509,6 +509,12 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           .toList()
           .join(',');
     } else if (call.method == kWindowEventGetSessionIdList) {
+      if (call.arguments == 'ids-only') {
+        return tabController.state.value.tabs
+            .map((e) => (e.page as RemotePage).mountedSessionId?.toString())
+            .whereType<String>()
+            .toList();
+      }
       return tabController.state.value.tabs
           .map((e) => '${e.key},${(e.page as RemotePage).ffi.sessionId}')
           .toList()

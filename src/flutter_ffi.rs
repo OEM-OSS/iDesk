@@ -1612,7 +1612,7 @@ fn load_recent_peers(
     let peers = peers_next
         .0
         .drain(..)
-        .map(|(id, _, p)| peer_to_map(id, p, false));
+        .map(|(id, _, p)| peer_to_map(id, p, None));
     all_peers.extend(peers);
     peers_next.1
 }
@@ -1674,6 +1674,7 @@ pub fn main_load_recent_peers() {
 
 pub fn main_load_recent_peers_for_ab(filter: String) -> String {
     let source = crate::ui_interface::peer_context();
+    let owner = crate::client::AuditOwner::current();
     if source.is_empty() {
         return String::new();
     }
@@ -1687,9 +1688,11 @@ pub fn main_load_recent_peers_for_ab(filter: String) -> String {
         let peers: Vec<HashMap<&str, String>> = PeerConfig::peers(id_filters)
             .drain(..)
             .filter(|(id, _, _)| config::PeerScope::is_server_id(id))
-            .map(|(id, _, p)| peer_to_map(id, p, true))
+            .map(|(id, _, p)| peer_to_map(id, p, owner.as_ref()))
             .collect();
-        if source != crate::ui_interface::peer_context() {
+        if source != crate::ui_interface::peer_context()
+            || owner != crate::client::AuditOwner::current()
+        {
             return String::new();
         }
         return serde_json::ser::to_string(&peers).unwrap_or("".to_owned());
@@ -1749,7 +1752,7 @@ pub fn main_load_fav_peers() {
         }
         let peers: Vec<HashMap<&str, String>> = recent
             .into_iter()
-            .map(|(id, _, p)| peer_to_map(id, p, false))
+            .map(|(id, _, p)| peer_to_map(id, p, None))
             .collect();
 
         push_to_flutter(serde_json::ser::to_string(&peers).unwrap_or("".to_owned()));
@@ -2400,9 +2403,14 @@ pub fn main_wol(id: String) {
     crate::lan::send_wol(id)
 }
 
-pub fn main_create_shortcut(_id: String) {
+pub fn main_create_shortcut(id: String, peer_scope: String) -> bool {
     #[cfg(windows)]
-    create_shortcut(_id);
+    return create_shortcut(id, &peer_scope);
+    #[cfg(not(windows))]
+    {
+        let _ = (id, peer_scope);
+        false
+    }
 }
 
 pub fn cm_send_chat(conn_id: i32, msg: String) {
@@ -3204,6 +3212,9 @@ pub fn session_get_common(
     if let Some(s) = sessions::get_session_by_session_id(&session_id) {
         let v = if key == "is_screenshot_supported" {
             s.is_screenshot_supported().to_string()
+        } else if key == "port_forwards" {
+            // Match add/remove even if the main window has since switched servers.
+            serde_json::to_string(&s.load_config().port_forwards).ok()?
         } else if key == "login_method" {
             s.lc.read().unwrap().get_login_method().to_owned()
         } else {

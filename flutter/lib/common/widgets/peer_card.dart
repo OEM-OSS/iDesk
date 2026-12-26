@@ -808,9 +808,11 @@ abstract class BasePeerCard extends StatelessWidget {
         translate('Create desktop shortcut'),
         style: style,
       ),
-      proc: () {
-        bind.mainCreateShortcut(id: id);
-        showToast(translate('Successful'));
+      proc: () async {
+        if (!_source.active) return;
+        final created = await bind.mainCreateShortcut(
+            id: id, peerScope: _source.peerScope);
+        showToast(translate(created ? 'Successful' : 'Failed'));
       },
       padding: menuPadding,
       dismissOnClicked: true,

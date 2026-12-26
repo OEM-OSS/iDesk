@@ -559,7 +559,7 @@ impl UI {
 
     fn create_shortcut(&self, _id: String) {
         #[cfg(windows)]
-        create_shortcut(_id)
+        let _ = create_shortcut(_id, &crate::ui_interface::peer_context());
     }
 
     fn discover(&self) {

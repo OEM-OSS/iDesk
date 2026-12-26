@@ -139,11 +139,31 @@ class AllPeersLoader {
         _queryOnlineDebounce =
             queryOnlineDebounce ?? _defaultQueryOnlineDebounce;
 
-  void init(void Function(VoidCallback) setState, {VoidCallback? onInvalidate}) {
+  IDTextEditingController? _remoteId;
+  String get peerScope => _source?.$3 ?? '';
+
+  // The text field and suggestions must follow the same server. Do not let
+  // a delayed read overwrite typed input or a newer server's field.
+  Future<void> _restoreRemoteId() async {
+    final controller = _remoteId;
+    final scope = peerScope;
+    if (controller == null || scope.isEmpty || controller.text.isNotEmpty) return;
+    final last = await bind.mainGetLastRemoteId();
+    if (_isCleared || controller != _remoteId || scope != peerScope ||
+        scope != _currentSource.$3 || controller.text.isNotEmpty || last.isEmpty) {
+      return;
+    }
+    _scheduleSetState(() => controller.id = last);
+  }
+
+  void init(void Function(VoidCallback) setState,
+      {VoidCallback? onInvalidate, IDTextEditingController? remoteId}) {
     _setState = setState;
     _onInvalidate = onInvalidate;
     _source = _currentSource;
     _isCleared = false;
+    _remoteId = remoteId;
+    unawaited(_restoreRemoteId());
     gFFI.recentPeersModel.addListener(_mergeAllPeers);
     gFFI.lanPeersModel.addListener(_mergeAllPeers);
     gFFI.abModel.addPeerUpdateListener(_listenerKey, _mergeAllPeers);
@@ -161,6 +181,7 @@ class AllPeersLoader {
     gFFI.groupModel.removePeerUpdateListener(_listenerKey);
     platformFFI.unregisterEventHandler(_cbQueryOnlines, _listenerKey);
     _onInvalidate = null;
+    _remoteId = null;
     _source = null;
     _invalidate();
     _setState = null;
@@ -208,8 +229,13 @@ class AllPeersLoader {
     }
     final source = _currentSource;
     if (source != _source) {
+      final switched = source.$3 != peerScope;
       _source = source;
       _invalidate();
+      if (switched) {
+        _remoteId?.clear();
+        unawaited(_restoreRemoteId());
+      }
     }
     peers = mergeAutocompletePeers(
       addressBookPeers:

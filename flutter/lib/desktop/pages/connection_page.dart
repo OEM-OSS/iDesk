@@ -211,18 +211,9 @@ class _ConnectionPageState extends State<ConnectionPage>
   void initState() {
     super.initState();
     _allPeersLoader.init(setState,
+        remoteId: _idController,
         onInvalidate: () => _autocompleteOpts = const <Peer>[]);
     _idFocusNode.addListener(onFocusChanged);
-    if (_idController.text.isEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        final lastRemoteId = await bind.mainGetLastRemoteId();
-        if (lastRemoteId != _idController.id) {
-          setState(() {
-            _idController.id = lastRemoteId;
-          });
-        }
-      });
-    }
     Get.put<TextEditingController>(_idEditingController);
     Get.put<IDTextEditingController>(_idController);
     windowManager.addListener(this);
@@ -326,6 +317,7 @@ class _ConnectionPageState extends State<ConnectionPage>
       bool isTcpTunneling = false}) {
     var id = _idController.id;
     connect(context, id,
+        requestedPeerScope: _allPeersLoader.peerScope,
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
         isTerminal: isTerminal,
@@ -341,6 +333,7 @@ class _ConnectionPageState extends State<ConnectionPage>
         MenuEntryButton<String>(
           childBuilder: (style) => Text(translate(title), style: style),
           proc: () => connect(context, _idController.id,
+              requestedPeerScope: _allPeersLoader.peerScope,
               loginMethod: 'request-approval',
               isFileTransfer: isFileTransfer,
               isViewCamera: isViewCamera,

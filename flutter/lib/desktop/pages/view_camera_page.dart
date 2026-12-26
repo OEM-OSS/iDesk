@@ -68,6 +68,10 @@ class ViewCameraPage extends StatefulWidget {
 
   FFI get ffi => (_lastState.value! as _ViewCameraPageState)._ffi;
 
+  // A tab may be listed before its first build or during disposal.
+  SessionID? get mountedSessionId =>
+      _lastState.value?.mounted == true ? ffi.sessionId : null;
+
   @override
   State<ViewCameraPage> createState() {
     final state = _ViewCameraPageState(id);

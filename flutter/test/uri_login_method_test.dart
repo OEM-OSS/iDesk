@@ -1,9 +1,23 @@
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart' hide isLinux;
 import 'package:idesk/common.dart'
-    show handleUriLink, isLinux, isWeb, listenUniLinks, recentConnectionId, urlLinkToCmdArgs;
+    show handleUriLink, isLinux, isWeb, listenUniLinks, recentConnectionId,
+        shortcutMatchesScope, urlLinkToCmdArgs;
 
 void main() {
+  test('desktop shortcuts need the original server, not the original epoch', () {
+    final a = 'a' * 64;
+    final b = 'b' * 64;
+    expect(shortcutMatchesScope(a, '1:$a'), isTrue);
+    expect(shortcutMatchesScope(a, '25:$a'), isTrue);
+    expect(shortcutMatchesScope(a, '1:$b'), isFalse);
+    expect(shortcutMatchesScope(a, ''), isFalse);
+    expect(shortcutMatchesScope('', '1:'), isFalse);
+    expect(urlLinkToCmdArgs(Uri.parse('idesk://connect-scoped/123456?peer-scope=$a')),
+        ['--connect-scoped', '123456', a]);
+    expect(urlLinkToCmdArgs(Uri.parse('idesk://connect-scoped/123456')), isNull);
+  });
+
   test('recent connections keep dots and case on cold and warm starts', () {
     expect(recentConnectionId(r'C:\Users\Test User\192.168.0.25.iDesk', 'iDesk'),
         '192.168.0.25');

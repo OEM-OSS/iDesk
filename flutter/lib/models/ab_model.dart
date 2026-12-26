@@ -53,6 +53,21 @@ const _legacyAddressBookName = "Legacy address book";
 const _legacyKey = '@legacy';
 
 const kUntagged = "Untagged";
+const kMaxAbTagLength = 64;
+
+String? validateAbTag(String tag) {
+  if (tag.isEmpty) return translate('Can not be empty');
+  if (tag == kUntagged || tag == translate(kUntagged)) {
+    return translate('Already exists');
+  }
+  // Match the API's Unicode code-point limit, including non-BMP names.
+  if (tag.runes.length > kMaxAbTagLength) {
+    return translate('length %min% to %max%')
+        .replaceAll('%min%', '1')
+        .replaceAll('%max%', '$kMaxAbTagLength');
+  }
+  return null;
+}
 
 enum ForcePullAb {
   listAndCurrent,
@@ -543,20 +558,23 @@ class AbModel {
     });
   }
 
-  Future<bool> changePersonalHashPassword(String id, String hash) {
+  Future<bool> syncRememberedPassword(String id, String tag) {
     final sync = _PeerSync();
     return _serializeCredentials(() async {
-      if (hash.isEmpty || !sync.active || !ownsSession) return false;
-      if (!isWeb) {
-        // A delayed login event can arrive even after Forget has completed.
-        final raw = await bind.mainLoadRecentPeersForAb(filter: jsonEncode([id]));
-        if (!sync.active || raw.isEmpty) return false;
-        final recent = jsonDecode(raw) as List;
-        if (!recent.any((p) => p['id'] == id && p['hash'] == hash)) {
-          return false;
+      if (tag.isEmpty || !sync.active || !ownsSession) return false;
+      // Rust returns a hash only for the current login. Match the originating
+      // event too, even if another account has since remembered the same ID.
+      final raw = await bind.mainLoadRecentPeersForAb(filter: jsonEncode([id]));
+      if (!sync.active || raw.isEmpty) return false;
+      for (final peer in jsonDecode(raw) as List) {
+        if (peer['id'] == id && peer['password_sync_tag'] == tag) {
+          final hash = peer['hash'];
+          if (hash is String && hash.isNotEmpty) {
+            return _savePersonalHash(id, hash, sync);
+          }
         }
       }
-      return _savePersonalHash(id, hash, sync);
+      return false;
     });
   }
 
@@ -629,40 +647,55 @@ class AbModel {
 // #endregion
 
 // #region tags
-  Future<bool> addTags(List<String> tagList) async {
-    tagList.removeWhere((e) => e == kUntagged);
-    final ret = await current.addTags(tagList, {});
-    await pullNonLegacyAfterChange();
+  Future<bool> _editTags(Future<bool> Function(BaseAb book) edit,
+      {void Function(BaseAb book)? onSuccess, bool batch = false}) async {
+    final key = currentKey;
+    final book = current;
+    final sync = _PeerSync();
+    bool ownsBook() =>
+        sync.active && ownsSession && identical(book, addressbooks[key]);
+    if (!ownsBook() || !book.fullControl()) return false;
+    final restore = book is LegacyAb ? book._snapshotTags() : null;
+    final ok = await edit(book);
+    if (!ownsBook()) return false;
+    if (ok) {
+      book._tagRevision++;
+      onSuccess?.call(book);
+    } else {
+      restore?.call();
+      // A multi-tag request can succeed for only part of the batch.
+      if (!batch || book.isLegacy()) return false;
+    }
+    if (!book.isLegacy()) await book.pullAb(quiet: true);
+    if (!ownsBook()) return false;
     _saveCache();
-    return ret;
+    return ok;
+  }
+
+  Future<bool> addTags(List<String> tagList) async {
+    final tags = tagList.map((t) => t.trim()).toSet().toList();
+    if (tags.isEmpty || tags.any((t) => validateAbTag(t) != null)) return false;
+    return _editTags((book) => book.addTags(tags, {}), batch: tags.length > 1);
   }
 
   Future<bool> renameTag(String oldTag, String newTag) async {
-    final ret = await current.renameTag(oldTag, newTag);
-    await pullNonLegacyAfterChange();
-    selectedTags.value = selectedTags.map((e) {
-      if (e == oldTag) {
-        return newTag;
-      } else {
-        return e;
-      }
-    }).toList();
-    _saveCache();
-    return ret;
+    final name = newTag.trim();
+    if (oldTag == kUntagged || validateAbTag(name) != null) return false;
+    return _editTags((book) => book.renameTag(oldTag, name), onSuccess: (book) {
+      final index = book.selectedTags.indexOf(oldTag);
+      if (index >= 0) book.selectedTags[index] = name;
+    });
   }
 
   Future<bool> setTagColor(String tag, Color color) async {
-    final ret = await current.setTagColor(tag, color);
-    await pullNonLegacyAfterChange();
-    _saveCache();
-    return ret;
+    if (tag == kUntagged) return false;
+    return _editTags((book) => book.setTagColor(tag, color));
   }
 
   Future<bool> deleteTag(String tag) async {
-    final ret = await current.deleteTag(tag);
-    await pullNonLegacyAfterChange();
-    _saveCache();
-    return ret;
+    if (tag == kUntagged) return false;
+    return _editTags((book) => book.deleteTag(tag),
+        onSuccess: (book) => book.selectedTags.remove(tag));
   }
 
 // #endregion
@@ -709,12 +742,14 @@ class AbModel {
         List<Peer> recents = List.empty(growable: true);
         for (var m in mapPeers) {
           if (m is Map<String, dynamic>) {
+            final tag = m['password_sync_tag'];
+            if (tag is! String || tag.isEmpty) m.remove('hash');
             recents.add(Peer.fromJson(m));
           }
         }
         return recents;
-      } catch (e) {
-        debugPrint('getRecentPeers: $e');
+      } catch (_) {
+        debugPrint('Could not read recent peers for address book sync');
       }
       return [];
     }
@@ -1060,6 +1095,12 @@ abstract class BaseAb {
   final RxMap<String, int> tagColors = Map<String, int>.fromEntries([]).obs;
   final selectedTags = List<String>.empty(growable: true).obs;
 
+  void _pruneTagFilters() {
+    if (selectedTags.isEmpty) return;
+    final available = {...tags, kUntagged};
+    selectedTags.removeWhere((tag) => !available.contains(tag));
+  }
+
   final pullError = "".obs;
   final pushError = "".obs;
   final abLoading = false
@@ -1068,6 +1109,7 @@ abstract class BaseAb {
       false; // Tracks whether a pull operation is currently in progress to prevent concurrent pulls. Unlike abLoading, this is not tied to UI updates.
   bool initialized = false;
   int _hashRevision = 0;
+  int _tagRevision = 0;
 
   String name();
 
@@ -1193,6 +1235,7 @@ class LegacyAb extends BaseAb {
   Future<bool> pullAbImpl({quiet = false}) async {
     bool ret = false;
     final revision = _hashRevision;
+    final tagRevision = _tagRevision;
     final api = "${await bind.mainGetApiServer()}/api/ab";
     int? statusCode;
     try {
@@ -1200,11 +1243,12 @@ class LegacyAb extends BaseAb {
       authHeaders['Content-Type'] = "application/json";
       authHeaders['Accept-Encoding'] = "gzip";
       final resp = await http.get(Uri.parse(api), headers: authHeaders);
-      if (revision != _hashRevision) return true;
+      if (revision != _hashRevision || tagRevision != _tagRevision) return true;
       statusCode = resp.statusCode;
       if (resp.body.toLowerCase() == "null") {
         // normal reply, empty ab return null
         tags.clear();
+        _pruneTagFilters();
         tagColors.clear();
         peers.clear();
       } else if (resp.body.isNotEmpty) {
@@ -1220,6 +1264,7 @@ class LegacyAb extends BaseAb {
           final data = jsonDecode(json['data']);
           if (data != null) {
             _deserialize(data);
+            _pruneTagFilters();
           }
           ret = true;
         }
@@ -1420,6 +1465,22 @@ class LegacyAb extends BaseAb {
 // #endregion
 
 // #region Tag
+  // The legacy API pushes the whole edited book. Restore only the tag fields
+  // on failure, leaving concurrent credential and online state untouched.
+  VoidCallback _snapshotTags() {
+    final oldTags = tags.toList();
+    final oldColors = Map<String, int>.of(tagColors);
+    final peerTags = [for (final peer in peers) (peer, peer.tags.toList())];
+    return () {
+      tags.value = oldTags;
+      tagColors.value = oldColors;
+      for (final (peer, previous) in peerTags) {
+        peer.tags = previous;
+      }
+      peers.refresh();
+    };
+  }
+
   @override
   Future<bool> addTags(
       List<String> tagList, Map<String, int> tagColorMap) async {
@@ -1475,7 +1536,6 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> deleteTag(String tag) async {
-    gFFI.abModel.selectedTags.remove(tag);
     tags.removeWhere((element) => element == tag);
     tagColors.remove(tag);
     for (var peer in peers) {
@@ -1599,18 +1659,24 @@ class Ab extends BaseAb {
   @override
   Future<bool> pullAbImpl({quiet = false}) async {
     bool ret = true;
+    final sync = _PeerSync();
+    final tagRevision = _tagRevision;
     final revision = _hashRevision;
     List<Peer> tmpPeers = [];
     if (!await _fetchPeers(tmpPeers, quiet: quiet)) {
       ret = false;
     }
-    if (revision != _hashRevision) return true;
-    peers.value = tmpPeers;
+    if (!sync.active) return false;
+    if (revision == _hashRevision) peers.value = tmpPeers;
     List<AbTag> tmpTags = [];
-    if (!await _fetchTags(tmpTags, quiet: quiet)) {
-      ret = false;
-    }
+    final fetched = await _fetchTags(tmpTags, quiet: quiet);
+    if (!sync.active) return false;
+    // pullAb coalesces concurrent refreshes. A tag edit that committed during
+    // this pull needs a fresh result before pruning the new selection.
+    if (tagRevision != _tagRevision) return pullAbImpl(quiet: quiet);
+    if (!fetched) return false;
     tags.value = tmpTags.map((e) => e.name).toList();
+    _pruneTagFilters();
     Map<String, int> tmpTagColors = {};
     for (var t in tmpTags) {
       tmpTagColors[t.name] = t.color;
@@ -1738,6 +1804,8 @@ class Ab extends BaseAb {
       gFFI.abModel.ownsSession &&
       identical(gFFI.abModel.addressbooks[profile.guid], this) &&
       canWrite();
+
+  bool _canEditTags(PeerAction source) => _canSubmit(source) && fullControl();
 
 // #region Peers
   @override
@@ -1987,9 +2055,8 @@ class Ab extends BaseAb {
       final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/tag/add/${profile.guid}";
-      if (!_canSubmit(action)) return false;
       for (var t in tagList) {
-        if (!_canSubmit(action)) return false;
+        if (!_canEditTags(action)) return false;
         final body = jsonEncode({
           "name": t,
           "color": tagColorMap[t] ??
@@ -2022,7 +2089,7 @@ class Ab extends BaseAb {
       final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/tag/rename/${profile.guid}";
-      if (!_canSubmit(action)) return false;
+      if (!_canEditTags(action)) return false;
       final body = jsonEncode({
         "old": oldTag,
         "new": newTag,
@@ -2047,7 +2114,7 @@ class Ab extends BaseAb {
       final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api =
           "${await bind.mainGetApiServer()}/api/ab/tag/update/${profile.guid}";
-      if (!_canSubmit(action)) return false;
+      if (!_canEditTags(action)) return false;
       final body = jsonEncode({
         "name": tag,
         "color": color.value,
@@ -2071,7 +2138,7 @@ class Ab extends BaseAb {
       final action = gFFI.peerTabModel.view;
       final headers = getHttpHeaders()..['Content-Type'] = "application/json";
       final api = "${await bind.mainGetApiServer()}/api/ab/tag/${profile.guid}";
-      if (!_canSubmit(action)) return false;
+      if (!_canEditTags(action)) return false;
       final body = jsonEncode([tag]);
       final resp =
           await http.delete(Uri.parse(api), headers: headers, body: body);
