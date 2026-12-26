@@ -1408,7 +1408,7 @@ pub fn session_add(
     }
     let session = Arc::new(session);
     sessions::insert_session(session_id.to_owned(), conn_type, session.clone())?;
-    LocalConfig::set_remote_id(&id);
+    LocalConfig::set_remote_id_in(id, &session.ui_handler.peer_scope);
 
     Ok(session)
 }

@@ -324,6 +324,10 @@ pub struct PeerConfig {
     // The counter stays local to the peer's storage scope, even after removal.
     #[serde(default)]
     pub password_revision: u64,
+    // Optional, non-reusable proof of which login may upload this credential.
+    // Older records remain usable locally without granting sync permission.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub password_sync_tag: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub trusted_device_v2: String,
     #[serde(default, deserialize_with = "deserialize_size")]
@@ -455,6 +459,7 @@ impl Default for PeerConfig {
             scope: PeerScope::current(),
             password: Default::default(),
             password_revision: 0,
+            password_sync_tag: String::new(),
             trusted_device_v2: Default::default(),
             size: Default::default(),
             size_ft: Default::default(),
@@ -2263,6 +2268,7 @@ impl PeerConfig {
     pub fn forget_password_in(id: &str, scope: &PeerScope) -> Result<()> {
         Self::edit_card(id, scope, |stored| {
             stored.password.clear();
+            stored.password_sync_tag.clear();
             stored.password_revision = stored.password_revision.checked_add(1)
                 .ok_or_else(|| anyhow!("Invalid peer credential revision"))?;
             Ok(())
@@ -2724,7 +2730,9 @@ serde_field_bool!(
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct LocalConfig {
     #[serde(default, deserialize_with = "deserialize_string")]
-    remote_id: String, // latest used one
+    remote_id: String, // legacy, only explicit destinations have an unambiguous owner
+    #[serde(default, deserialize_with = "deserialize_hashmap_string_string")]
+    server_remote_ids: HashMap<String, String>,
     #[serde(default, deserialize_with = "deserialize_string")]
     kb_layout_type: String,
     #[serde(default, deserialize_with = "deserialize_size")]
@@ -2843,17 +2851,37 @@ impl LocalConfig {
         config.store();
     }
 
-    pub fn set_remote_id(remote_id: &str) {
-        let mut config = LOCAL_CONFIG.write().unwrap();
-        if remote_id == config.remote_id {
+    fn remote_id_for(&self, scope: &str) -> String {
+        if scope.is_empty() {
+            return String::new();
+        }
+        self.server_remote_ids.get(scope).cloned().unwrap_or_else(|| {
+            if PeerScope::is_server_id(&self.remote_id) {
+                String::new()
+            } else {
+                self.remote_id.clone()
+            }
+        })
+    }
+
+    pub fn set_remote_id_in(remote_id: &str, scope: &str) {
+        if scope.is_empty() {
             return;
         }
-        config.remote_id = remote_id.into();
-        config.store();
+        let mut config = LOCAL_CONFIG.write().unwrap();
+        if config.server_remote_ids.get(scope).map(String::as_str) != Some(remote_id) {
+            config.server_remote_ids.insert(scope.to_owned(), remote_id.to_owned());
+            config.store();
+        }
+    }
+
+    pub fn set_remote_id(remote_id: &str) {
+        Self::set_remote_id_in(remote_id, &Config::peer_scope());
     }
 
     pub fn get_remote_id() -> String {
-        LOCAL_CONFIG.read().unwrap().remote_id.clone()
+        let scope = Config::peer_scope();
+        LOCAL_CONFIG.read().unwrap().remote_id_for(&scope)
     }
 
     // Old unqualified IDs have no reliable owner. Keep them in the old field
@@ -3662,6 +3690,21 @@ mod tests {
     use super::{permanent_password::PERMANENT_PASSWORD_ENC_VERSION, *};
 
     #[test]
+    fn last_remote_id_never_adopts_unscoped_numbers() {
+        let mut local = LocalConfig::default();
+        local.remote_id = "999999".into();
+        assert!(local.remote_id_for("a").is_empty());
+        local.server_remote_ids.insert("a".into(), "111111".into());
+        assert!(local.remote_id_for("b").is_empty());
+        local.server_remote_ids.insert("b".into(), "222222".into());
+        assert_eq!(local.remote_id_for("a"), "111111");
+        assert_eq!(local.remote_id_for("b"), "222222");
+        local.remote_id = "123456@host".into();
+        assert_eq!(local.remote_id_for("c"), "123456@host");
+        assert!(local.remote_id_for("").is_empty());
+    }
+
+    #[test]
     fn peer_history_uses_effective_server_identity() {
         let scope = |host: &str, api: &str, key: &str| {
             PeerScope(Config::peer_scope_for(&HashMap::from([
@@ -3786,7 +3829,9 @@ mod tests {
         let b = PeerScope("forget-b".into());
         let mut old = PeerConfig::load_in(&id, &a);
         old.password = vec![1; 32];
+        old.password_sync_tag = "previous".into();
         old.try_store(&id).unwrap();
+        assert_eq!(PeerConfig::load_in(&id, &a).password_sync_tag, "previous");
         let mut other = PeerConfig::load_in(&id, &b);
         other.password = vec![2; 32];
         other.try_store(&id).unwrap();
@@ -3796,6 +3841,7 @@ mod tests {
         assert!(!NEW_STORED_PEER_CONFIG.lock().unwrap().contains(&id));
         let mut fresh = PeerConfig::load_in(&id, &a);
         assert!(fresh.password.is_empty());
+        assert!(fresh.password_sync_tag.is_empty());
         assert_ne!(fresh.password_revision, old.password_revision);
         fresh.password = vec![3; 32];
         fresh.try_store(&id).unwrap();

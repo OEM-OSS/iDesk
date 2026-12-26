@@ -1524,8 +1524,9 @@ class IDeskImpl {
     throw UnimplementedError("mainWol");
   }
 
-  Future<void> mainCreateShortcut({required String id, dynamic hint}) {
-    throw UnimplementedError("mainCreateShortcut");
+  Future<bool> mainCreateShortcut(
+      {required String id, required String peerScope, dynamic hint}) async {
+    return false;
   }
 
   Future<void> cmSendChat(

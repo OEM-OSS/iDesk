@@ -1899,12 +1899,17 @@ Future<void> _saveWindowPositionActual(WindowKey key) async {
 
 Future _saveSessionWindowPosition(WindowType windowType, int windowId,
     bool isMaximized, bool isFullscreen, LastWindowPosition pos) async {
-  final remoteList = await DesktopMultiWindow.invokeMethod(
-      windowId, kWindowEventGetRemoteList, null);
-  getPeerPos(String peerId) {
+  // A surviving tab belongs to its session, even after the main window
+  // switches servers. Never resolve a bare peer ID against the current one.
+  final sessions = await DesktopMultiWindow.invokeMethod(
+      windowId, kWindowEventGetSessionIdList, 'ids-only');
+  if (sessions is! List || sessions.isEmpty) return;
+  final key = windowFramePrefix + windowType.name;
+  Future<String> getPeerPos(SessionID sessionId) async {
     if (isMaximized || isFullscreen) {
-      final peerPos = bind.mainGetPeerFlutterOptionSync(
-          id: peerId, k: windowFramePrefix + windowType.name);
+      final peerPos =
+          await bind.sessionGetFlutterOption(sessionId: sessionId, k: key);
+      if (peerPos == null) return pos.toString();
       var lpos = LastWindowPosition.loadFromString(peerPos);
       return LastWindowPosition(
               lpos?.width ?? pos.width,
@@ -1919,13 +1924,10 @@ Future _saveSessionWindowPosition(WindowType windowType, int windowId,
     }
   }
 
-  if (remoteList != null) {
-    for (final peerId in remoteList.split(',')) {
-      bind.mainSetPeerFlutterOptionSync(
-          id: peerId,
-          k: windowFramePrefix + windowType.name,
-          v: getPeerPos(peerId));
-    }
+  for (final id in sessions.whereType<String>()) {
+    final sessionId = SessionID(id);
+    await bind.sessionSetFlutterOption(
+        sessionId: sessionId, k: key, v: await getPeerPos(sessionId));
   }
 }
 
@@ -2280,6 +2282,15 @@ String? recentConnectionId(String value, String application) {
   return id;
 }
 
+// Persist only the server fingerprint, never an epoch (which changes on
+// restart). Once matched we forward the full live context to the session.
+bool shortcutMatchesScope(String expected, String current) {
+  final split = current.indexOf(':');
+  return split > 0 &&
+      RegExp(r'^[0-9a-f]{64}$').hasMatch(expected) &&
+      current.substring(split + 1) == expected;
+}
+
 bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   List<String>? args;
   if (cmdArgs != null && cmdArgs.isNotEmpty) {
@@ -2308,6 +2319,12 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
     return true;
   }
 
+  String? shortcutScope;
+  if (args.first == '--connect-scoped') {
+    if (args.length != 3 || !isWindows) return false;
+    shortcutScope = args[2];
+    args = ['--connect', args[1]];
+  }
   UriLinkType? type;
   String? id;
   String? password;
@@ -2355,6 +2372,11 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
   }
   if (type != null && id != null) {
     final peerScope = bind.mainGetLocalOption(key: 'peer-scope');
+    if (shortcutScope != null && !shortcutMatchesScope(shortcutScope, peerScope)) {
+      windowOnTop(null);
+      showToast(translate(kPeerScopeChanged));
+      return false;
+    }
     switch (type) {
       case UriLinkType.remoteDesktop:
         Future.delayed(Duration.zero, () {
@@ -2472,6 +2494,16 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
       });
     }
     return null;
+  } else if (uri.authority == 'connect-scoped') {
+    try {
+      final scope = uri.queryParameters['peer-scope'];
+      if (scope == null || uri.pathSegments.length != 1) return null;
+      final target = uri.pathSegments.single;
+      if (target.isEmpty || target.startsWith('--')) return null;
+      return ['--connect-scoped', target, scope];
+    } on FormatException {
+      return null;
+    }
   } else if (_uriConnectionTypes.containsKey('--${uri.authority}')) {
     command = '--${uri.authority}';
     if (uri.path.length > 1) {

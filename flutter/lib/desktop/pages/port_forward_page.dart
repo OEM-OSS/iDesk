@@ -291,10 +291,11 @@ class _PortForwardPageState extends State<PortForwardPage>
     );
   }
 
-  void refreshTunnelConfig() async {
-    String peer = bind.mainGetPeerSync(id: widget.id);
-    Map<String, dynamic> config = jsonDecode(peer);
-    List<dynamic> infos = config['port_forwards'] as List;
+  void refreshTunnelConfig() {
+    if (!mounted) return;
+    final forwards = bind.sessionGetCommonSync(
+        sessionId: _ffi.sessionId, key: 'port_forwards', param: '');
+    final infos = jsonDecode(forwards ?? '[]') as List;
     List<_PortForward> result = List.empty(growable: true);
     for (var e in infos) {
       result.add(_PortForward.fromJson(e));

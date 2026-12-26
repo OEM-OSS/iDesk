@@ -18,8 +18,10 @@ class _OutgoingClient extends Fake implements IDeskImpl {
   bool isDisableGroupPanel({dynamic hint}) => true;
   @override
   bool mainIsOptionFixed({required String key, dynamic hint}) => false;
+  String scope = '1:a';
   @override
-  String mainGetLocalOption({required String key, dynamic hint}) => '';
+  String mainGetLocalOption({required String key, dynamic hint}) =>
+      key == 'peer-scope' ? scope : '';
   @override
   String getLocalFlutterOption({required String k, dynamic hint}) =>
       k == kOptionPeerTabVisible ? '[false,false,false,false,false]' : '';
@@ -31,7 +33,8 @@ class _OutgoingClient extends Fake implements IDeskImpl {
           {required String name, required String locale, dynamic hint}) =>
       '';
   @override
-  Future<String> mainGetLastRemoteId({dynamic hint}) async => '';
+  Future<String> mainGetLastRemoteId({dynamic hint}) async =>
+      scope == '2:b' ? 'server-b' : '';
   @override
   Future<void> mainLoadRecentPeers({dynamic hint}) async {}
   @override
@@ -42,7 +45,8 @@ void main() {
   testWidgets('refreshing recent peers keeps the remote ID caret',
       (tester) async {
     isTest = true;
-    platformFFI.setBindingForTesting(_OutgoingClient());
+    final client = _OutgoingClient();
+    platformFFI.setBindingForTesting(client);
     await initGlobalFFI();
     await tester.pumpWidget(MaterialApp(
       theme: MyTheme.lightTheme,
@@ -62,5 +66,14 @@ void main() {
 
     expect(tester.widget<TextField>(field).controller!.selection,
         const TextSelection.collapsed(offset: 3));
+
+    client.scope = '2:b';
+    gFFI.recentPeersModel.clearServerPeers();
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).controller!.text, 'server-b');
+    client.scope = '3:c';
+    gFFI.recentPeersModel.clearServerPeers();
+    await tester.pumpAndSettle();
+    expect(tester.widget<TextField>(field).controller!.text, isEmpty);
   }, variant: TargetPlatformVariant.only(TargetPlatform.windows));
 }

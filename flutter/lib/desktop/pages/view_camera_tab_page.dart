@@ -474,6 +474,12 @@ class _ViewCameraTabPageState extends State<ViewCameraTabPage> {
           .toList()
           .join(',');
     } else if (call.method == kWindowEventGetSessionIdList) {
+      if (call.arguments == 'ids-only') {
+        return tabController.state.value.tabs
+            .map((e) => (e.page as ViewCameraPage).mountedSessionId?.toString())
+            .whereType<String>()
+            .toList();
+      }
       return tabController.state.value.tabs
           .map((e) => '${e.key},${(e.page as ViewCameraPage).ffi.sessionId}')
           .toList()

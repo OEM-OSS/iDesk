@@ -26,6 +26,8 @@ class _Binding extends Fake implements IDeskImpl {
   bool saveCache = true;
   bool canForget = true;
   String localHash = 'previous';
+  String syncTag = 'original-tag';
+  final tags = <String, List<String>>{};
   int forgetCalls = 0;
   Completer<void>? pendingWrite;
   Completer<void>? writeStarted;
@@ -123,13 +125,20 @@ class _Binding extends Fake implements IDeskImpl {
     forgetCalls++;
     if (!canForget || peerScope != scope) return false;
     localHash = '';
+    syncTag = '';
     return true;
   }
 
   @override
   Future<String> mainLoadRecentPeersForAb(
       {required String filter, dynamic hint}) async {
-    return jsonEncode([{'id': '123', 'hash': localHash}]);
+    return jsonEncode([
+      {
+        'id': '123',
+        if (syncTag.isNotEmpty) 'hash': localHash,
+        if (syncTag.isNotEmpty) 'password_sync_tag': syncTag,
+      }
+    ]);
   }
 
   @override
@@ -219,7 +228,12 @@ class _Binding extends Fake implements IDeskImpl {
               'forceAlwaysRelay': (key == 'b').toString()}
           ]
         },
-      _ => path.startsWith('/api/ab/tags/') ? [] : {},
+      _ => path.startsWith('/api/ab/tags/')
+          ? [
+              for (final tag in tags[uri.pathSegments.last] ?? <String>[])
+                {'name': tag, 'color': 0xFF000000}
+            ]
+          : {},
     };
     if (method == 'delete' || method == 'put') writes.add('$path:$body');
     if (method == 'put' && pendingWrite != null) {
@@ -269,6 +283,7 @@ void main() {
       ..saveCache = true
       ..canForget = true
       ..localHash = 'previous'
+      ..syncTag = 'original-tag'
       ..forgetCalls = 0
       ..pendingWrite = null
       ..writeStarted = null
@@ -276,6 +291,7 @@ void main() {
       ..pendingId = null
       ..nextServer = null;
     binding.writes.clear();
+    binding.tags.clear();
     binding.cleared.clear();
     gFFI.userModel.userName.value = 'user';
     gFFI.peerTabModel.setCurrentTab(PeerTabIndex.ab.index);
@@ -348,21 +364,109 @@ void main() {
     final started = Completer<void>();
     binding.pendingWrite = pending;
     binding.writeStarted = started;
-    final syncing = model.changePersonalHashPassword('123', 'previous');
+    final syncing = model.syncRememberedPassword('123', 'original-tag');
     await started.future;
     final clearing = model.forgetPassword('123', binding.scope);
     expect(binding.forgetCalls, 0);
     pending.complete();
     expect(await syncing, isTrue);
     expect(await clearing, isTrue);
-    expect(await model.changePersonalHashPassword('123', 'previous'), isFalse);
+    expect(await model.syncRememberedPassword('123', 'original-tag'), isFalse);
     expect(binding.writes, hasLength(2));
     expect(binding.writes.last, contains('"hash":""'));
     expect(model.hasPersonalPassword('123'), isFalse);
     expect(binding.cache, isNot(contains('previous')));
     binding.localHash = 'new';
-    expect(await model.changePersonalHashPassword('123', 'new'), isTrue);
+    binding.syncTag = 'new-tag';
+    expect(await model.syncRememberedPassword('123', 'original-tag'), isFalse);
+    expect(await model.syncRememberedPassword('123', 'new-tag'), isTrue);
     expect(binding.writes.last, contains('"hash":"new"'));
+  });
+
+  test('a queued login cannot write another account on the same server', () async {
+    await refresh();
+    binding
+      ..token = 'second'
+      ..personal = 'another'
+      ..syncTag = '';
+    await refresh();
+    final model = gFFI.abModel;
+    expect(await model.syncRememberedPassword('123', 'original-tag'), isFalse);
+    binding.syncTag = 'second-tag';
+    expect(await model.syncRememberedPassword('123', 'original-tag'), isFalse);
+    expect(binding.writes, isEmpty);
+    expect(await model.syncRememberedPassword('123', 'second-tag'), isTrue);
+    expect(binding.writes.single, contains('/api/ab/peer/update/another:'));
+    expect(binding.writes.single, isNot(contains('second-tag')));
+  });
+
+  test('read-write books can assign existing tags but cannot manage them', () async {
+    binding.tags['a'] = ['team'];
+    await refresh();
+    final model = gFFI.abModel;
+    await model.setCurrentBook('a');
+    expect(await model.addTags(['new']), isFalse);
+    expect(await model.renameTag('team', 'new'), isFalse);
+    expect(await model.setTagColor('team', Colors.red), isFalse);
+    expect(await model.deleteTag('team'), isFalse);
+    expect(binding.writes, isEmpty);
+    expect(await model.changeTagForPeers(['123'], ['team']), isTrue);
+    expect(binding.writes.single, contains('"tags":["team"]'));
+  });
+
+  test('tag validation counts Unicode code points before any write', () async {
+    await refresh();
+    final model = gFFI.abModel;
+    final name = '🖥' * 64;
+    expect(validateAbTag(name), isNull);
+    expect(validateAbTag('${name}x'), contains('64'));
+    expect(await model.addTags(['ok', '${name}x']), isFalse);
+    expect(await model.renameTag('old', '${name}x'), isFalse);
+    expect(binding.writes, isEmpty);
+  });
+
+  test('a cancelled rename keeps filters and refresh prunes missing tags', () async {
+    binding.tags['mine'] = ['old'];
+    await refresh();
+    final model = gFFI.abModel;
+    model.selectedTags.addAll(['old', kUntagged]);
+    final delayed = Completer<String>();
+    binding.nextServer = delayed;
+    final rename = model.renameTag('old', 'changed');
+    gFFI.peerTabModel.resetPeerView();
+    delayed.complete(binding.api);
+    expect(await rename, isFalse);
+    expect(model.selectedTags, ['old', kUntagged]);
+    binding.tags['mine'] = [];
+    await refresh();
+    expect(model.selectedTags, [kUntagged]);
+  });
+
+  test('rename and delete update only the original book filters', () async {
+    binding.tags['mine'] = ['old'];
+    binding.tags['a'] = ['old'];
+    await refresh();
+    final model = gFFI.abModel;
+    final personal = model.current;
+    personal.selectedTags.addAll(['old', kUntagged]);
+    final pending = Completer<void>();
+    final started = Completer<void>();
+    binding.pendingWrite = pending;
+    binding.writeStarted = started;
+    final rename = model.renameTag('old', 'changed');
+    await started.future;
+    await model.setCurrentBook('a');
+    model.selectedTags.add('old');
+    binding.tags['mine'] = ['changed'];
+    pending.complete();
+    expect(await rename, isTrue);
+    expect(model.selectedTags, ['old']);
+    expect(personal.tags, ['changed']);
+    expect(personal.selectedTags, ['changed', kUntagged]);
+    await model.setCurrentBook('mine');
+    binding.tags['mine'] = [];
+    expect(await model.deleteTag('changed'), isTrue);
+    expect(model.selectedTags, [kUntagged]);
   });
 
   test('a stale scope cannot clear another server and cache failure is retryable', () async {

@@ -61,18 +61,9 @@ class _ConnectionPageState extends State<ConnectionPage> {
   void initState() {
     super.initState();
     _allPeersLoader.init(setState,
+        remoteId: _idController,
         onInvalidate: () => _autocompleteOpts = const <Peer>[]);
     _idFocusNode.addListener(onFocusChanged);
-    if (_idController.text.isEmpty) {
-      WidgetsBinding.instance.addPostFrameCallback((_) async {
-        final lastRemoteId = await bind.mainGetLastRemoteId();
-        if (lastRemoteId != _idController.id) {
-          setState(() {
-            _idController.id = lastRemoteId;
-          });
-        }
-      });
-    }
     Get.put<TextEditingController>(_idEditingController);
   }
 
@@ -97,7 +88,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
   /// Connects to the selected peer.
   void onConnect() {
     var id = _idController.id;
-    connect(context, id);
+    connect(context, id, requestedPeerScope: _allPeersLoader.peerScope);
   }
 
   void onFocusChanged() {

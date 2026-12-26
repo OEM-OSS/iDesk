@@ -72,6 +72,10 @@ class RemotePage extends StatefulWidget {
 
   FFI get ffi => (_lastState.value! as _RemotePageState)._ffi;
 
+  // A tab may be listed before its first build or during disposal.
+  SessionID? get mountedSessionId =>
+      _lastState.value?.mounted == true ? ffi.sessionId : null;
+
   void releaseMacOSInputForTabTransfer() {
     if (!isMacOS) return;
     // Release before removing the source tab. Its delayed disposal must not

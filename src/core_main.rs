@@ -105,6 +105,7 @@ pub fn core_main() -> Option<CoreMainAction> {
             #[cfg(feature = "flutter")]
             if [
                 "--connect",
+                "--connect-scoped",
                 "--play",
                 "--file-transfer",
                 "--view-camera",
@@ -167,8 +168,17 @@ pub fn core_main() -> Option<CoreMainAction> {
             std::env::remove_var(k);
         }
     }
+    #[cfg(all(windows, not(feature = "flutter")))]
+    if args.first().is_some_and(|s| s == "--connect-scoped") {
+        if args.len() != 3 || args[2] != config::Config::peer_scope() {
+            my_println!("{}", translate("Server settings changed. Please reconnect.".into()));
+            return None;
+        }
+        args[0] = "--connect".to_owned();
+        args.truncate(2);
+    }
     #[cfg(windows)]
-    if args.contains(&"--connect".to_string()) || args.contains(&"--view-camera".to_string()) {
+    if args.iter().any(|s| matches!(s.as_str(), "--connect" | "--connect-scoped" | "--view-camera")) {
         base::platform::windows::start_cpu_performance_monitor();
     }
     #[cfg(feature = "flutter")]
@@ -818,6 +828,12 @@ fn core_main_invoke_new_connection(mut args: std::env::Args) -> Option<Vec<Strin
     let mut param_array = vec![];
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--connect-scoped" => {
+                // The receiving main window validates its own effective server.
+                authority = Some("connect-scoped".to_owned());
+                id = args.next();
+                param_array.push(("peer-scope", args.next()?));
+            }
             "--connect" | "--play" | "--file-transfer" | "--view-camera" | "--port-forward"
             | "--terminal" | "--terminal-admin" | "--rdp" => {
                 authority = Some((&arg.to_string()[2..]).to_owned());
