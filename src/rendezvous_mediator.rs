@@ -14,7 +14,7 @@ use uuid::Uuid;
 use hbb_common::{
     allow_err,
     anyhow::{self, bail},
-    config::{self, option2bool, use_ws, Config, CONNECT_TIMEOUT, REG_INTERVAL, RENDEZVOUS_PORT},
+    config::{self, use_ws, Config, CONNECT_TIMEOUT, REG_INTERVAL, RENDEZVOUS_PORT},
     futures::future::join_all,
     log,
     protobuf::Message as _,
@@ -384,11 +384,19 @@ impl RendezvousMediator {
         *LAST_NOT_DEPLOYED_REGISTER.lock().await = None;
         let mut reported_relays = Arc::new(ReportedRelays::current());
         loop {
+            // Subscribe before reading the flag so an explicit restart wakes
+            // a paused service even when it races this check.
+            let restarted = MANUAL_RESTART_NOTIFY.notified();
+            if Config::get_bool_option("stop-service") || crate::platform::installing_service() {
+                server.write().unwrap().close_connections();
+                Config::reset_online();
+                // Installation changes may not send a restart notification.
+                wait_for_retry(3., restarted).await;
+                continue;
+            }
             let timeout = Arc::new(RwLock::new(CONNECT_TIMEOUT));
             let conn_start_time = Instant::now();
             *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
-            if !config::option2bool("stop-service", &Config::get_option("stop-service"))
-                && !crate::platform::installing_service()
             {
                 let mut futs = Vec::new();
                 if !reported_relays.is_current() {
@@ -397,7 +405,7 @@ impl RendezvousMediator {
                 let servers = Config::get_rendezvous_servers();
                 SHOULD_EXIT.store(false, Ordering::SeqCst);
                 MANUAL_RESTARTED.store(false, Ordering::SeqCst);
-                if !reported_relays.is_current() {
+                if Config::get_bool_option("stop-service") || !reported_relays.is_current() {
                     continue;
                 }
                 for host in servers.clone() {
@@ -426,8 +434,6 @@ impl RendezvousMediator {
                     }));
                 }
                 join_all(futs).await;
-            } else {
-                server.write().unwrap().close_connections();
             }
             Config::reset_online();
             let timeout = *timeout.read().unwrap();
@@ -1494,57 +1500,51 @@ impl RendezvousMediator {
     }
 }
 
-fn get_direct_port() -> i32 {
-    let mut port = Config::get_option("direct-access-port")
-        .parse::<i32>()
-        .unwrap_or(0);
-    if port <= 0 {
-        port = hbb_common::config::DIRECT_ACCESS_PORT;
+fn parse_direct_port(value: &str) -> Option<u16> {
+    match value {
+        "" | "0" => u16::try_from(config::DIRECT_ACCESS_PORT).ok(),
+        _ => value.parse::<u16>().ok().filter(|&port| port != 0),
+    }
+}
+
+fn get_direct_port() -> Option<u16> {
+    if !Config::get_bool_option(OPTION_DIRECT_SERVER) || Config::get_bool_option("stop-service") {
+        return None;
+    }
+    // CLI and policy values bypass Flutter's input filter.
+    let port = parse_direct_port(&Config::get_option("direct-access-port"));
+    if port.is_none() {
+        hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "Invalid direct access port");
     }
     port
 }
 
 async fn direct_server(server: ServerPtr) {
-    let mut listener = None;
-    let mut port = 0;
     loop {
-        let disabled = !option2bool(
-            OPTION_DIRECT_SERVER,
-            &Config::get_option(OPTION_DIRECT_SERVER),
-        ) || option2bool("stop-service", &Config::get_option("stop-service"));
-        if !disabled && listener.is_none() {
-            port = get_direct_port();
-            match hbb_common::tcp::listen_any(port as _).await {
-                Ok(l) => {
-                    listener = Some(l);
-                    log::info!(
-                        "Direct server listening on: {:?}",
-                        listener.as_ref().map(|l| l.local_addr())
-                    );
-                }
-                Err(err) => {
-                    // to-do: pass to ui
-                    log::error!(
-                        "Failed to start direct server on port: {}, error: {}",
-                        port,
-                        err
-                    );
-                    loop {
-                        if port != get_direct_port() {
-                            break;
-                        }
-                        sleep(1.).await;
-                    }
-                }
-            }
-        }
-        if let Some(l) = listener.as_mut() {
-            if disabled || port != get_direct_port() {
-                log::info!("Exit direct access listen");
-                listener = None;
+        let Some(port) = get_direct_port() else {
+            sleep(1.).await;
+            continue;
+        };
+        let listener = match hbb_common::tcp::listen_any(port).await {
+            Ok(listener) => listener,
+            Err(err) => {
+                hbb_common::throttled_log!(
+                    PUNCH_LOG_INTERVAL, error,
+                    "Failed to start direct server on port: {}, error: {}", port, err
+                );
+                // A busy port can become available without any settings change.
+                sleep(1.).await;
                 continue;
             }
-            if let Ok(Ok((stream, addr))) = hbb_common::timeout(1000, l.accept()).await {
+        };
+        log::info!("Direct server listening on: {:?}", listener.local_addr());
+        loop {
+            let incoming = hbb_common::timeout(1000, listener.accept()).await;
+            if get_direct_port() != Some(port) {
+                log::info!("Exit direct access listen");
+                break;
+            }
+            if let Ok(Ok((stream, addr))) = incoming {
                 stream.set_nodelay(true).ok();
                 log::info!("direct access from {}", addr);
                 let local_addr = stream
@@ -1566,8 +1566,6 @@ async fn direct_server(server: ServerPtr) {
             } else {
                 sleep(0.1).await;
             }
-        } else {
-            sleep(1.).await;
         }
     }
 }
@@ -1890,6 +1888,18 @@ mod tests {
         SHOULD_EXIT, TCP_PUNCHES, UDP_PUNCHES,
     };
     use hbb_common::protobuf::Message as _;
+
+    #[test]
+    fn direct_port_preserves_defaults_and_never_wraps() {
+        for value in ["", "0"] {
+            assert_eq!(super::parse_direct_port(value), Some(21218));
+        }
+        assert_eq!(super::parse_direct_port("1"), Some(1));
+        assert_eq!(super::parse_direct_port("65535"), Some(65535));
+        for value in ["-1", "65536", "70000", "999999999999", "invalid"] {
+            assert_eq!(super::parse_direct_port(value), None);
+        }
+    }
 
     #[test]
     fn only_a_successful_pk_response_restores_readiness() {

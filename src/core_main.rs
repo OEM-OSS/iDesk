@@ -47,6 +47,60 @@ fn requests_custom_device_id(args: &[String]) -> bool {
     }
 }
 
+// Do not send a device-only update when a malformed book selector or
+// an orphaned book field would otherwise be dropped from the JSON body.
+fn validate_assign_address_book(args: &[String]) -> hbb_common::ResultType<()> {
+    let mut selected = false;
+    let mut has_fields = false;
+    for (index, arg) in args.iter().enumerate() {
+        match arg.as_str() {
+            "--address_book_name" | "--address_book_guid" => {
+                if selected {
+                    hbb_common::anyhow::bail!(
+                        "Specify only one of --address_book_name and --address_book_guid"
+                    );
+                }
+                let value = args.get(index + 1).map(|v| v.trim()).unwrap_or_default();
+                if value.is_empty() || value.starts_with("--") {
+                    hbb_common::anyhow::bail!("Missing value for {arg}");
+                }
+                if arg == "--address_book_guid"
+                    && (value.len() != 36 || uuid::Uuid::parse_str(value).is_err())
+                {
+                    hbb_common::anyhow::bail!("Invalid address book GUID");
+                }
+                selected = true;
+            }
+            "--address_book_tag" | "--address_book_alias" | "--address_book_password"
+            | "--address_book_note" => has_fields = true,
+            _ => {}
+        }
+    }
+    if has_fields && !selected {
+        hbb_common::anyhow::bail!("Specify --address_book_name or --address_book_guid");
+    }
+    Ok(())
+}
+
+#[test]
+fn assign_rejects_incomplete_or_ambiguous_book_selection_before_posting() {
+    let valid = |args: &[&str]| {
+        validate_assign_address_book(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+            .is_ok()
+    };
+    let guid = "2e5a550b-248d-45df-a65c-afaefd451dc5";
+    assert!(valid(&["--note", "device"]));
+    assert!(valid(&["--address_book_guid", guid, "--address_book_alias", "peer"]));
+    assert!(valid(&["--address_book_tag", "group", "--address_book_name", "Team"]));
+    assert!(!valid(&["--note", "device", "--address_book_alias", "peer"]));
+    assert!(!valid(&["--note", "device", "--address_book_guid"]));
+    assert!(!valid(&["--address_book_name", "  ", "--note", "device"]));
+    assert!(!valid(&["--address_book_guid", "--note", "device"]));
+    assert!(!valid(&["--address_book_guid", "not-a-guid"]));
+    assert!(!valid(&["--address_book_name", "Team", "--address_book_guid", guid]));
+    assert!(!valid(&["--address_book_guid", guid, "--address_book_guid", guid]));
+}
+
 #[test]
 fn reject_local_id_overrides_without_restricting_peers() {
     let rejected = |args: &[&str]| {
@@ -563,6 +617,9 @@ pub fn core_main() -> Option<CoreMainAction> {
             if config::Config::no_register_device() {
                 println!("Cannot assign an unregistrable device!");
             } else if crate::platform::is_installed() && is_root() {
+                if let Err(err) = validate_assign_address_book(&args) {
+                    return Some(CoreMainAction::ExitFailure(err));
+                }
                 let max = args.len() - 1;
                 let pos = args.iter().position(|x| x == "--token").unwrap_or(max);
                 if pos < max {
@@ -580,6 +637,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                     let user_name = get_value("--user_name");
                     let strategy_name = get_value("--strategy_name");
                     let address_book_name = get_value("--address_book_name");
+                    let address_book_guid = get_value("--address_book_guid");
                     let address_book_tag = get_value("--address_book_tag");
                     let address_book_alias = get_value("--address_book_alias");
                     let address_book_password = get_value("--address_book_password");
@@ -596,6 +654,7 @@ pub fn core_main() -> Option<CoreMainAction> {
                     if user_name.is_none()
                         && strategy_name.is_none()
                         && address_book_name.is_none()
+                        && address_book_guid.is_none()
                         && device_group_name.is_none()
                         && note.is_none()
                         && device_username.is_none()
@@ -606,6 +665,7 @@ pub fn core_main() -> Option<CoreMainAction> {
   --user_name
   --strategy_name
   --address_book_name
+  --address_book_guid
   --device_group_name
   --note
   --device_username
@@ -618,8 +678,12 @@ pub fn core_main() -> Option<CoreMainAction> {
                         if let Some(name) = strategy_name {
                             body["strategy_name"] = serde_json::json!(name);
                         }
-                        if let Some(name) = address_book_name {
-                            body["address_book_name"] = serde_json::json!(name);
+                        if address_book_name.is_some() || address_book_guid.is_some() {
+                            if let Some(guid) = address_book_guid {
+                                body["address_book_guid"] = serde_json::json!(guid.trim());
+                            } else {
+                                body["address_book_name"] = serde_json::json!(address_book_name);
+                            }
                             if let Some(name) = address_book_tag {
                                 body["address_book_tag"] = serde_json::json!(name);
                             }

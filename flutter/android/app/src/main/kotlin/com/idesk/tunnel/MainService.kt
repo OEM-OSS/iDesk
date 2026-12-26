@@ -266,6 +266,11 @@ class MainService : Service() {
     override fun onDestroy() {
         checkMediaPermission()
         stopService(Intent(this, FloatingWindowService::class.java))
+        serviceHandler?.removeCallbacksAndMessages(null)
+        serviceHandler = null
+        serviceLooper?.quitSafely()
+        serviceLooper = null
+        sendVP9Thread.shutdownNow()
         super.onDestroy()
     }
 

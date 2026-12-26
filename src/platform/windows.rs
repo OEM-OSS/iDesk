@@ -2491,7 +2491,7 @@ fn shortcut_target(id: &str, scope: &str) -> ResultType<(String, String)> {
         bail!("Invalid shortcut server scope");
     }
     Ok((
-        format!("iDesk - {name} ({})", &scope[..12]),
+        format!("iDesk - {name}"),
         format!("--connect-scoped {id} {scope}"),
     ))
 }
@@ -2501,8 +2501,10 @@ fn shortcut_target_is_scoped_and_branded() {
     let a = "a".repeat(64);
     let b = "b".repeat(64);
     let (name, args) = shortcut_target("123456", &a).unwrap();
-    assert!(name.starts_with("iDesk - 123456"));
-    assert_ne!(name, shortcut_target("123456", &b).unwrap().0);
+    assert_eq!(name, "iDesk - 123456");
+    let (same_name, other_args) = shortcut_target("123456", &b).unwrap();
+    assert_eq!(name, same_name);
+    assert_ne!(args, other_args);
     assert_eq!(args, format!("--connect-scoped 123456 {a}"));
     assert!(shortcut_target("123456", "").is_err());
     assert!(shortcut_target("--password", &a).is_err());
@@ -2514,7 +2516,6 @@ pub fn create_shortcut(id: &str, scope: &str) -> ResultType<()> {
     let (filename, arguments) = shortcut_target(id, scope)?;
     let exe = std::env::current_exe()?.into_os_string().into_string()
         .map_err(|_| anyhow!("Invalid executable path"))?;
-    let temporary = uuid::Uuid::new_v4().simple().to_string();
     let shortcut_icon_location = get_shortcut_icon_location("", &exe);
     let cscript = get_system_executable("cscript.exe")?;
     let shortcut = write_vbs(
@@ -2524,19 +2525,11 @@ Set oWS = WScript.CreateObject(\"WScript.Shell\")
 strDesktop = oWS.SpecialFolders(\"Desktop\")
 Set objFSO = CreateObject(\"Scripting.FileSystemObject\")
 sLinkFile = objFSO.BuildPath(strDesktop, \"{filename}.lnk\")
-If objFSO.FileExists(sLinkFile) Then WScript.Quit 1
-strTemp = objFSO.BuildPath(strDesktop, \"iDesk-{temporary}.lnk\")
-Set oLink = oWS.CreateShortcut(strTemp)
+Set oLink = oWS.CreateShortcut(sLinkFile)
     oLink.TargetPath = \"{exe}\"
     oLink.Arguments = \"{arguments}\"
     {shortcut_icon_location}
 oLink.Save
-On Error Resume Next
-objFSO.MoveFile strTemp, sLinkFile
-If Err.Number <> 0 Then
-    objFSO.DeleteFile strTemp
-    WScript.Quit 1
-End If
 If Not objFSO.FileExists(sLinkFile) Then WScript.Quit 1
         "
         ),
