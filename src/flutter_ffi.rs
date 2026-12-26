@@ -2244,9 +2244,9 @@ pub fn session_get_audit_server_sync(session_id: SessionID, typ: String) -> Sync
     SyncReturn(res)
 }
 
-pub fn session_send_note(session_id: SessionID, note: String) {
+pub fn session_send_note(session_id: SessionID, connection_id: String, note: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        session.send_note(note)
+        session.send_note_for_connection(Some(&connection_id), note);
     }
 }
 
@@ -2258,9 +2258,14 @@ pub fn session_get_last_audit_note(session_id: SessionID) -> SyncReturn<String> 
     }
 }
 
-pub fn session_set_audit_guid(session_id: SessionID, guid: String) {
+pub fn session_set_audit_guid(session_id: SessionID, connection_id: String, guid: String) {
     if let Some(session) = sessions::get_session_by_session_id(&session_id) {
-        *session.audit_guid.lock().unwrap() = guid;
+        let login = session.lc.read().unwrap();
+        if login.session_id.to_string() == connection_id
+            && !login.audit_server("conn/active").is_empty()
+        {
+            *session.audit_guid.lock().unwrap() = guid;
+        }
     }
 }
 

@@ -2859,11 +2859,69 @@ struct ConnToken {
     session_id: u64,
 }
 
+// A session can outlive a server switch or a new account login. Keep only
+// the original destination and a fingerprint, never a reusable bearer token.
+#[derive(PartialEq, Eq)]
+struct AuditOwner {
+    context: String,
+    api: String,
+    token_hash: [u8; 32],
+}
+
+impl AuditOwner {
+    fn current() -> Option<Self> {
+        let context = crate::ui_interface::peer_context();
+        let api = crate::ui_interface::get_api_server();
+        let token = crate::get_local_option("access_token");
+        if context.is_empty()
+            || api.is_empty()
+            || crate::is_public(&api)
+            || token.is_empty()
+            || context != crate::ui_interface::peer_context()
+        {
+            return None;
+        }
+        Some(Self {
+            context,
+            api,
+            token_hash: Sha256::digest(token.as_bytes()).into(),
+        })
+    }
+
+    fn endpoint(&self, current: Option<&Self>, typ: &str) -> String {
+        if current != Some(self) || !matches!(typ, "conn" | "conn/active") {
+            return String::new();
+        }
+        format!("{}/api/audit/{typ}", self.api)
+    }
+}
+
+#[test]
+fn audit_endpoint_is_bound_to_original_account_and_server_generation() {
+    let owner = |context: &str, token| AuditOwner {
+        context: context.to_owned(),
+        api: "https://api.example".to_owned(),
+        token_hash: [token; 32],
+    };
+    let original = owner("1:A", 1);
+    for typ in ["conn", "conn/active"] {
+        assert_eq!(
+            original.endpoint(Some(&original), typ),
+            format!("https://api.example/api/audit/{typ}")
+        );
+        assert!(original.endpoint(None, typ).is_empty());
+        for other in [owner("1:A", 2), owner("2:B", 1), owner("3:A", 1)] {
+            assert!(original.endpoint(Some(&other), typ).is_empty());
+        }
+    }
+}
+
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
     peer_epoch: u64,
+    audit_owner: Option<AuditOwner>,
     // Unlike config, this follows the credential used by this login attempt.
     password_revision: u64,
     pub conn_type: ConnType,
@@ -2990,6 +3048,7 @@ impl LoginConfigHandler {
         }
 
         self.peer_epoch = Config::server_epoch();
+        self.audit_owner = AuditOwner::current();
         let config = PeerConfig::load(&id);
         if self.id != id || self.config.scope != config.scope
             || self.password_revision != config.password_revision
@@ -3099,6 +3158,18 @@ impl LoginConfigHandler {
 
     fn owns_current_server(&self) -> bool {
         self.config.scope.as_str() == Config::peer_scope()
+    }
+
+    pub(crate) fn audit_server(&self, typ: &str) -> String {
+        let Some(owner) = &self.audit_owner else {
+            return String::new();
+        };
+        if self.other_server.is_some()
+            || owner.context != format!("{}:{}", self.peer_epoch, self.config.scope.as_str())
+        {
+            return String::new();
+        }
+        owner.endpoint(AuditOwner::current().as_ref(), typ)
     }
 
     /// Reload the settings for the original peer even if the global server changed.

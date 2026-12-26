@@ -1444,9 +1444,15 @@ class IDeskImpl {
   }
 
   Future<void> sessionSendNote(
-      {required UuidValue sessionId, required String note, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['send_note', note]));
+      {required UuidValue sessionId,
+      required String connectionId,
+      required String note,
+      dynamic hint}) {
+    return Future(() {
+      if (sessionGetConnSessionId(sessionId: sessionId) == connectionId) {
+        js.context.callMethod('setByName', ['send_note', note]);
+      }
+    });
   }
 
   Future<String> sessionAlternativeCodecs(
@@ -2115,9 +2121,15 @@ class IDeskImpl {
   }
 
   Future<void> sessionSetAuditGuid(
-      {required UuidValue sessionId, required String guid, dynamic hint}) {
-    return Future(
-        () => js.context.callMethod('setByName', ['audit_guid', guid]));
+      {required UuidValue sessionId,
+      required String connectionId,
+      required String guid,
+      dynamic hint}) {
+    return Future(() {
+      if (sessionGetConnSessionId(sessionId: sessionId) == connectionId) {
+        js.context.callMethod('setByName', ['audit_guid', guid]);
+      }
+    });
   }
 
   String sessionGetAuditGuid({required UuidValue sessionId, dynamic hint}) {

@@ -1429,7 +1429,17 @@ macro_rules! api_log {
     }};
 }
 
+fn is_session_audit_url(url: &str) -> bool {
+    let path = url.split('?').next().unwrap_or_default().trim_end_matches('/');
+    path.ends_with("/api/audit")
+        || path.ends_with("/api/audit/conn")
+        || path.ends_with("/api/audit/conn/active")
+}
+
 fn api_error_for_log(url: &str, detail: impl std::fmt::Display) -> String {
+    if is_session_audit_url(url) {
+        return "Session audit error details omitted".to_owned();
+    }
     // Transport errors can echo a login code or the last redirect's ticket,
     // even when the initial authorization URL did not contain either one.
     if url::Url::parse(url).is_ok_and(|parsed| {
@@ -1672,7 +1682,13 @@ where
         return tcp_fn.await;
     }
 
+    // A new rendezvous proxy can share the same API URL. Never replay a
+    // pending note through it after a server change, including A -> B -> A.
+    let audit_epoch = is_session_audit_url(url).then(Config::server_epoch);
     let http_result = http_fn.await;
+    if audit_epoch.is_some_and(|epoch| epoch != Config::server_epoch()) {
+        return http_result.map(|(_, text)| text);
+    }
     let should_fallback = match &http_result {
         Err(_) => true,
         Ok((status, _)) => *status >= 500,
@@ -3490,6 +3506,17 @@ mod tests {
             get_api_server_("".to_owned(), "2001:db8::1".to_owned()),
             "http://[2001:db8::1]:21114"
         );
+    }
+
+    #[test]
+    fn audit_retry_logs_omit_note_and_guid() {
+        for path in ["audit", "audit/conn", "audit/conn/active?id=1"] {
+            let url = format!("https://example.test/tenant/api/{path}");
+            let detail = "guid=sample-guid note=sample-note";
+            let logged = api_error_for_log(&url, detail);
+            assert!(!logged.contains("sample-guid"));
+            assert!(!logged.contains("sample-note"));
+        }
     }
 
     #[test]

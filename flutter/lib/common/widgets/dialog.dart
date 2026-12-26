@@ -1417,12 +1417,20 @@ Widget buildNoteTextField({
 }
 
 showAuditDialog(FFI ffi) async {
+  final target = ffi.sessionId;
+  final connectionId = bind.sessionGetConnSessionId(sessionId: target);
+  final url = bind.sessionGetAuditServerSync(sessionId: target, typ: 'conn');
+  if (connectionId.isEmpty || url.isEmpty) return;
   final controller = TextEditingController(
-      text: bind.sessionGetLastAuditNote(sessionId: ffi.sessionId));
+      text: bind.sessionGetLastAuditNote(sessionId: target));
   ffi.dialogManager.show((setState, close, context) {
     submit() {
-      var text = controller.text;
-      bind.sessionSendNote(sessionId: ffi.sessionId, note: text);
+      if (ffi.sessionId == target &&
+          bind.sessionGetConnSessionId(sessionId: target) == connectionId &&
+          bind.sessionGetAuditServerSync(sessionId: target, typ: 'conn') == url) {
+        bind.sessionSendNote(
+            sessionId: target, connectionId: connectionId, note: controller.text);
+      }
       close();
     }
 
@@ -1503,19 +1511,26 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
   if (!showDialog) {
     return false;
   }
+  final target = ffi.sessionId;
+  final connectionId = bind.sessionGetConnSessionId(sessionId: target);
+  final auditGuid = bind.sessionGetAuditGuid(sessionId: target);
+  final headers = getHttpHeaders()..['Content-Type'] = 'application/json';
+  final endpoint = bind.sessionGetAuditServerSync(sessionId: target, typ: 'conn');
+  if (connectionId.isEmpty || auditGuid.isEmpty || !endpoint.endsWith('/conn')) {
+    return false;
+  }
+  final url = endpoint.substring(0, endpoint.length - '/conn'.length);
   ffi.dialogManager.dismissAll();
 
-  Future<void> updateAuditNoteByGuid(String auditGuid, String note) async {
-    debugPrint('Updating audit note for GUID: $auditGuid, note: $note');
+  Future<void> updateAuditNoteByGuid(String note) async {
     try {
-      final apiServer = await bind.mainGetApiServer();
-      if (apiServer.isEmpty) {
-        debugPrint('API server is empty, cannot update audit note');
+      if (ffi.sessionId != target ||
+          bind.sessionGetConnSessionId(sessionId: target) != connectionId ||
+          bind.sessionGetAuditGuid(sessionId: target) != auditGuid ||
+          getHttpHeaders()['Authorization'] != headers['Authorization'] ||
+          bind.sessionGetAuditServerSync(sessionId: target, typ: 'conn') != endpoint) {
         return;
       }
-      final url = '$apiServer/api/audit';
-      var headers = getHttpHeaders();
-      headers['Content-Type'] = "application/json";
       final body = jsonEncode({
         'guid': auditGuid,
         'note': note,
@@ -1527,14 +1542,11 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
         body: body,
       );
 
-      if (response.statusCode == 200) {
-        debugPrint('Successfully updated audit note for GUID: $auditGuid');
-      } else {
-        debugPrint(
-            'Failed to update audit note. Status: ${response.statusCode}, Body: ${response.body}');
+      if (response.statusCode != 200) {
+        debugPrint('Failed to update audit note. Status: ${response.statusCode}');
       }
-    } catch (e) {
-      debugPrint('Error updating audit note: $e');
+    } catch (_) {
+      debugPrint('Error updating audit note');
     }
   }
 
@@ -1556,8 +1568,7 @@ Future<bool?> _showConnEndAuditDialogCloseCanceled({
       });
       var text = controller.text;
       if (text.isNotEmpty) {
-        await updateAuditNoteByGuid(
-                bind.sessionGetAuditGuid(sessionId: ffi.sessionId), text)
+        await updateAuditNoteByGuid(text)
             .timeout(const Duration(seconds: 6), onTimeout: () {
           debugPrint('updateAuditNoteByGuid timeout after 6s');
         });
