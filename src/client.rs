@@ -2852,6 +2852,8 @@ impl PasswordSource {
 struct ConnToken {
     peer_id: String,
     peer_scope: String,
+    #[serde(default)]
+    password_revision: u64,
     password: Vec<u8>,
     password_source: PasswordSource,
     session_id: u64,
@@ -2862,6 +2864,8 @@ struct ConnToken {
 pub struct LoginConfigHandler {
     id: String,
     peer_epoch: u64,
+    // Unlike config, this follows the credential used by this login attempt.
+    password_revision: u64,
     pub conn_type: ConnType,
     pub is_terminal_admin: bool,
     hash: Hash,
@@ -2895,7 +2899,7 @@ pub struct LoginConfigHandler {
     // nothing about ICE, so every WebRTC decision keys off this: policy means Relay-only ICE,
     // transport may still go direct.
     pub policy_relay: bool,
-    // The peer-scoped part of it, and the only part that may be written back to the peer.
+    // An explicit relay choice still to persist on the first successful login.
     pub peer_relay: bool,
     pub direct: Option<bool>,
     pub received: bool,
@@ -2987,10 +2991,13 @@ impl LoginConfigHandler {
 
         self.peer_epoch = Config::server_epoch();
         let config = PeerConfig::load(&id);
-        if self.id != id || self.config.scope != config.scope {
+        if self.id != id || self.config.scope != config.scope
+            || self.password_revision != config.password_revision
+        {
             self.password.clear();
             self.password_source = Default::default();
         }
+        self.password_revision = config.password_revision;
         self.id = id;
         self.conn_type = conn_type;
         self.login_method = Default::default();
@@ -3006,6 +3013,7 @@ impl LoginConfigHandler {
         let mut sid = 0;
         if let Some(token) = conn_token.filter(|token| {
             token.peer_id == self.id && token.peer_scope == self.config.scope.as_str()
+                && token.password_revision == self.password_revision
         }) {
             sid = token.session_id;
             self.password = token.password; // use as last password
@@ -3024,10 +3032,10 @@ impl LoginConfigHandler {
         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
         // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
         // config — persisting the others would make a local setup a permanent peer property.
-        self.peer_relay =
-            config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
-                || force_relay;
-        self.policy_relay = self.peer_relay || Config::is_proxy();
+        self.peer_relay = force_relay;
+        self.policy_relay = self.peer_relay
+            || config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
+            || Config::is_proxy();
         self.force_relay = self.policy_relay || use_ws();
         if let Some((real_id, server, key)) = &self.other_server {
             let other_server_key = self.get_option("other-server-key");
@@ -3097,6 +3105,20 @@ impl LoginConfigHandler {
     pub fn load_config(&self) -> PeerConfig {
         debug_assert!(self.id.len() > 0);
         PeerConfig::load_in(&self.id, &self.config.scope)
+    }
+
+    fn refresh_password_revision(&mut self) {
+        if self.id.is_empty() {
+            return;
+        }
+        let latest = self.load_config();
+        if self.password_revision != latest.password_revision {
+            self.password.clear();
+            self.password_source = Default::default();
+            self.remember = !latest.password.is_empty();
+            self.password_revision = latest.password_revision;
+            self.config = latest;
+        }
     }
 
     /// Save a [`PeerConfig`] into the handler.
@@ -3366,17 +3388,17 @@ impl LoginConfigHandler {
             }
             .into();
         } else {
-            let is_set = self
+            let is_set = config
                 .options
                 .get(&name)
                 .map(|o| !o.is_empty())
                 .unwrap_or(false);
             if is_set {
-                self.config.options.remove(&name);
+                config.options.remove(&name);
             } else {
-                self.config.options.insert(name, "Y".to_owned());
+                config.options.insert(name, "Y".to_owned());
             }
-            self.config.store(&self.id);
+            self.save_config(config);
             return None;
         }
 
@@ -3725,7 +3747,9 @@ impl LoginConfigHandler {
         let password0 = config.password.clone();
         let remember = self.remember;
         let hash = self.hash.clone();
-        if remember && !self.skips_saved_password() {
+        let update_password = !self.skips_saved_password()
+            && self.password_revision == config.password_revision;
+        if remember && update_password {
             // remember is true: use PeerConfig password or ui login
             // not sync shared password to recent
             if !password.is_empty()
@@ -3735,7 +3759,7 @@ impl LoginConfigHandler {
                 config.password = password.clone();
                 log::debug!("remember password of {}", self.id);
             }
-        } else if !self.skips_saved_password() {
+        } else if update_password {
             if self.password_source.is_personal_ab(&password) {
                 // sync personal ab password to recent automatically
                 config.password = password.clone();
@@ -3754,35 +3778,10 @@ impl LoginConfigHandler {
         }
         // peer_relay only — see `initialize`: neither the proxy nor the WebSocket transport is a
         // fact about this peer, and writing one here makes it permanent.
-        if self.peer_relay {
+        if std::mem::take(&mut self.peer_relay) {
             config
                 .options
                 .insert("force-always-relay".to_owned(), "Y".to_owned());
-        }
-        #[cfg(feature = "flutter")]
-        {
-            // sync connected password to personal ab automatically if it is not shared password
-            if config::PeerScope::is_server_id(&self.id)
-                && self.owns_current_server()
-                && self.peer_epoch == Config::server_epoch()
-                && !self.skips_saved_password()
-                && !config.password.is_empty()
-                && !self.password_source.is_shared_ab(&password, &hash)
-                && !self.password_source.is_personal_ab(&password)
-            {
-                let hash = base64::encode(config.password.clone(), base64::Variant::Original);
-                let evt: HashMap<&str, String> = HashMap::from([
-                    ("name", "sync_peer_hash_password_to_personal_ab".to_string()),
-                    (
-                        "peer_scope",
-                        format!("{}:{}", self.peer_epoch, self.config.scope.as_str()),
-                    ),
-                    ("id", self.id.clone()),
-                    ("hash", hash),
-                ]);
-                let evt = serde_json::ser::to_string(&evt).unwrap_or("".to_owned());
-                crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, evt);
-            }
         }
         if config.keyboard_mode.is_empty() {
             if is_keyboard_mode_supported(
@@ -3802,8 +3801,35 @@ impl LoginConfigHandler {
                 config.keyboard_mode = KeyboardMode::Legacy.to_string();
             }
         }
-        // no matter if change, for update file time
-        self.save_config(config);
+        // A queued notification must never get ahead of its local commit.
+        let saved = config.try_store(&self.id);
+        self.config = config;
+        if let Err(err) = saved {
+            log::error!("Failed to save peer information: {}", err);
+        } else {
+            #[cfg(feature = "flutter")]
+            if update_password
+                && config::PeerScope::is_server_id(&self.id)
+                && self.owns_current_server()
+                && self.peer_epoch == Config::server_epoch()
+                && !self.config.password.is_empty()
+                && !self.password_source.is_shared_ab(&password, &hash)
+                && !self.password_source.is_personal_ab(&password)
+            {
+                let hash = base64::encode(&self.config.password, base64::Variant::Original);
+                let evt: HashMap<&str, String> = HashMap::from([
+                    ("name", "sync_peer_hash_password_to_personal_ab".to_string()),
+                    (
+                        "peer_scope",
+                        format!("{}:{}", self.peer_epoch, self.config.scope.as_str()),
+                    ),
+                    ("id", self.id.clone()),
+                    ("hash", hash),
+                ]);
+                let evt = serde_json::ser::to_string(&evt).unwrap_or_default();
+                crate::flutter::push_global_event(crate::flutter::APP_TYPE_MAIN, evt);
+            }
+        }
         self.supported_encoding = pi.encoding.clone().unwrap_or_default();
         log::info!("peer info supported_encoding:{:?}", self.supported_encoding);
     }
@@ -4007,6 +4033,7 @@ impl LoginConfigHandler {
         serde_json::to_string(&ConnToken {
             peer_id: self.id.clone(),
             peer_scope: self.config.scope.as_str().to_owned(),
+            password_revision: self.password_revision,
             password: self.password.clone(),
             password_source: self.password_source.clone(),
             session_id: self.session_id,
@@ -4748,6 +4775,8 @@ pub async fn handle_hash(
             return false;
         }
     }
+    // A second window may have forgotten the credential since this connection.
+    lc.write().unwrap().refresh_password_revision();
     // last password
     let mut password = lc.read().unwrap().password.clone();
     // preset password
@@ -4857,6 +4886,14 @@ pub async fn handle_hash(
 
 #[inline]
 fn try_get_password_from_personal_ab(lc: Arc<RwLock<LoginConfigHandler>>, password: &mut Vec<u8>) {
+    // An old or offline book cache must not undo an explicit forget.
+    // A subsequent successful "remember password" restores normal use.
+    {
+        let login = lc.read().unwrap();
+        if login.config.password_revision != 0 && login.config.password.is_empty() {
+            return;
+        }
+    }
     let access_token = crate::get_local_option("access_token");
     let ab = config::Ab::load();
     if !access_token.is_empty()
@@ -4928,6 +4965,7 @@ pub async fn handle_login_from_ui(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    lc.write().unwrap().refresh_password_revision();
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
         if password2.is_empty() {

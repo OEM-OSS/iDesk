@@ -327,13 +327,7 @@ pub fn peer_has_password(id: String) -> bool {
 
 #[inline]
 pub fn forget_password(id: String) {
-    forget_password_in(id, &config::PeerScope::current());
-}
-
-pub(crate) fn forget_password_in(id: String, scope: &config::PeerScope) {
-    let mut c = PeerConfig::load_in(&id, scope);
-    c.password.clear();
-    c.store(&id);
+    allow_err!(PeerConfig::forget_password_in(&id, &config::PeerScope::current()));
 }
 
 #[inline]
@@ -363,22 +357,11 @@ pub fn set_peer_flutter_option(id: String, name: String, value: String) {
 
 #[inline]
 pub fn set_peer_option(id: String, name: String, value: String) {
-    set_peer_option_in(id, name, value, &config::PeerScope::current());
-}
-
-pub(crate) fn set_peer_option_in(
-    id: String,
-    name: String,
-    value: String,
-    scope: &config::PeerScope,
-) {
-    let mut c = PeerConfig::load_in(&id, scope);
-    if value.is_empty() {
-        c.options.remove(&name);
-    } else {
-        c.options.insert(name, value);
-    }
-    c.store(&id);
+    allow_err!(PeerConfig::set_options_in(
+        &id,
+        &config::PeerScope::current(),
+        &[(&name, &value)],
+    ));
 }
 
 #[inline]

@@ -22,6 +22,12 @@ class _Binding extends Fake implements IDeskImpl {
   String personal = 'mine';
   String preference = '';
   String cache = '';
+  bool saveCache = true;
+  bool canForget = true;
+  String localHash = 'previous';
+  int forgetCalls = 0;
+  Completer<void>? pendingWrite;
+  Completer<void>? writeStarted;
   String firstName = 'Team';
   String secondName = 'Team';
   bool fixed = false;
@@ -104,8 +110,25 @@ class _Binding extends Fake implements IDeskImpl {
   }
 
   @override
-  Future<void> mainSaveAb({required String json, dynamic hint}) async {
+  Future<bool> mainSaveAb({required String json, dynamic hint}) async {
+    if (!saveCache) return false;
     cache = json;
+    return true;
+  }
+
+  @override
+  Future<bool> mainForgetPassword(
+      {required String id, required String peerScope, dynamic hint}) async {
+    forgetCalls++;
+    if (!canForget || peerScope != scope) return false;
+    localHash = '';
+    return true;
+  }
+
+  @override
+  Future<String> mainLoadRecentPeersForAb(
+      {required String filter, dynamic hint}) async {
+    return jsonEncode([{'id': '123', 'hash': localHash}]);
   }
 
   @override
@@ -191,12 +214,19 @@ class _Binding extends Fake implements IDeskImpl {
       '/api/ab/peers' => {
           'total': 1,
           'data': [
-            {'id': '123', 'alias': key, 'forceAlwaysRelay': (key == 'b').toString()}
+            {'id': '123', 'alias': key, 'hash': key == personal ? localHash : '',
+              'forceAlwaysRelay': (key == 'b').toString()}
           ]
         },
       _ => path.startsWith('/api/ab/tags/') ? [] : {},
     };
     if (method == 'delete' || method == 'put') writes.add('$path:$body');
+    if (method == 'put' && pendingWrite != null) {
+      final pending = pendingWrite!;
+      pendingWrite = null;
+      writeStarted?.complete();
+      await pending.future;
+    }
     yield jsonEncode({
       'body': method == 'post' ? jsonEncode(data) : '',
       'headers': {},
@@ -235,6 +265,12 @@ void main() {
       ..splitPages = false
       ..secondPageFails = false
       ..currentUserStatus = 200
+      ..saveCache = true
+      ..canForget = true
+      ..localHash = 'previous'
+      ..forgetCalls = 0
+      ..pendingWrite = null
+      ..writeStarted = null
       ..checkedScope = null
       ..pendingId = null
       ..nextServer = null;
@@ -242,6 +278,53 @@ void main() {
     binding.cleared.clear();
     gFFI.userModel.userName.value = 'user';
     gFFI.peerTabModel.setCurrentTab(PeerTabIndex.ab.index);
+  });
+
+  test('a failed local forget leaves the personal book untouched', () async {
+    await refresh();
+    binding.canForget = false;
+    final model = gFFI.abModel;
+    expect(await model.forgetPassword('123', binding.scope), isFalse);
+    expect(binding.writes, isEmpty);
+    expect(model.hasPersonalPassword('123'), isTrue);
+    expect(binding.localHash, 'previous');
+  });
+
+  test('forget follows in-flight sync and rejects a late login event', () async {
+    await refresh();
+    final model = gFFI.abModel;
+    final pending = Completer<void>();
+    final started = Completer<void>();
+    binding.pendingWrite = pending;
+    binding.writeStarted = started;
+    final syncing = model.changePersonalHashPassword('123', 'previous');
+    await started.future;
+    final clearing = model.forgetPassword('123', binding.scope);
+    expect(binding.forgetCalls, 0);
+    pending.complete();
+    expect(await syncing, isTrue);
+    expect(await clearing, isTrue);
+    expect(await model.changePersonalHashPassword('123', 'previous'), isFalse);
+    expect(binding.writes, hasLength(2));
+    expect(binding.writes.last, contains('"hash":""'));
+    expect(model.hasPersonalPassword('123'), isFalse);
+    expect(binding.cache, isNot(contains('previous')));
+    binding.localHash = 'new';
+    expect(await model.changePersonalHashPassword('123', 'new'), isTrue);
+    expect(binding.writes.last, contains('"hash":"new"'));
+  });
+
+  test('a stale scope cannot clear another server and cache failure is retryable', () async {
+    await refresh();
+    final model = gFFI.abModel;
+    expect(await model.forgetPassword('123', '0:old'), isFalse);
+    expect(binding.forgetCalls, 0);
+    binding.saveCache = false;
+    expect(await model.forgetPassword('123', binding.scope), isFalse);
+    expect(model.hasPersonalPassword('123'), isTrue);
+    binding.saveCache = true;
+    expect(await model.forgetPassword('123', binding.scope), isTrue);
+    expect(model.hasPersonalPassword('123'), isFalse);
   });
 
   test('duplicate names and reserved labels never change the book role', () async {

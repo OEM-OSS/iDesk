@@ -1135,6 +1135,15 @@ class IDeskImpl {
         mainSetPeerOptionSync(id: id, key: key, value: value, hint: hint);
   }
 
+  // Native Windows RDP settings are unavailable in a browser.
+  Future<bool> mainSetCardRdp(
+      {required String id,
+      required String port,
+      required String username,
+      required String password,
+      required String peerScope,
+      dynamic hint}) async => false;
+
   Future<bool> mainSetPeerAlias(
       {required String id,
       required String alias,
@@ -1364,8 +1373,8 @@ class IDeskImpl {
     throw UnimplementedError("mainStartDbusServer");
   }
 
-  Future<void> mainSaveAb({required String json, dynamic hint}) {
-    return Future(() => js.context.callMethod('setByName', ['save_ab', json]));
+  Future<bool> mainSaveAb({required String json, dynamic hint}) async {
+    return js.context.callMethod('setByName', ['save_ab', json]) != false;
   }
 
   Future<void> mainClearAb({dynamic hint}) {

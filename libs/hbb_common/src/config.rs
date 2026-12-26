@@ -320,6 +320,10 @@ pub struct PeerConfig {
     pub scope: PeerScope,
     #[serde(default, deserialize_with = "deserialize_vec_u8")]
     pub password: Vec<u8>,
+    // A successful forget retires credential snapshots from older sessions.
+    // The counter is local to this peer file, including its server scope.
+    #[serde(default)]
+    pub password_revision: u64,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub trusted_device_v2: String,
     #[serde(default, deserialize_with = "deserialize_size")]
@@ -450,6 +454,7 @@ impl Default for PeerConfig {
         Self {
             scope: PeerScope::current(),
             password: Default::default(),
+            password_revision: 0,
             trusted_device_v2: Default::default(),
             size: Default::default(),
             size_ft: Default::default(),
@@ -617,34 +622,8 @@ impl Config2 {
     fn stage(&mut self, path: &Path) -> Result<StagedConfig> {
         let stored = try_load_path::<Self>(path.to_owned())
             .context("Could not read the existing settings")?;
-        // A writable parent directory must not bypass a read-only file.
-        let mut open = fs::OpenOptions::new();
-        open.write(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt;
-            // Replacement also needs delete access. A reader sharing only
-            // reads and writes must fail the probe before the host switches.
-            const GENERIC_WRITE: u32 = 0x4000_0000;
-            const DELETE: u32 = 0x0001_0000;
-            open.access_mode(GENERIC_WRITE | DELETE);
-        }
-        match open.open(path) {
-            Ok(file) if file.metadata()?.permissions().readonly() => {
-                return Err(anyhow!("Settings are read-only"));
-            }
-            Ok(_) => {}
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => return Err(err).context("Could not open settings for writing"),
-        }
-        let temporary = StagedConfig(path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())));
         let config = self.for_storage(stored);
-        store_path(temporary.0.clone(), &config).context("Could not write settings")?;
-        fs::OpenOptions::new()
-            .write(true)
-            .open(&temporary.0)?
-            .sync_all()
-            .context("Could not flush settings")?;
+        let temporary = StagedConfig::write(path, &config)?;
         self.trusted_devices = config.trusted_devices;
         self.trusted_devices_v2 = config.trusted_devices_v2;
         Ok(temporary)
@@ -758,6 +737,37 @@ impl Config2 {
 }
 
 struct StagedConfig(PathBuf);
+
+impl StagedConfig {
+    fn write(path: &Path, config: &impl serde::Serialize) -> Result<Self> {
+        // A writable directory must not bypass a read-only or locked file.
+        let mut open = fs::OpenOptions::new();
+        open.write(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const DELETE: u32 = 0x0001_0000;
+            open.access_mode(GENERIC_WRITE | DELETE);
+        }
+        match open.open(path) {
+            Ok(file) if file.metadata()?.permissions().readonly() => {
+                return Err(anyhow!("Settings are read-only"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err).context("Could not open settings for writing"),
+        }
+        let temporary = Self(path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())));
+        store_path(temporary.0.clone(), config).context("Could not write settings")?;
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&temporary.0)?
+            .sync_all()
+            .context("Could not flush settings")?;
+        Ok(temporary)
+    }
+}
 
 impl Drop for StagedConfig {
     fn drop(&mut self) {
@@ -2107,7 +2117,9 @@ impl PeerConfig {
                     }
                 }
                 if migrate_credentials && store {
-                    config.store_(id);
+                    if let Err(err) = config.store_(id) {
+                        log::error!("Failed to migrate peer settings: {}", err);
+                    }
                 }
                 // Credentials must not reach general-purpose peer settings or UI data.
                 config.trusted_device_v2.clear();
@@ -2126,11 +2138,17 @@ impl PeerConfig {
     }
 
     pub fn store(&self, id: &str) {
-        let _lock = CONFIG.read().unwrap();
-        self.store_(id);
+        if let Err(err) = self.try_store(id) {
+            log::error!("Failed to store peer settings: {}", err);
+        }
     }
 
-    fn store_(&self, id: &str) {
+    pub fn try_store(&self, id: &str) -> Result<()> {
+        let _lock = CONFIG.read().unwrap();
+        self.store_(id)
+    }
+
+    fn store_(&self, id: &str) -> Result<()> {
         let mut config = self.clone();
         config.password =
             encrypt_vec_or_original(&config.password, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
@@ -2140,25 +2158,68 @@ impl PeerConfig {
             }
         }
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
-        // A stale settings snapshot must not overwrite a newly issued credential.
         let path = self.scope.path(id);
-        config.trusted_device_v2 = match try_load_path_for_store::<Self>(path.clone()) {
-            Ok(stored) => stored.trusted_device_v2,
-            Err(err) => {
-                crate::throttled_log!(
-                    CONFIG_STORE_LOG_INTERVAL,
-                    error,
-                    "Failed to read peer config '{}'; skipping save: {}",
-                    id,
-                    err
-                );
-                return;
-            }
-        };
-        if let Err(err) = store_path(path, config) {
-            log::error!("Failed to store config: {}", err);
+        // A malformed peer record cannot safely be treated as revision zero.
+        let stored = try_load_path::<Self>(path.clone())?;
+        if stored.password_revision != self.password_revision {
+            return Err(anyhow!("Peer credentials changed during save"));
         }
+        config.trusted_device_v2 = stored.trusted_device_v2;
+        config.commit_locked(id, &path)
+    }
+
+    // Edit only the requested fields of the latest on-disk record. Do not
+    // decrypt/re-encrypt unrelated secrets, or repair an unreadable record.
+    fn edit_card(
+        id: &str,
+        scope: &PeerScope,
+        edit: impl FnOnce(&mut Self) -> Result<()>,
+    ) -> Result<()> {
+        let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
+        let path = scope.path(id);
+        let mut stored: Self = try_load_path(path.clone())?;
+        edit(&mut stored)?;
+        stored.commit_locked(id, &path)
+    }
+
+    // Called under PEER_CONFIG_WRITE_LOCK with credentials in storage form.
+    fn commit_locked(&self, id: &str, path: &Path) -> Result<()> {
+        let staged = StagedConfig::write(path, self)?;
+        fs::rename(&staged.0, path).context("Could not replace peer settings")?;
         NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
+        Ok(())
+    }
+
+    pub fn set_options_in(id: &str, scope: &PeerScope, options: &[(&str, &str)]) -> Result<()> {
+        Self::edit_card(id, scope, |stored| {
+            for &(key, value) in options {
+                if value.is_empty() {
+                    stored.options.remove(key);
+                    continue;
+                }
+                let value = if matches!(key, "rdp_password" | "os-username" | "os-password") {
+                    let encoded = encrypt_str_or_original(value, PASSWORD_ENC_VERSION, ENCRYPT_MAX_LEN);
+                    let (plain, encrypted, _) = decrypt_str_or_original(&encoded, PASSWORD_ENC_VERSION);
+                    if !encrypted || plain != value {
+                        return Err(anyhow!("Could not protect peer setting"));
+                    }
+                    encoded
+                } else {
+                    value.to_owned()
+                };
+                stored.options.insert(key.to_owned(), value);
+            }
+            Ok(())
+        })
+    }
+
+    pub fn forget_password_in(id: &str, scope: &PeerScope) -> Result<()> {
+        Self::edit_card(id, scope, |stored| {
+            stored.password.clear();
+            stored.password_revision = stored.password_revision.checked_add(1)
+                .ok_or_else(|| anyhow!("Invalid peer credential revision"))?;
+            Ok(())
+        })
     }
 
     /// Update only the consent bit on disk, retaining encrypted fields and any
@@ -3131,19 +3192,28 @@ impl Ab {
         Config::path(filename)
     }
 
-    pub fn store(json: String) {
-        if let Ok(mut file) = std::fs::File::create(Self::path()) {
-            let data = compress(json.as_bytes());
-            let max_len = 64 * 1024 * 1024;
-            if data.len() > max_len {
-                // maxlen of function decompress
-                log::error!("ab data too large, {} > {}", data.len(), max_len);
-                return;
-            }
-            if let Ok(data) = symmetric_crypt(&data, true) {
-                file.write_all(&data).ok();
-            }
-        };
+    pub fn store(json: String) -> Result<()> {
+        let data = compress(json.as_bytes());
+        if data.is_empty() || data.len() > 64 * 1024 * 1024 {
+            return Err(anyhow!("Invalid address book cache size"));
+        }
+        let data = symmetric_crypt(&data, true)
+            .map_err(|_| anyhow!("Could not encrypt address book cache"))?;
+        let path = Self::path();
+        let staged = StagedConfig(path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())));
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&staged.0)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&staged.0, path)?;
+        Ok(())
     }
 
     pub fn load() -> Ab {
@@ -3158,7 +3228,7 @@ impl Ab {
                 }
             }
         };
-        Self::remove();
+        // A transient read failure must not unlink a newer replacement.
         Ab::default()
     }
 
@@ -3597,6 +3667,73 @@ mod tests {
         assert!(PeerConfig::remove_in(&id, &a));
         assert!(!a.path(&id).exists());
         assert_eq!(PeerConfig::load_in(&id, &b).password, second.password);
+        fs::remove_file(b.path(&id)).unwrap();
+    }
+
+    #[test]
+    fn card_edits_preserve_other_fields_and_only_publish_commits() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = format!("card-test-{}", rand::random::<u64>());
+        let scope = PeerScope("card-test".into());
+        let path = scope.path(&id);
+        let mut cfg = PeerConfig::load_in(&id, &scope);
+        cfg.password = vec![3; 32];
+        cfg.try_store(&id).unwrap();
+        PeerConfig::set_trusted_device_in(&id, &scope, "grant".into(), Default::default()).unwrap();
+        let rdp = [("rdp_port", "3390"), ("rdp_username", "test"), ("rdp_password", "example")];
+        PeerConfig::set_options_in(&id, &scope, &rdp).unwrap();
+        assert!(NEW_STORED_PEER_CONFIG.lock().unwrap().remove(&id));
+        let saved = PeerConfig::load_in(&id, &scope);
+        for (key, value) in rdp {
+            assert_eq!(saved.options[key], value);
+        }
+        assert_eq!(saved.password, cfg.password);
+        assert_eq!(PeerConfig::get_trusted_device_in(&id, &scope).unwrap(), "grant");
+        let before = fs::read(&path).unwrap();
+        let oversize = "x".repeat(ENCRYPT_MAX_LEN + 1);
+        let invalid = [("rdp_port", "4000"), ("rdp_password", oversize.as_str())];
+        assert!(PeerConfig::set_options_in(&id, &scope, &invalid).is_err());
+        let permissions = fs::metadata(&path).unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let clear = PeerConfig::forget_password_in(&id, &scope);
+        fs::set_permissions(&path, permissions).unwrap();
+        assert!(clear.is_err());
+        assert_eq!(fs::read(&path).unwrap(), before);
+        fs::write(&path, "invalid = [").unwrap();
+        assert!(PeerConfig::set_options_in(&id, &scope, &[("alias", "other")]).is_err());
+        assert!(PeerConfig::forget_password_in(&id, &scope).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), "invalid = [");
+        assert!(!NEW_STORED_PEER_CONFIG.lock().unwrap().contains(&id));
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn forgotten_password_rejects_stale_snapshots_only_in_its_scope() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let id = format!("forget-test-{}", rand::random::<u64>());
+        let a = PeerScope("forget-a".into());
+        let b = PeerScope("forget-b".into());
+        let mut old = PeerConfig::load_in(&id, &a);
+        old.password = vec![1; 32];
+        old.try_store(&id).unwrap();
+        let mut other = PeerConfig::load_in(&id, &b);
+        other.password = vec![2; 32];
+        other.try_store(&id).unwrap();
+        PeerConfig::forget_password_in(&id, &a).unwrap();
+        NEW_STORED_PEER_CONFIG.lock().unwrap().remove(&id);
+        assert!(old.try_store(&id).is_err());
+        assert!(!NEW_STORED_PEER_CONFIG.lock().unwrap().contains(&id));
+        let mut fresh = PeerConfig::load_in(&id, &a);
+        assert!(fresh.password.is_empty());
+        assert_ne!(fresh.password_revision, old.password_revision);
+        fresh.password = vec![3; 32];
+        fresh.try_store(&id).unwrap();
+        assert!(old.try_store(&id).is_err());
+        assert_eq!(PeerConfig::load_in(&id, &a).password, fresh.password);
+        assert_eq!(PeerConfig::load_in(&id, &b).password, other.password);
+        fs::remove_file(a.path(&id)).unwrap();
         fs::remove_file(b.path(&id)).unwrap();
     }
 
