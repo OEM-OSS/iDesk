@@ -1780,7 +1780,6 @@ class Ab extends BaseAb {
         throw 'HTTP ${resp.statusCode}';
       }
 
-      final names = <String>{};
       for (final d in json) {
         final t = AbTag.fromJson(d);
         int index = tmpTags.indexWhere((e) => e.name == t.name);
