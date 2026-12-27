@@ -512,8 +512,8 @@ jobs:
           plain_text() {
             python3 -c 'import sys; s = sys.argv[1]; print(s.replace("&", "&amp;").replace(":", "&#58;").replace(".", "&#46;").replace("/", "&#47;").replace("@", "&#64;"), end="")' "$1"
           }
-          SERVER_HOST="$(plain_text "${RENDEZVOUS_SERVER:-snoss.cc}")"
-          SERVER_API="$(plain_text "${API_SERVER:-https://snoss.cc}")"
+          SERVER_HOST="$(plain_text "${RENDEZVOUS_SERVER:-idesk.snoss.cc}")"
+          SERVER_API="$(plain_text "${API_SERVER:-https://idesk.snoss.cc}")"
           {
             echo "### Windows 安装包"
             echo ""
@@ -823,8 +823,8 @@ jobs:
           plain_text() {
             python3 -c 'import sys; s = sys.argv[1]; print(s.replace("&", "&amp;").replace(":", "&#58;").replace(".", "&#46;").replace("/", "&#47;").replace("@", "&#64;"), end="")' "$1"
           }
-          SERVER_HOST="$(plain_text "${RENDEZVOUS_SERVER:-snoss.cc}")"
-          SERVER_API="$(plain_text "${API_SERVER:-https://snoss.cc}")"
+          SERVER_HOST="$(plain_text "${RENDEZVOUS_SERVER:-idesk.snoss.cc}")"
+          SERVER_API="$(plain_text "${API_SERVER:-https://idesk.snoss.cc}")"
           {
             echo "### Android 安装包"
             echo ""

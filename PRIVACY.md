@@ -14,7 +14,7 @@ connection timing. A relay carries session traffic when a direct route is unavai
 Signing in, synchronizing an address book or using administrative features also
 sends relevant account and device data to the configured API.
 
-The source defaults to `snoss.cc`. Distributors and users can change the
+The source defaults to `idesk.snoss.cc`. Distributors and users can change the
 deployment. Check [server settings](flutter/README.md#server-settings) before
 connecting. Ask the operator of your actual deployment about access to server
 logs, retention and deletion. These policies depend on the operator.

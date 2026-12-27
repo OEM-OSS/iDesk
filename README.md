@@ -19,7 +19,7 @@ unexpected caller. Check the identity of the person connecting before accepting 
 Set the same ID service on both devices. Get the relay address, API URL and server
 public key from the administrator. The [settings guide](flutter/README.md) also covers
 screen sharing and system permissions. The default deployment for this source tree
-is `snoss.cc`. Anyone can configure a different deployment. A distributor can supply
+is `idesk.snoss.cc`. Anyone can configure a different deployment. A distributor can supply
 `RENDEZVOUS_SERVER`, `API_SERVER` and `RS_PUB_KEY` when packaging a client.
 
 ### Installing alongside another client
