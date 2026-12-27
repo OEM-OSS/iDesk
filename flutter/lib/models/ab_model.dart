@@ -215,7 +215,7 @@ class AbModel {
     } catch (_) {}
     if (revision != _sessionRevision) return;
     _pulling = false;
-    _pulledOnce = ownsSession;
+    _pulledOnce = ownsSession && listInitialized && current.initialized;
   }
 
   Future<void> _pullAb(
@@ -237,8 +237,17 @@ class AbModel {
             guid: AbProfile(guid, _personalAddressBookName,
                 gFFI.userModel.userName.value, null, ShareRule.read.value, null)
           };
-          profilesComplete = await _getSharedAbProfiles(profiles, quiet: quiet);
+          final shared = <String, AbProfile>{};
+          profilesComplete = await _getSharedAbProfiles(shared, quiet: quiet);
           if (revision != _sessionRevision || !ownsSession) return;
+          if (profilesComplete) {
+            for (final p in shared.values) {
+              if (p.guid != guid) profiles[p.guid] = p;
+            }
+          } else if (addressbooks.isNotEmpty) {
+            // Preserve the complete list (including cached books) on a failed page.
+            return;
+          }
           for (final p in profiles.values) {
             final personal = p.guid == guid;
             final existing = addressbooks[p.guid];
@@ -265,7 +274,8 @@ class AbModel {
         final next = manual == null
             ? _lastBookKey(profilesComplete: profilesComplete)
             : (books.containsKey(manual) ? manual : personalKey);
-        listInitialized = true;
+        // A cold start may show the personal book alone while shared pages retry.
+        listInitialized = guid.isEmpty || profilesComplete;
         _selectBook(next, previous);
         // pull current address book
         await current.pullAb(quiet: quiet);
@@ -378,7 +388,6 @@ class AbModel {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
       var total = 0;
-      final received = <String>{};
       int current = 0;
       do {
         current += 1;
@@ -399,7 +408,7 @@ class AbModel {
         if (statusCode == 404) {
           debugPrint(
               "HTTP 404, api server doesn't support shared address book");
-          return false;
+          return current == 1 && !addressbooks.values.any((book) => !book.isPersonal());
         }
         Map<String, dynamic> json =
             _jsonDecodeRespMap(decode_http_response(resp), resp.statusCode);
@@ -409,18 +418,19 @@ class AbModel {
         if (statusCode != 200) {
           throw 'HTTP $statusCode';
         }
-        if (current == 1) total = json['total'] ?? 0;
+        final count = json['total'];
         final data = json['data'];
-        if (json['total'] != total || data is! List) return false;
+        if (count is! int || count < 0 || data is! List ||
+            (current > 1 && count != total)) return false;
+        total = count;
         for (final profile in data) {
           final u = AbProfile.fromJson(profile);
-          if (u.guid.isEmpty) continue;
-          received.add(u.guid);
-          // A shared profile must never replace the personal profile.
-          profiles.putIfAbsent(u.guid, () => u);
+          if (u.guid.isEmpty || profiles.containsKey(u.guid)) return false;
+          profiles[u.guid] = u;
         }
+        if (profiles.length != (current * pageSize).clamp(0, total)) return false;
       } while (current * pageSize < total);
-      return received.length == total;
+      return true;
     } catch (err) {
       debugPrint('_getSharedAbProfiles err: ${err.toString()}');
       _setListPullError(err, quiet: quiet, statusCode: statusCode);
@@ -1658,23 +1668,18 @@ class Ab extends BaseAb {
 
   @override
   Future<bool> pullAbImpl({quiet = false}) async {
-    bool ret = true;
     final sync = _PeerSync();
     final tagRevision = _tagRevision;
     final revision = _hashRevision;
-    List<Peer> tmpPeers = [];
-    if (!await _fetchPeers(tmpPeers, quiet: quiet)) {
-      ret = false;
+    final tmpPeers = <Peer>[];
+    final tmpTags = <AbTag>[];
+    if (!await _fetchPeers(tmpPeers, sync, quiet: quiet) || !sync.active) return false;
+    if (!await _fetchTags(tmpTags, sync, quiet: quiet) || !sync.active) return false;
+    // A newer local edit won the race. Never publish a mixed snapshot.
+    if (tagRevision != _tagRevision || revision != _hashRevision) {
+      return pullAbImpl(quiet: quiet);
     }
-    if (!sync.active) return false;
-    if (revision == _hashRevision) peers.value = tmpPeers;
-    List<AbTag> tmpTags = [];
-    final fetched = await _fetchTags(tmpTags, quiet: quiet);
-    if (!sync.active) return false;
-    // pullAb coalesces concurrent refreshes. A tag edit that committed during
-    // this pull needs a fresh result before pruning the new selection.
-    if (tagRevision != _tagRevision) return pullAbImpl(quiet: quiet);
-    if (!fetched) return false;
+    peers.value = tmpPeers;
     tags.value = tmpTags.map((e) => e.name).toList();
     _pruneTagFilters();
     Map<String, int> tmpTagColors = {};
@@ -1682,15 +1687,16 @@ class Ab extends BaseAb {
       tmpTagColors[t.name] = t.color;
     }
     tagColors.value = tmpTagColors;
-    return ret;
+    return true;
   }
 
-  Future<bool> _fetchPeers(List<Peer> tmpPeers, {quiet = false}) async {
+  Future<bool> _fetchPeers(List<Peer> tmpPeers, _PeerSync sync, {quiet = false}) async {
     final api = "${await bind.mainGetApiServer()}/api/ab/peers";
     int? statusCode;
     try {
       var uri0 = Uri.parse(api);
       final pageSize = 100;
+      final ids = <String>{};
       var total = 0;
       int current = 0;
       do {
@@ -1705,7 +1711,8 @@ class Ab extends BaseAb {
               'pageSize': pageSize.toString(),
               'ab': profile.guid,
             });
-        var headers = getHttpHeaders();
+        if (!sync.active) return false;
+        var headers = sync.headers;
         headers['Content-Type'] = "application/json";
         _setEmptyBody(headers);
         final resp = await http.post(uri, headers: headers);
@@ -1718,32 +1725,30 @@ class Ab extends BaseAb {
         if (resp.statusCode != 200) {
           throw 'HTTP ${resp.statusCode}';
         }
-        if (json.containsKey('total')) {
-          if (total == 0) total = json['total'];
-          if (json.containsKey('data')) {
-            final data = json['data'];
-            if (data is List) {
-              for (final profile in data) {
-                final u = Peer.fromJson(profile);
-                int index = tmpPeers.indexWhere((e) => e.id == u.id);
-                if (index < 0) {
-                  tmpPeers.add(u);
-                } else {
-                  tmpPeers[index] = u;
-                }
-              }
-            }
-          }
+        final count = json['total'];
+        final data = json['data'];
+        if (count is! int || count < 0 || data is! List ||
+            (current > 1 && count != total)) {
+          throw 'Invalid address book page';
+        }
+        total = count;
+        for (final profile in data) {
+          final peer = Peer.fromJson(profile);
+          if (peer.id.isEmpty || !ids.add(peer.id)) throw 'Invalid address book peer';
+          tmpPeers.add(peer);
+        }
+        if (tmpPeers.length != (current * pageSize).clamp(0, total)) {
+          throw 'Incomplete address book page';
         }
       } while (current * pageSize < total);
       return true;
     } catch (err) {
-      if (!quiet) {
+      if (sync.active && !quiet) {
         pullError.value =
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
+      if (sync.active && pullError.isNotEmpty) {
         if (statusCode == 401) {
           gFFI.userModel.reset(resetOther: true);
         }
@@ -1752,7 +1757,7 @@ class Ab extends BaseAb {
     return false;
   }
 
-  Future<bool> _fetchTags(List<AbTag> tmpTags, {quiet = false}) async {
+  Future<bool> _fetchTags(List<AbTag> tmpTags, _PeerSync sync, {quiet = false}) async {
     final api = "${await bind.mainGetApiServer()}/api/ab/tags/${profile.guid}";
     int? statusCode;
     try {
@@ -1763,7 +1768,8 @@ class Ab extends BaseAb {
         path: uri0.path,
         port: uri0.port,
       );
-      var headers = getHttpHeaders();
+      if (!sync.active) return false;
+      var headers = sync.headers;
       headers['Content-Type'] = "application/json";
       _setEmptyBody(headers);
       final resp = await http.post(uri, headers: headers);
@@ -1785,12 +1791,12 @@ class Ab extends BaseAb {
       }
       return true;
     } catch (err) {
-      if (!quiet) {
+      if (sync.active && !quiet) {
         pullError.value =
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
+      if (sync.active && pullError.isNotEmpty) {
         if (statusCode == 401) {
           gFFI.userModel.reset(resetOther: true);
         }

@@ -119,12 +119,12 @@ const fn non_empty_or<'a>(opt: Option<&'a str>, fallback: &'a str) -> &'a str {
 }
 
 pub const RENDEZVOUS_SERVERS: &[&str] =
-    &[non_empty_or(option_env!("RENDEZVOUS_SERVER"), "snoss.cc")];
+    &[non_empty_or(option_env!("RENDEZVOUS_SERVER"), "idesk.snoss.cc")];
 pub const RS_PUB_KEY: &str = non_empty_or(
     option_env!("RS_PUB_KEY"),
-    "wOLGtHwSpi4OLElR5+CDeXr0ELgHawCUEkiyyCv9HXk=",
+    "xU5sTFa1iw5LZ+X2uRvqRGIMsQQxhMFLG8iV4nofhVM=",
 );
-pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://snoss.cc");
+pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://idesk.snoss.cc");
 
 #[cfg(windows)]
 pub static EXE_API_AND_KEY: std::sync::OnceLock<(String, String)> = std::sync::OnceLock::new();

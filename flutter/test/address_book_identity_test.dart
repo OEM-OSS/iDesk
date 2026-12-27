@@ -37,6 +37,9 @@ class _Binding extends Fake implements IDeskImpl {
   bool truncated = false;
   bool splitPages = false;
   bool secondPageFails = false;
+  int peerCount = 1;
+  int failedPeerPage = 0;
+  bool failTags = false;
   int currentUserStatus = 200;
   final cleared = <String>[];
   String? checkedScope;
@@ -222,10 +225,11 @@ class _Binding extends Fake implements IDeskImpl {
           'data': profiles.skip(secondPage ? 100 : 0).take(100).toList(),
         },
       '/api/ab/peers' => {
-          'total': 1,
+          'total': peerCount,
           'data': [
-            {'id': '123', 'alias': key, 'hash': key == personal ? localHash : '',
-              'forceAlwaysRelay': (key == 'b').toString()}
+            for (var i = secondPage ? 100 : 0; i < peerCount && i < (secondPage ? 200 : 100); i++)
+              {'id': (123 + i).toString(), 'alias': key, 'hash': key == personal ? localHash : '',
+                'forceAlwaysRelay': (key == 'b').toString()}
           ]
         },
       _ => path.startsWith('/api/ab/tags/')
@@ -245,9 +249,9 @@ class _Binding extends Fake implements IDeskImpl {
     yield jsonEncode({
       'body': method == 'post' ? jsonEncode(data) : '',
       'headers': {},
-      'status_code': path == '/api/ab/shared/profiles' &&
-              secondPage &&
-              secondPageFails
+      'status_code': (path == '/api/ab/shared/profiles' && secondPage && secondPageFails) ||
+              (path == '/api/ab/peers' && failedPeerPage == (secondPage ? 2 : 1)) ||
+              (path.startsWith('/api/ab/tags/') && failTags)
           ? 503
           : 200
     });
@@ -279,6 +283,9 @@ void main() {
       ..truncated = false
       ..splitPages = false
       ..secondPageFails = false
+      ..peerCount = 1
+      ..failedPeerPage = 0
+      ..failTags = false
       ..currentUserStatus = 200
       ..saveCache = true
       ..canForget = true
@@ -557,6 +564,31 @@ void main() {
     expect(binding.preference, startsWith('guid:'));
   });
 
+  for (final count in [99, 100, 101]) {
+    test('failed pages and tags preserve the previous snapshot for $count peers', () async {
+      binding.tags['mine'] = ['old'];
+      await refresh();
+      final model = gFFI.abModel;
+      final cache = binding.cache;
+      binding.peerCount = count;
+      binding.tags['mine'] = ['new'];
+      for (final page in [1, if (count > 100) 2, 0]) {
+        binding.failedPeerPage = page;
+        binding.failTags = page == 0;
+        await refresh();
+        expect(model.current.initialized, isFalse);
+        expect(model.current.peers.single.id, '123');
+        expect(model.current.tags, ['old']);
+        expect(binding.cache, cache);
+      }
+      binding.failTags = false;
+      await refresh();
+      expect(model.current.initialized, isTrue);
+      expect(model.current.peers, hasLength(count));
+      expect(model.current.tags, ['new']);
+    });
+  }
+
   test('a failed second page cannot make a shared name unique', () async {
     binding
       ..preference = 'Team'
@@ -564,7 +596,7 @@ void main() {
       ..secondPageFails = true;
     final model = gFFI.abModel;
     await refresh();
-    expect(model.addressbooks.containsKey('a'), isTrue);
+    expect(model.addressbooks.containsKey('a'), isFalse);
     expect(model.addressbooks.containsKey('b'), isFalse);
     expect(model.currentKey, 'mine');
     binding.secondPageFails = false;
@@ -578,11 +610,14 @@ void main() {
     binding
       ..preference = 'Other'
       ..secondName = 'Other'
-      ..splitPages = true
-      ..secondPageFails = true;
+      ..splitPages = true;
     final model = gFFI.abModel;
     await refresh();
     await model.setCurrentBook('a');
+    binding.secondPageFails = true;
+    await refresh();
+    expect(model.addressbooks.containsKey('b'), isTrue);
+    expect(model.currentKey, 'a');
     binding.secondPageFails = false;
     await refresh();
     expect(model.currentKey, 'a');

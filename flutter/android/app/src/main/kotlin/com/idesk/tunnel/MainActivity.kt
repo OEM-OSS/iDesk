@@ -56,6 +56,22 @@ class MainActivity : FlutterActivity() {
     private val channelTag = "mChannel"
     private val logTag = "mMainActivity"
     private var mainService: MainService? = null
+    private var serviceBound = false
+
+    private fun bindMainService() {
+        if (serviceBound) return
+        val intent = Intent(activity, MainService::class.java)
+        serviceBound = bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+    }
+
+    private fun unbindMainService() {
+        mainService = null
+        if (serviceBound) {
+            serviceBound = false
+            unbindService(serviceConnection)
+        }
+    }
+
     private sealed class PendingPicker {
         data class ImportFiles(val result: MethodChannel.Result) : PendingPicker()
         data class ExportFile(val source: File, val result: MethodChannel.Result) : PendingPicker()
@@ -81,11 +97,7 @@ class MainActivity : FlutterActivity() {
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
-        if (MainService.isReady) {
-            Intent(activity, MainService::class.java).also {
-                bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
-            }
-        }
+        if (MainService.isReady) bindMainService()
         flutterMethodChannel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             channelTag
@@ -266,9 +278,7 @@ class MainActivity : FlutterActivity() {
         if (isFinishing) {
             FFI.closeAllSessions()
         }
-        mainService?.let {
-            unbindService(serviceConnection)
-        }
+        unbindMainService()
         super.onDestroy()
     }
 
@@ -291,9 +301,7 @@ class MainActivity : FlutterActivity() {
             // make sure result will be invoked, otherwise flutter will await forever
             when (call.method) {
                 "init_service" -> {
-                    Intent(activity, MainService::class.java).also {
-                        bindService(it, serviceConnection, Context.BIND_AUTO_CREATE)
-                    }
+                    bindMainService()
                     if (MainService.isReady) {
                         result.success(false)
                         return@setMethodCallHandler
@@ -310,12 +318,11 @@ class MainActivity : FlutterActivity() {
                 }
                 "stop_service" -> {
                     Log.d(logTag, "Stop service")
-                    mainService?.let {
-                        it.destroy()
-                        result.success(true)
-                    } ?: let {
-                        result.success(false)
-                    }
+                    val service = mainService
+                    service?.destroy()
+                    // A bound service survives stopSelf() until the last unbind.
+                    unbindMainService()
+                    result.success(service != null)
                 }
                 "check_permission" -> {
                     if (call.arguments is String) {

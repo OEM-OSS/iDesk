@@ -3264,7 +3264,12 @@ pub mod server_side {
                 crate::read_custom_client(&custom_client_config);
             }
         }
-        std::thread::spawn(move || start_server(true));
+        // MainService can be recreated while the Rust registration loop is
+        // still alive. Refresh the service context and paths on each creation.
+        static SERVER: std::sync::Once = std::sync::Once::new();
+        SERVER.call_once(|| {
+            std::thread::spawn(|| start_server(true));
+        });
     }
 
     #[no_mangle]
