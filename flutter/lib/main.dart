@@ -458,11 +458,32 @@ class _AppState extends State<App> with WidgetsBindingObserver {
       }
     };
     WidgetsBinding.instance.addObserver(this);
-    WidgetsBinding.instance.addPostFrameCallback((_) => _updateOrientation());
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (!mounted) return;
+      _updateOrientation();
+      if (isAndroid || isWindows) {
+        _relayForeground(!isAndroid ||
+            WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed);
+      }
+    });
+  }
+
+  Future<void> _relayUpdate = Future.value();
+
+  void _relayForeground(bool active) {
+    // Keep rapid pause/resume notifications ordered across the async bridge.
+    _relayUpdate = _relayUpdate.then((_) => bind.setLocalFlutterOption(
+        k: 'relay-probe-foreground', v: active ? '1' : '0')).catchError((_) {});
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (isAndroid) _relayForeground(state == AppLifecycleState.resumed);
   }
 
   @override
   void dispose() {
+    if (isAndroid) _relayForeground(false);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }

@@ -489,6 +489,7 @@ impl Client {
         };
 
         if other_server.is_empty() {
+            crate::relay_routing::start();
             // A reconnect can outlive a server switch. Never authenticate using a
             // saved credential from the old window against a different endpoint.
             let configured = Config::get_rendezvous_servers();
@@ -558,6 +559,7 @@ impl Client {
             None
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
+        let relay_attempts = crate::relay_routing::Attempts::new();
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
@@ -571,6 +573,7 @@ impl Client {
             rendezvous_server.clone(),
             servers.clone(),
             contained,
+            relay_attempts.clone(),
         );
         // The fallback request exists only to carry a TCP punch, so it is pointless once TCP
         // punch is off — it would reach `connect()` with nothing to try and just open a second
@@ -599,6 +602,7 @@ impl Client {
             rendezvous_server,
             servers,
             contained,
+            relay_attempts,
         )
         .boxed();
         if has_webrtc_offerer {
@@ -825,6 +829,7 @@ impl Client {
         mut rendezvous_server: String,
         servers: Vec<String>,
         contained: bool,
+        relay_attempts: crate::relay_routing::Attempts,
     ) -> ResultType<(
         (
             Stream,
@@ -983,6 +988,7 @@ impl Client {
         };
         msg_out.set_punch_hole_request(PunchHoleRequest {
             id: peer.to_owned(),
+            relay_hints: crate::relay_routing::punch_hints(&rendezvous_server).into(),
             token: token.to_owned(),
             nat_type: nat_type.into(),
             licence_key: key.to_owned(),
@@ -1155,6 +1161,17 @@ impl Client {
                         // coordinates a FRESH uuid via the rendezvous server, so it works even if
                         // the raced create_relay already consumed the original uuid pairing.
                         let relay_server_rr = rr.relay_server.clone();
+                        let pinned = crate::relay_routing::manual(&rendezvous_server);
+                        let pinned_ok = pinned.is_empty() || check_port(&pinned, RELAY_PORT)
+                            .eq_ignore_ascii_case(&check_port(&relay_server_rr, RELAY_PORT));
+                        let smart = pinned_ok && !rr.relay_uid.is_empty()
+                            && crate::common::check_relay_uuid(&rr.uuid).is_ok()
+                            && crate::relay_routing::approved(
+                                &rendezvous_server, &relay_server_rr, Some(&rr.relay_uid),
+                            ) && relay_attempts.claim(&rr.relay_uid);
+                        let allow_relay = pinned_ok && relay_attempts.remaining() > 0
+                            && (smart || rr.relay_uid.is_empty()
+                                || !relay_attempts.excluded().contains(&rr.relay_uid));
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1162,9 +1179,13 @@ impl Client {
                             &key,
                             conn_type,
                             my_addr.is_ipv4(),
+                            smart,
                         );
                         connect_futures.push(
                             async move {
+                                if !allow_relay {
+                                    bail!("Relay unavailable or already attempted");
+                                }
                                 let conn = fut.await?;
                                 Ok((
                                     conn,
@@ -1223,8 +1244,20 @@ impl Client {
                         }
                         // The ? / secure_connection failures below return early; webrtc_guard stays
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
-                        let (mut conn, kcp, mut typ, mut direct) = race_result?;
                         feedback = rr.feedback;
+                        let (mut conn, kcp, mut typ, mut direct) = match race_result {
+                            Ok(result) if result.2 != "Relay" && result.2 != "WebSocket" => result,
+                            relay => {
+                                drop(webrtc_guard.take());
+                                let (stream, pk) = Self::request_relay(
+                                    &peer, relay_server_rr, &rendezvous_server, &signed_id_pk,
+                                    &key, &token, conn_type, &interface.get_switch_code(),
+                                    &relay_attempts, Some((relay.map(|result| result.0), smart)),
+                                ).await?;
+                                let typ = if use_ws() { "WebSocket" } else { "Relay" };
+                                return Ok(((stream, false, pk, None, typ), (feedback, rendezvous_server), false));
+                            }
+                        };
                         log::info!("{:?} used to establish {typ} connection", start.elapsed());
                         let pk = match Self::secure_connection(
                             &peer,
@@ -1246,15 +1279,10 @@ impl Client {
                                     e
                                 );
                                 drop(webrtc_guard.take());
-                                let mut relay_conn = Self::request_relay(
-                                    &peer,
-                                    relay_server_rr,
-                                    &rendezvous_server,
-                                    !signed_id_pk.is_empty(),
-                                    &key,
-                                    &token,
-                                    conn_type,
-                                    &interface.get_switch_code(),
+                                let (relay_conn, pk) = Self::request_relay(
+                                    &peer, relay_server_rr, &rendezvous_server, &signed_id_pk,
+                                    &key, &token, conn_type, &interface.get_switch_code(),
+                                    &relay_attempts, None,
                                 )
                                 .await
                                 .map_err(|relay_e| {
@@ -1264,13 +1292,6 @@ impl Client {
                                         relay_e
                                     )
                                 })?;
-                                let pk = Self::secure_connection(
-                                    &peer,
-                                    signed_id_pk,
-                                    &key,
-                                    &mut relay_conn,
-                                )
-                                .await?;
                                 conn = relay_conn;
                                 typ = if use_ws() { "WebSocket" } else { "Relay" };
                                 // The transport is now a relay: the WebRTC win it replaced must
@@ -1417,6 +1438,7 @@ impl Client {
                 webrtc_bridge_stop,
                 allow_tcp_punch,
                 &punch_type,
+                &relay_attempts,
             )
             .await?,
             (feedback, rendezvous_server),
@@ -1446,6 +1468,7 @@ impl Client {
         webrtc_bridge_stop: Option<oneshot::Sender<()>>,
         allow_tcp_punch: bool,
         punch_type: &str,
+        relay_attempts: &crate::relay_routing::Attempts,
     ) -> ResultType<(
         Stream,
         bool,
@@ -1564,7 +1587,7 @@ impl Client {
             (None, false) => select_ok(direct_futures).await.map(|c| c.0),
             (None, true) => Err(anyhow!("No direct transport available")),
         };
-        let (mut conn, kcp, mut typ, mut direct) = match direct_result {
+        let (conn, kcp, mut typ, mut direct) = match direct_result {
             Ok((conn, kcp, typ, direct)) => (Ok(conn), kcp, typ, direct),
             Err(e) => (Err(e), None, "", false),
         };
@@ -1580,25 +1603,17 @@ impl Client {
         // preferred outcome, not a violation.
         if (interface.is_force_relay() && typ != "WebRTC") || conn.is_err() {
             if !relay_server.is_empty() {
-                let switch_code = interface.get_switch_code();
-                conn = Self::request_relay(
-                    peer_id,
-                    relay_server.to_owned(),
-                    rendezvous_server,
-                    !signed_id_pk.is_empty(),
-                    key,
-                    token,
-                    conn_type,
-                    &switch_code,
-                )
-                .await;
-                if let Err(e) = conn {
-                    // this direct is mainly used by on_establish_connection_error, so we update it here before bail
-                    interface.update_direct(Some(false));
-                    bail!("Failed to connect via relay server: {}", e);
-                }
-                typ = "Relay";
-                direct = false;
+                let result = Self::request_relay(
+                    peer_id, relay_server.to_owned(), rendezvous_server, &signed_id_pk,
+                    key, token, conn_type, &interface.get_switch_code(), relay_attempts, None,
+                ).await;
+                return match result {
+                    Ok((stream, pk)) => Ok((stream, false, pk, None, "Relay")),
+                    Err(e) => {
+                        interface.update_direct(Some(false));
+                        bail!("Failed to connect via relay server: {}", e);
+                    }
+                };
             } else {
                 bail!("Failed to make direct connection to remote desktop");
             }
@@ -1619,32 +1634,14 @@ impl Client {
                 log::warn!("WebRTC secure handshake failed ({}), falling back to relay", e);
                 drop(webrtc_guard.take());
                 match Self::request_relay(
-                    peer_id,
-                    relay_server.to_owned(),
-                    rendezvous_server,
-                    !signed_id_pk.is_empty(),
-                    key,
-                    token,
-                    conn_type,
-                    &interface.get_switch_code(),
-                )
-                .await
-                {
-                    Ok(mut relay_conn) => {
-                        match Self::secure_connection(peer_id, signed_id_pk, key, &mut relay_conn)
-                            .await
-                        {
-                            Ok(pk) => {
-                                conn = relay_conn;
-                                typ = "Relay";
-                                direct = false;
-                                pk
-                            }
-                            Err(e) => {
-                                interface.update_direct(Some(false));
-                                bail!(e);
-                            }
-                        }
+                    peer_id, relay_server.to_owned(), rendezvous_server, &signed_id_pk,
+                    key, token, conn_type, &interface.get_switch_code(), relay_attempts, None,
+                ).await {
+                    Ok((relay_conn, pk)) => {
+                        conn = relay_conn;
+                        typ = "Relay";
+                        direct = false;
+                        pk
                     }
                     Err(relay_e) => {
                         interface.update_direct(Some(direct));
@@ -1687,6 +1684,18 @@ impl Client {
         key: &str,
         conn: &mut Stream,
     ) -> ResultType<Option<Vec<u8>>> {
+        let mut waiting = false;
+        Self::secure_connection_inner(peer_id, signed_id_pk, key, conn, &mut waiting, READ_TIMEOUT).await
+    }
+
+    async fn secure_connection_inner(
+        peer_id: &str,
+        signed_id_pk: Vec<u8>,
+        key: &str,
+        conn: &mut Stream,
+        waiting: &mut bool,
+        first_frame_ms: u64,
+    ) -> ResultType<Option<Vec<u8>>> {
         // The selected server's key has already been resolved. Only the
         // bundled server (including an explicit @public) uses its built-in key.
         let rs_pk = get_rs_pk(key);
@@ -1726,9 +1735,11 @@ impl Client {
                 return Ok(option_pk);
             }
         };
-        match timeout(READ_TIMEOUT, conn.next()).await? {
+        *waiting = true;
+        match timeout(first_frame_ms, conn.next()).await? {
             Some(res) => {
                 let bytes = res?;
+                *waiting = false;
                 if let Ok(msg_in) = Message::parse_from_bytes(&bytes) {
                     if let Some(message::Union::SignedId(si)) = msg_in.union {
                         if let Ok((id, their_pk_b, signed_fp, kx_version)) =
@@ -1813,69 +1824,122 @@ impl Client {
         Ok(option_pk)
     }
 
-    /// Request a relay connection to the server.
+    /// Pair and secure a relay. Only failures BEFORE the first peer frame may
+    /// trigger a new allocation. Never replay the old UUID on another node.
     async fn request_relay(
         peer: &str,
-        relay_server: String,
+        mut address: String,
         rendezvous_server: &str,
-        secure: bool,
+        signed_id_pk: &[u8],
         key: &str,
         token: &str,
         conn_type: ConnType,
         switch_code: &str,
-    ) -> ResultType<Stream> {
-        let mut succeed = false;
-        let mut uuid = "".to_owned();
-        let mut ipv4 = true;
-
-        for i in 1..=3 {
-            // use different socket due to current hbbs implementation requiring different nat address for each attempt
-            let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
-                .await
-                .with_context(|| "Failed to connect to rendezvous server")?;
-
-            if !token.is_empty() || !switch_code.is_empty() {
-                secure_tcp(&mut socket, key).await?;
-            }
-
-            ipv4 = socket.local_addr().is_ipv4();
-            let mut msg_out = RendezvousMessage::new();
-            uuid = Uuid::new_v4().to_string();
-            log::info!(
-                "#{} request relay attempt, id: {}, uuid: {}, relay_server: {}, secure: {}",
-                i,
-                peer,
-                uuid,
-                relay_server,
-                secure,
-            );
-            msg_out.set_request_relay(RequestRelay {
-                id: peer.to_owned(),
-                token: token.to_owned(),
-                uuid: uuid.clone(),
-                relay_server: relay_server.clone(),
-                secure,
-                switch_code: switch_code.to_owned(),
-                ..Default::default()
-            });
-            socket.send(&msg_out).await?;
-
-            if let Some(msg_in) =
-                crate::get_next_nonkeyexchange_msg(&mut socket, Some(CONNECT_TIMEOUT)).await
-            {
-                if let Some(rendezvous_message::Union::RelayResponse(rs)) = msg_in.union {
-                    if !rs.refuse_reason.is_empty() {
-                        bail!(rs.refuse_reason);
+        attempts: &crate::relay_routing::Attempts,
+        mut offered: Option<(ResultType<Stream>, bool)>,
+    ) -> ResultType<(Stream, Option<Vec<u8>>)> {
+        use crate::relay_routing as routing;
+        let remaining = attempts.remaining();
+        if remaining == 0 {
+            bail!("Relay attempt expired");
+        }
+        timeout(remaining, async {
+            let mut retry = false;
+            loop {
+                let (stream, may_retry) = if let Some(initial) = offered.take() {
+                    initial
+                } else {
+                    let excluded = if retry { attempts.excluded() } else { Vec::new() };
+                    if excluded.len() >= 3 || attempts.remaining() == 0 {
+                        bail!("Relay attempts exhausted");
                     }
-                    succeed = true;
-                    break;
+                    let hints = routing::hints(rendezvous_server, &excluded);
+                    if retry && (excluded.is_empty() || hints.is_empty()) {
+                        bail!("Relay candidates changed");
+                    }
+                    let pinned = routing::manual(rendezvous_server);
+                    if !pinned.is_empty() && !check_port(&pinned, RELAY_PORT)
+                        .eq_ignore_ascii_case(&check_port(&address, RELAY_PORT))
+                    {
+                        bail!("Configured relay does not match the offered relay");
+                    }
+                    let mut socket = connect_tcp(rendezvous_server, CONNECT_TIMEOUT)
+                        .await.with_context(|| "Failed to connect to rendezvous server")?;
+                    if !token.is_empty() || !switch_code.is_empty() {
+                        secure_tcp(&mut socket, key).await?;
+                    }
+                    if attempts.remaining() == 0 || (!token.is_empty()
+                        && !crate::ui_interface::account_token_matches(rendezvous_server, token))
+                    {
+                        bail!("Connection context changed");
+                    }
+                    let ipv4 = socket.local_addr().is_ipv4();
+                    let uuid = Uuid::new_v4().to_string();
+                    let mut msg = RendezvousMessage::new();
+                    msg.set_request_relay(RequestRelay {
+                        id: peer.to_owned(),
+                        token: token.to_owned(),
+                        uuid: uuid.clone(),
+                        relay_server: address.clone(),
+                        secure: !signed_id_pk.is_empty(),
+                        switch_code: switch_code.to_owned(),
+                        relay_hints: hints.into(),
+                        ..Default::default()
+                    });
+                    socket.send(&msg).await?;
+                    let response = crate::get_next_nonkeyexchange_msg(&mut socket, Some(6000))
+                        .await.and_then(|m| m.union);
+                    let Some(rendezvous_message::Union::RelayResponse(reply)) = response else {
+                        bail!("Timeout awaiting relay allocation");
+                    };
+                    if !reply.refuse_reason.is_empty() {
+                        bail!(reply.refuse_reason);
+                    }
+                    let legacy = reply.uuid.is_empty() && reply.relay_server.is_empty()
+                        && reply.relay_uid.is_empty();
+                    let smart = if legacy && !retry {
+                        false
+                    } else {
+                        if reply.uuid != uuid || reply.relay_uid.is_empty()
+                            || (!retry && reply.relay_server != address)
+                            || (retry && !routing::approved(rendezvous_server, &reply.relay_server, Some(&reply.relay_uid)))
+                        {
+                            bail!("Invalid relay allocation");
+                        }
+                        address = reply.relay_server;
+                        let eligible = routing::approved(rendezvous_server, &address, Some(&reply.relay_uid));
+                        if eligible && !attempts.claim(&reply.relay_uid) {
+                            bail!("Relay already attempted");
+                        }
+                        eligible
+                    };
+                    if attempts.remaining() == 0 {
+                        bail!("Connection context changed");
+                    }
+                    drop(socket);
+                    let stream = Self::create_relay(
+                        peer, uuid, address.clone(), key, conn_type, ipv4, smart,
+                    ).await;
+                    (stream, smart)
+                };
+                let mut waiting = true;
+                let result = match stream {
+                    Ok(mut conn) => {
+                        waiting = false;
+                        let pk = Self::secure_connection_inner(
+                            peer, signed_id_pk.to_vec(), key, &mut conn, &mut waiting,
+                            if may_retry { 5000 } else { READ_TIMEOUT },
+                        ).await;
+                        pk.map(|pk| (conn, pk))
+                    }
+                    Err(e) => Err(e),
+                };
+                if result.is_ok() || !waiting || !may_retry || attempts.excluded().len() >= 3 {
+                    return result;
                 }
+                retry = true;
             }
-        }
-        if !succeed {
-            bail!("Timeout");
-        }
-        Self::create_relay(peer, uuid, relay_server, key, conn_type, ipv4).await
+        }).await?
     }
 
     /// Create a relay connection to the server.
@@ -1886,6 +1950,7 @@ impl Client {
         key: &str,
         conn_type: ConnType,
         ipv4: bool,
+        smart: bool,
     ) -> ResultType<Stream> {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
@@ -1893,7 +1958,7 @@ impl Client {
         let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
         let mut conn = connect_tcp(
             ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
-            CONNECT_TIMEOUT,
+            if smart { 4500 } else { CONNECT_TIMEOUT },
         )
         .await
         .with_context(|| "Failed to connect to relay server")?;

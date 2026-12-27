@@ -435,6 +435,11 @@ pub fn get_local_flutter_option(k: String) -> SyncReturn<String> {
 }
 
 pub fn set_local_flutter_option(k: String, v: String) {
+    // Ephemeral lifecycle signal. Do not persist it or change the FRB ABI.
+    if k == "relay-probe-foreground" {
+        crate::relay_routing::lifecycle(v == "1");
+        return;
+    }
     ui_interface::set_local_flutter_option(k, v);
 }
 

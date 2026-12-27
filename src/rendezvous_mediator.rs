@@ -351,6 +351,7 @@ impl RendezvousMediator {
     }
 
     pub async fn start_all() {
+        crate::relay_routing::start();
         crate::test_nat_type();
         if config::is_outgoing_only() {
             loop {
@@ -727,6 +728,8 @@ impl RendezvousMediator {
         let mut timer = crate::idesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
         let mut last_recv_msg = Instant::now();
+        let mut relay_reporting = false;
+        let mut last_report: Option<Instant> = None;
         // we won't support connecting to multiple rendzvous servers any more, so we can use a global variable here.
         Config::set_host_key_confirmed(&rz.host_prefix, false);
         loop {
@@ -749,6 +752,10 @@ impl RendezvousMediator {
                         continue; // heartbeat
                     }
                     let msg = Message::parse_from_bytes(&bytes)?;
+                    if let Some(rendezvous_message::Union::RegisterPkResponse(reply)) = &msg.union {
+                        relay_reporting = registration_ready(reply) && reply.relay_reporting;
+                        last_report = None;
+                    }
                     rz.handle_resp(msg.union, Sink::Stream(&mut conn), &server, &mut update_latency).await?
                 }
                 _ = timer.tick() => {
@@ -764,8 +771,22 @@ impl RendezvousMediator {
                     if (!Config::get_key_confirmed() ||
                         !Config::get_host_key_confirmed(&rz.host_prefix)) &&
                         last_register_sent.map(|x| x.elapsed().as_millis() as i64).unwrap_or(REG_INTERVAL) >= REG_INTERVAL {
+                        relay_reporting = false;
                         rz.register_pk(Sink::Stream(&mut conn)).await?;
                         last_register_sent = Some(Instant::now());
+                    } else if relay_reporting && Config::get_host_key_confirmed(&rz.host_prefix)
+                        && last_report.map_or(true, |t| t.elapsed() >= Duration::from_secs(20))
+                    {
+                        // Only negotiated, already bound streams accept this message.
+                        let mut report = Message::new();
+                        report.set_register_peer(RegisterPeer {
+                            id: Config::get_id(),
+                            serial: Config::get_serial(),
+                            relay_hints: crate::relay_routing::hints(&rz.host, &[]).into(),
+                            ..Default::default()
+                        });
+                        conn.send(&report).await?;
+                        last_report = Some(Instant::now());
                     }
                 }
             }
@@ -1465,6 +1486,7 @@ impl RendezvousMediator {
         msg_out.set_register_peer(RegisterPeer {
             id,
             serial,
+            relay_hints: crate::relay_routing::hints(&self.host, &[]).into(),
             ..Default::default()
         });
         socket.send(&msg_out).await?;
@@ -1487,9 +1509,12 @@ impl RendezvousMediator {
         if !self.reported_relays.is_current() {
             bail!("relay request belongs to a previous server generation");
         }
-        if !self.reported_relays.contains(&rr.relay_server, now)
-            && check_port(&rr.relay_server, config::RELAY_PORT)
-                != check_port(self.get_relay_server(String::new()), config::RELAY_PORT)
+        let configured = Config::get_option("relay-server");
+        let matches_default = check_port(&rr.relay_server, config::RELAY_PORT)
+            .eq_ignore_ascii_case(&check_port(self.get_relay_server(String::new()), config::RELAY_PORT));
+        if !matches_default && (!configured.is_empty()
+            || (!self.reported_relays.contains(&rr.relay_server, now)
+                && !crate::relay_routing::approved(&self.host, &rr.relay_server, None)))
         {
             bail!(
                 "relay server {:?} was not offered by this peer",
