@@ -519,7 +519,8 @@ class _PeerCardState extends State<_PeerCard>
   bool _shouldBuildPasswordIcon(Peer peer) {
     if (gFFI.peerTabModel.currentTab != PeerTabIndex.ab.index) return false;
     if (gFFI.abModel.current.isPersonal()) return false;
-    return peer.password.isNotEmpty;
+    return peer.hasCredential &&
+        gFFI.abModel.current.sharedProfile()?.canUseCredential == true;
   }
 
   /// Show the peer menu and handle user's choice.
@@ -1200,12 +1201,16 @@ class AddressBookPeerCard extends BasePeerCard {
   @override
   Future<List<MenuEntryBase<String>>> _buildMenuItems(
       BuildContext context) async {
-    final menuItems = await _buildConnectionMenuItems(context);
-    menuItems.add(MenuEntryDivider());
-    if (isWindows) {
+    final book = gFFI.abModel.current;
+    final menuItems = book.canConnect()
+        ? await _buildConnectionMenuItems(context)
+        : <MenuEntryBase<String>>[];
+    if (!_source.active || !identical(book, gFFI.abModel.current)) return [];
+    if (menuItems.isNotEmpty) menuItems.add(MenuEntryDivider());
+    if (isWindows && book.isPersonal()) {
       menuItems.add(_createShortCutAction(peer.id));
     }
-    if (gFFI.abModel.current.canWrite()) {
+    if (book.canWrite()) {
       if (isMobile || isDesktop || isWebDesktop) {
         menuItems.add(_renameAction(peer.id));
       }
@@ -1214,7 +1219,7 @@ class AddressBookPeerCard extends BasePeerCard {
               await bind.mainPeerHasPassword(id: peer.id))) {
         menuItems.add(_unrememberPasswordAction(peer.id));
       }
-      if (!gFFI.abModel.current.isPersonal()) {
+      if (book.canManageCredential()) {
         menuItems.add(_changeSharedAbPassword());
       }
       if (gFFI.abModel.currentAbTags.isNotEmpty) {
@@ -1230,7 +1235,7 @@ class AddressBookPeerCard extends BasePeerCard {
       menuItems.add(_addToAb(peer));
     }
     menuItems.add(_existIn());
-    if (gFFI.abModel.current.canWrite()) {
+    if (book.canRemove([peer.id])) {
       menuItems.add(MenuEntryDivider());
       menuItems.add(_removeAction(peer.id));
     }
@@ -1284,7 +1289,7 @@ class AddressBookPeerCard extends BasePeerCard {
     return MenuEntryButton<String>(
       childBuilder: (TextStyle? style) => Text(
         translate(
-            peer.password.isEmpty ? 'Set shared password' : 'Change Password'),
+            peer.hasOverride ? 'Change Password' : 'Set shared password'),
         style: style,
       ),
       proc: () {
@@ -1610,9 +1615,17 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
   final action = gFFI.peerTabModel.view;
   if (tab == PeerTabIndex.ab) {
     if (!action.active || !gFFI.abModel.ownsSession) return;
-    // If recent peer's alias is empty, set it to ab's alias
-    // Because the platform is not set, it may not take effect, but it is more important not to display if the connection is not successful
-    if (peer.alias.isNotEmpty &&
+    final book = gFFI.abModel.current;
+    if (!book.peers.any((p) => p.id == peer.id)) return;
+    if (!book.isPersonal()) {
+      final selector = book.sharedProfile()?.selector;
+      if (selector == null) {
+        showToast(translate('Permission denied'));
+        return;
+      }
+      password = selector;
+      isSharedPassword = true;
+    } else if (peer.alias.isNotEmpty &&
         (await bind.mainGetPeerOption(
                 id: peer.id, key: "alias", peerScope: action.peerScope))
             .isEmpty &&
@@ -1625,20 +1638,7 @@ void connectInPeerTab(BuildContext context, Peer peer, PeerTabIndex tab,
       // A failed convenience copy must not block an otherwise valid connection.
       _cardSaved(action, saved);
     }
-    if (!action.active) return;
-    if (!gFFI.abModel.current.isPersonal()) {
-      if (peer.password.isNotEmpty) {
-        password = peer.password;
-        isSharedPassword = true;
-      }
-      if (password.isEmpty) {
-        final abPassword = gFFI.abModel.getdefaultSharedPassword();
-        if (abPassword != null) {
-          password = abPassword;
-          isSharedPassword = true;
-        }
-      }
-    }
+    if (!action.active || !identical(book, gFFI.abModel.current)) return;
   }
   connect(context, peer.id,
       requestedPeerScope: action.peerScope,

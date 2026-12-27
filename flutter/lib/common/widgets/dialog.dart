@@ -2458,16 +2458,20 @@ void addPeersToAbDialog(
 
 void setSharedAbPasswordDialog(String bookKey, Peer peer) {
   final action = gFFI.peerTabModel.view;
+  final book = gFFI.abModel.current;
+  if (!book.canManageCredential() || gFFI.abModel.currentKey != bookKey) return;
   TextEditingController controller = TextEditingController(text: '');
   RxBool isInProgress = false.obs;
   RxBool isInputEmpty = true.obs;
-  bool passwordVisible = false;
   controller.addListener(() {
     isInputEmpty.value = controller.text.isEmpty;
   });
   gFFI.dialogManager.show((setState, close, context) {
     change(String password) async {
-      if (!action.active) {
+      if (isInProgress.value) return;
+      controller.clear();
+      if (!action.active || !identical(book, gFFI.abModel.current) ||
+          !book.canManageCredential()) {
         close();
         return;
       }
@@ -2475,13 +2479,12 @@ void setSharedAbPasswordDialog(String bookKey, Peer peer) {
       bool res =
           await gFFI.abModel.changeSharedPassword(bookKey, peer.id, password);
       isInProgress.value = false;
-      if (res) {
-        showToast(translate('Successful'));
-      }
+      if (action.active) showToast(translate(res ? 'Successful' : 'Failed'));
       close();
     }
 
     cancel() {
+      controller.clear();
       close();
     }
 
@@ -2490,7 +2493,7 @@ void setSharedAbPasswordDialog(String bookKey, Peer peer) {
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           Icon(Icons.key, color: MyTheme.accent),
-          Text(translate(peer.password.isEmpty
+          Text(translate(!peer.hasOverride
                   ? 'Set shared password'
                   : 'Change Password'))
               .paddingOnly(left: 10),
@@ -2500,27 +2503,17 @@ void setSharedAbPasswordDialog(String bookKey, Peer peer) {
             TextField(
               controller: controller,
               autofocus: true,
-              obscureText: !passwordVisible,
-              decoration: InputDecoration(
-                suffixIcon: IconButton(
-                  icon: Icon(
-                      passwordVisible ? Icons.visibility : Icons.visibility_off,
-                      color: MyTheme.lightTheme.primaryColor),
-                  onPressed: () {
-                    setState(() {
-                      passwordVisible = !passwordVisible;
-                    });
-                  },
-                ),
-              ),
+              obscureText: true,
+              enableSuggestions: false,
+              autocorrect: false,
             ).workaroundFreezeLinuxMint(),
             if (!gFFI.abModel.current.isPersonal())
               Row(children: [
                 Icon(Icons.info, color: Colors.amber).marginOnly(right: 4),
-                Text(
-                  translate('share_warning_tip'),
+                Flexible(child: Text(
+                  translate('book_credential_tip'),
                   style: TextStyle(fontSize: 12),
-                )
+                ))
               ]).marginSymmetric(vertical: 10),
             // NOT use Offstage to wrap LinearProgressIndicator
             isInProgress.value ? const LinearProgressIndicator() : Offstage()
@@ -2532,7 +2525,7 @@ void setSharedAbPasswordDialog(String bookKey, Peer peer) {
           onPressed: cancel,
           isOutline: true,
         ),
-        if (peer.password.isNotEmpty)
+        if (peer.hasOverride)
           dialogButton(
             "Remove",
             icon: Icon(Icons.delete_outline_rounded),

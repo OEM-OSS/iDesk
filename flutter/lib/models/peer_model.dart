@@ -8,7 +8,8 @@ import 'package:collection/collection.dart';
 class Peer {
   final String id;
   String hash; // personal ab hash password
-  String password; // shared ab password
+  final bool hasCredential;
+  final bool hasOverride;
   String username; // pc username
   String hostname;
   String platform;
@@ -30,10 +31,14 @@ class Peer {
     return id;
   }
 
+  factory Peer.fromBook(Map<String, dynamic> json, {required bool personal}) =>
+      Peer.fromJson({...json, if (!personal) 'hash': ''});
+
   Peer.fromJson(Map<String, dynamic> json)
       : id = json['id'] ?? '',
         hash = json['hash'] ?? '',
-        password = json['password'] ?? '',
+        hasCredential = json['has_credential'] == true,
+        hasOverride = json['has_override'] == true,
         username = json['username'] ?? '',
         hostname = json['hostname'] ?? '',
         platform = json['platform'] ?? '',
@@ -52,7 +57,8 @@ class Peer {
     return <String, dynamic>{
       "id": id,
       "hash": hash,
-      "password": password,
+      if (hasCredential) "has_credential": true,
+      if (hasOverride) "has_override": true,
       "username": username,
       "hostname": hostname,
       "platform": platform,
@@ -100,7 +106,8 @@ class Peer {
   Peer({
     required this.id,
     required this.hash,
-    required this.password,
+    this.hasCredential = false,
+    this.hasOverride = false,
     required this.username,
     required this.hostname,
     required this.platform,
@@ -119,7 +126,6 @@ class Peer {
       : this(
           id: '...',
           hash: '',
-          password: '',
           username: '...',
           hostname: '...',
           platform: '...',
@@ -135,7 +141,8 @@ class Peer {
   bool equal(Peer other) {
     return id == other.id &&
         hash == other.hash &&
-        password == other.password &&
+        hasCredential == other.hasCredential &&
+        hasOverride == other.hasOverride &&
         username == other.username &&
         hostname == other.hostname &&
         platform == other.platform &&
@@ -153,7 +160,8 @@ class Peer {
     final peer = Peer(
         id: other.id,
         hash: other.hash,
-        password: other.password,
+        hasCredential: other.hasCredential,
+        hasOverride: other.hasOverride,
         username: other.username,
         hostname: other.hostname,
         platform: other.platform,

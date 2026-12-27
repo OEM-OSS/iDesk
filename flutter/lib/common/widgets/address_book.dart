@@ -378,7 +378,9 @@ class _AddressBookState extends State<AddressBook> {
     final book = gFFI.abModel.current;
     final canWrite = book.canWrite();
     final items = [
-      if (canWrite) getEntry(translate("Add ID"), addIdToCurrentAb),
+      if (book.canAttach()) getEntry(translate("Add ID"), () {
+        if (identical(book, gFFI.abModel.current)) addIdToCurrentAb();
+      }),
       if (book.fullControl())
         getEntry(translate("Add Tag"), () {
           if (identical(book, gFFI.abModel.current)) abAddTag();
@@ -416,11 +418,11 @@ class _AddressBookState extends State<AddressBook> {
   }
 
   void addIdToCurrentAb() async {
-    if (gFFI.abModel.isCurrentAbFull(true)) {
+    final book = gFFI.abModel.current;
+    if (!book.canAttach() || gFFI.abModel.isCurrentAbFull(true)) {
       return;
     }
     var isInProgress = false;
-    var passwordVisible = false;
     IDTextEditingController idController = IDTextEditingController(text: '');
     TextEditingController aliasController = TextEditingController(text: '');
     TextEditingController passwordController = TextEditingController(text: '');
@@ -430,11 +432,19 @@ class _AddressBookState extends State<AddressBook> {
     final style = TextStyle(fontSize: 14.0);
     String? errorMsg;
     final action = gFFI.peerTabModel.view;
-    final isCurrentAbShared = !gFFI.abModel.current.isPersonal();
+    final canSetPassword = book.canManageCredential();
 
     gFFI.dialogManager.show((setState, close, context) {
+      cancel() {
+        passwordController.clear();
+        close();
+      }
+
       submit() async {
-        if (!action.active) {
+        if (isInProgress) return;
+        if (!action.active || !identical(book, gFFI.abModel.current) ||
+            !book.canAttach()) {
+          passwordController.clear();
           close();
           return;
         }
@@ -454,8 +464,9 @@ class _AddressBookState extends State<AddressBook> {
             return;
           }
           var password = '';
-          if (isCurrentAbShared) {
+          if (canSetPassword) {
             password = passwordController.text;
+            passwordController.clear();
           }
           String? errMsg2 = await gFFI.abModel.addIdToCurrent(
               id,
@@ -463,6 +474,10 @@ class _AddressBookState extends State<AddressBook> {
               password,
               selectedTag,
               noteController.text);
+          if (!action.active || !identical(book, gFFI.abModel.current)) {
+            close();
+            return;
+          }
           if (errMsg2 != null) {
             setState(() {
               isInProgress = false;
@@ -539,7 +554,7 @@ class _AddressBookState extends State<AddressBook> {
                         ),
                       ).workaroundFreezeLinuxMint()),
                 ),
-                if (isCurrentAbShared)
+                if (canSetPassword)
                   row(
                       label: Text(
                         translate('Password'),
@@ -548,23 +563,13 @@ class _AddressBookState extends State<AddressBook> {
                       input: Obx(
                         () => TextField(
                           controller: passwordController,
-                          obscureText: !passwordVisible,
+                          obscureText: true,
+                          autocorrect: false,
+                          enableSuggestions: false,
                           decoration: InputDecoration(
                             labelText: stateGlobal.isPortrait.isFalse
                                 ? null
                                 : translate('Password'),
-                            suffixIcon: IconButton(
-                              icon: Icon(
-                                  passwordVisible
-                                      ? Icons.visibility
-                                      : Icons.visibility_off,
-                                  color: MyTheme.lightTheme.primaryColor),
-                              onPressed: () {
-                                setState(() {
-                                  passwordVisible = !passwordVisible;
-                                });
-                              },
-                            ),
                           ),
                         ).workaroundFreezeLinuxMint(),
                       )),
@@ -631,11 +636,11 @@ class _AddressBookState extends State<AddressBook> {
           ],
         ),
         actions: [
-          dialogButton("Cancel", onPressed: close, isOutline: true),
+          dialogButton("Cancel", onPressed: cancel, isOutline: true),
           dialogButton("OK", onPressed: submit),
         ],
         onSubmit: submit,
-        onCancel: close,
+        onCancel: cancel,
       );
     });
   }

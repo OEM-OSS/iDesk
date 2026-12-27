@@ -93,6 +93,7 @@ use crate::ui_session_interface::SessionPermissionConfig;
 
 pub use super::lang::*;
 
+pub(crate) mod book_access;
 mod login_method;
 
 #[cfg(not(target_os = "linux"))]
@@ -370,7 +371,7 @@ impl Client {
     const CLIENT_CLIPBOARD_NAME: &'static str = "client-clipboard";
 
     /// Start a new connection.
-    pub async fn start(
+    pub(crate) async fn start(
         peer: &str,
         key: &str,
         token: &str,
@@ -385,8 +386,10 @@ impl Client {
             &'static str,
         ),
         (i32, String),
+        Option<book_access::Grant>,
     )> {
         debug_assert!(peer == interface.get_id());
+        let grant = book_access::authorize(interface.get_lch()).await?;
         interface.update_direct(None);
         interface.update_received(false);
         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
@@ -398,18 +401,20 @@ impl Client {
                     return Err(err);
                 }
             }
-            Ok(x) => {
-                // Set x.2 to true only in the connect() function to indicate that direct_failures needs to be updated; everywhere else it should be set to false.
-                if x.2 {
+            Ok((transport, feedback, update_direct_failures)) => {
+                if update_direct_failures {
                     let direct_failures = interface.get_lch().read().unwrap().direct_failures;
-                    let direct = x.0 .1;
+                    let direct = transport.1;
                     if !interface.is_force_relay() && (direct_failures == 0) != direct {
                         let n = if direct { 0 } else { 1 };
                         log::info!("direct_failures updated to {}", n);
                         interface.get_lch().write().unwrap().set_direct_failure(n);
                     }
                 }
-                Ok((x.0, x.1))
+                if grant.is_some() && (!transport.0.is_secured() || transport.2.is_none()) {
+                    bail!("Shared login requires a verified remote device");
+                }
+                Ok((transport, feedback, grant))
             }
         }
     }
@@ -2870,7 +2875,7 @@ impl VideoHandler {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 enum PasswordSource {
     PersonalAb(Vec<u8>),
-    SharedAb(String),
+    BuiltIn,
     // Carried through reconnects and connection tokens. Never infer ownership
     // from the account active when a saved password is reused.
     Entered(String),
@@ -2893,26 +2898,6 @@ impl PasswordSource {
             PasswordSource::PersonalAb(p) => p == password,
             _ => false,
         }
-    }
-
-    // Whether the password is shared ab password
-    pub fn is_shared_ab(&self, password: &[u8], hash: &Hash) -> bool {
-        if password.is_empty() {
-            return false;
-        }
-        match self {
-            PasswordSource::SharedAb(p) => Self::equal(p, password, hash),
-            _ => false,
-        }
-    }
-
-    //  Whether the password equals to the connected password
-    fn equal(password: &str, connected_password: &[u8], hash: &Hash) -> bool {
-        let mut hasher = Sha256::new();
-        hasher.update(password);
-        hasher.update(&hash.salt);
-        let res = hasher.finalize();
-        connected_password[..] == res[..]
     }
 }
 
@@ -3052,12 +3037,13 @@ fn stale_login_clears_credentials_and_cannot_issue_a_reconnect_token() {
     login.password = vec![7; 32];
     login.config.password = vec![8; 32];
     login.config.options.insert("rdp_password".into(), "test-only".into());
-    login.shared_password = Some("pending".into());
     let token = login.get_conn_token().unwrap();
+    login.book = Some(book_access::Launch::Manual);
+    assert!(login.get_conn_token().is_none());
     login.peer_epoch = login.peer_epoch.wrapping_add(1);
     assert!(login.get_conn_token().is_none());
     assert!(login.retire_if_stale());
-    assert!(login.shared_password.is_none() && login.password.is_empty());
+    assert!(login.book.is_none() && login.password.is_empty());
     assert!(login.config.password.is_empty() && !login.config.options.contains_key("rdp_password"));
     assert!(!login.retire_if_stale());
     let mut old: ConnToken = serde_json::from_str(&token).unwrap();
@@ -3125,7 +3111,7 @@ pub struct LoginConfigHandler {
     pub selected_windows_session_id: Option<u32>,
     pub peer_info: Option<PeerInfo>,
     password_source: PasswordSource, // where the sent password comes from
-    shared_password: Option<String>, // Store the shared password
+    book: Option<book_access::Launch>, // Never a password or a reusable login proof
     pub enable_trusted_devices: bool,
     pub record_state: bool,
     pub record_permission: bool,
@@ -3222,6 +3208,7 @@ impl LoginConfigHandler {
         self.config = config;
 
         let conn_token = conn_token
+            .filter(|_| shared_password.is_none())
             .map(|x| serde_json::from_str::<ConnToken>(&x).ok())
             .flatten();
         let mut sid = 0;
@@ -3269,7 +3256,14 @@ impl LoginConfigHandler {
         self.switch_uuid = switch_uuid;
         self.adapter_luid = adapter_luid;
         self.selected_windows_session_id = None;
-        self.shared_password = shared_password;
+        self.book = shared_password.map(book_access::Launch::parse);
+        if self.uses_book() {
+            self.password.clear();
+            self.password_source = Default::default();
+            self.remember = false;
+            self.save_ab_password_to_recent = false;
+            self.switch_uuid = None;
+        }
         self.record_state = false;
         self.record_permission = true;
 
@@ -3299,7 +3293,7 @@ impl LoginConfigHandler {
     /// Check if the client should auto login.
     /// Return password if the client should auto login, otherwise return empty string.
     pub fn should_auto_login(&self) -> String {
-        if get_builtin_option(keys::OPTION_HIDE_TOOLBAR_OS_PASSWORD) == "Y" {
+        if self.uses_book() || get_builtin_option(keys::OPTION_HIDE_TOOLBAR_OS_PASSWORD) == "Y" {
             return String::new();
         }
         let l = self.lock_after_session_end.v;
@@ -3309,6 +3303,18 @@ impl LoginConfigHandler {
             p
         } else {
             "".to_owned()
+        }
+    }
+
+    pub(crate) fn uses_book(&self) -> bool {
+        self.book.is_some()
+    }
+
+    fn may_send_login(&self, authorized: bool) -> bool {
+        self.owns_current_server() && match &self.book {
+            None | Some(book_access::Launch::Manual) => true,
+            Some(book_access::Launch::Managed(_)) => authorized && self.active_owner().is_some(),
+            Some(book_access::Launch::Invalid) => false,
         }
     }
 
@@ -3325,7 +3331,7 @@ impl LoginConfigHandler {
         }
         self.retired = true;
         self.password.clear();
-        self.shared_password = None;
+        self.book = None;
         self.password_source = Default::default();
         self.audit_owner = None;
         self.switch_uuid = None;
@@ -4014,13 +4020,12 @@ impl LoginConfigHandler {
         let password = self.password.clone();
         let password0 = config.password.clone();
         let remember = self.remember;
-        let hash = self.hash.clone();
-        let update_password = !self.skips_saved_password()
+        let update_password = !self.uses_book()
+            && self.password_source != PasswordSource::BuiltIn && !self.skips_saved_password()
             && self.password_revision == config.password_revision;
         if remember && update_password {
             // remember is true: use PeerConfig password or ui login
-            // not sync shared password to recent
-            if !password.is_empty() && !self.password_source.is_shared_ab(&password, &hash) {
+            if !password.is_empty() {
                 if password != password0 {
                     config.password = password.clone();
                     config.password_sync_tag.clear();
@@ -4092,7 +4097,6 @@ impl LoginConfigHandler {
                     .active_owner()
                     .is_some_and(|owner| owner.can_sync_password(&self.id, &self.config))
                 && self.config.password == password
-                && !self.password_source.is_shared_ab(&password, &hash)
                 && !self.password_source.is_personal_ab(&password)
             {
                 // The main window re-reads the matching credential after any
@@ -4199,7 +4203,7 @@ impl LoginConfigHandler {
         let my_platform = hbb_common::whoami::platform().to_string();
         #[cfg(target_os = "android")]
         let my_platform = "Android".into();
-        let hwid = if self.get_option("trust-this-device") == "Y" {
+        let hwid = if !self.uses_book() && self.get_option("trust-this-device") == "Y" {
             crate::get_hwid()
         } else {
             Bytes::new()
@@ -4307,7 +4311,9 @@ impl LoginConfigHandler {
     }
 
     pub fn get_conn_token(&self) -> Option<String> {
-        if !self.owns_current_server() || self.password.is_empty() {
+        if self.uses_book() || self.password_source == PasswordSource::BuiltIn
+            || !self.owns_current_server() || self.password.is_empty()
+        {
             return None;
         }
         serde_json::to_string(&ConnToken {
@@ -4889,7 +4895,10 @@ pub fn handle_login_error(
         interface.msgbox("re-input-password", err, "Do you want to enter again?", "");
         true
     } else if err == LOGIN_MSG_2FA_WRONG || err == REQUIRE_2FA {
-        let enabled = lc.read().unwrap().get_option("trust-this-device") == "Y";
+        let enabled = {
+            let login = lc.read().unwrap();
+            !login.uses_book() && login.get_option("trust-this-device") == "Y"
+        };
         if enabled {
             lc.write()
                 .unwrap()
@@ -5059,6 +5068,13 @@ pub async fn handle_hash(
             return false;
         }
     }
+    if lc.read().unwrap().uses_book() {
+        if let Err(error) = book_access::handle_hash(lc, hash, interface, trust, peer).await {
+            interface.on_error(&error.to_string());
+            return false;
+        }
+        return true;
+    }
     // A second window may have forgotten the credential since this connection.
     lc.write().unwrap().refresh_password_revision();
     // last password
@@ -5072,19 +5088,6 @@ pub async fn handle_hash(
             let res = hasher.finalize();
             password = res[..].into();
             lc.write().unwrap().password_source = Default::default();
-        }
-    }
-    // shared password
-    // Currently it's used only when click shared ab peer card
-    let shared_password = lc.write().unwrap().shared_password.take();
-    if let Some(shared_password) = shared_password {
-        if !shared_password.is_empty() {
-            let mut hasher = Sha256::new();
-            hasher.update(shared_password.clone());
-            hasher.update(&hash.salt);
-            let res = hasher.finalize();
-            password = res[..].into();
-            lc.write().unwrap().password_source = PasswordSource::SharedAb(shared_password);
         }
     }
     // peer config password
@@ -5103,11 +5106,11 @@ pub async fn handle_hash(
         let p = crate::ui_interface::get_builtin_option(keys::OPTION_DEFAULT_CONNECT_PASSWORD);
         if !p.is_empty() {
             let mut hasher = Sha256::new();
-            hasher.update(p.clone());
+            hasher.update(p);
             hasher.update(&hash.salt);
             let res = hasher.finalize();
             password = res[..].into();
-            lc.write().unwrap().password_source = PasswordSource::SharedAb(p); // reuse SharedAb here
+            lc.write().unwrap().password_source = PasswordSource::BuiltIn;
         }
     }
 
@@ -5232,13 +5235,13 @@ async fn send_login(
 ) -> ResultType<()> {
     let msg_out = {
         let login = lc.read().unwrap();
-        if !login.owns_current_server() {
+        if !login.may_send_login(trust.book_authorized) {
             bail!("Server settings changed. Please reconnect.");
         }
         login.create_login_msg(os_username, os_password, password)
     };
     let msg_out = trust.login(msg_out).await?;
-    if !lc.read().unwrap().owns_current_server() {
+    if !lc.read().unwrap().may_send_login(trust.book_authorized) {
         bail!("Server settings changed. Please reconnect.");
     }
     peer.send(&msg_out).await
@@ -5265,6 +5268,10 @@ pub async fn handle_login_from_ui(
 ) -> ResultType<()> {
     if !lc.read().unwrap().owns_current_server() {
         bail!("Server settings changed. Please reconnect.");
+    }
+    if lc.read().unwrap().uses_book() {
+        let response = book_access::ui_password(&lc, &password, trust).await?;
+        return send_login(lc, os_username, os_password, response, trust, peer).await;
     }
     lc.write().unwrap().refresh_password_revision();
     let mut hash_password = if password.is_empty() {

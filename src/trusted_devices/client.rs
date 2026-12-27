@@ -12,6 +12,8 @@ use std::convert::TryInto;
 
 #[derive(Default)]
 pub struct Session {
+    pub(crate) book_grant: Option<crate::client::book_access::Grant>,
+    pub(crate) book_authorized: bool,
     credentials: Option<Credentials>,
     supported: bool,
     requested: bool,
@@ -52,7 +54,7 @@ impl Session {
         secured: bool,
         key: Option<&[u8]>,
     ) -> ResultType<Self> {
-        if !login.owns_current_server() {
+        if login.uses_book() || !login.owns_current_server() {
             return Ok(Self::default());
         }
         if crate::common::is_direct_ip_access(login.get_id()) {

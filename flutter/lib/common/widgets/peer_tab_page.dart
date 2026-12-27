@@ -383,7 +383,8 @@ class _PeerTabPageState extends State<PeerTabPage>
   Widget deleteSelection() {
     final model = Provider.of<PeerTabModel>(context);
     if (model.currentTab == PeerTabIndex.group.index ||
-        (model.currentTab == PeerTabIndex.ab.index && !gFFI.abModel.current.canWrite())) {
+        (model.currentTab == PeerTabIndex.ab.index &&
+            !gFFI.abModel.current.canRemove(model.selectedPeers.map((p) => p.id)))) {
       return Offstage();
     }
     return _hoverAction(

@@ -1357,7 +1357,7 @@ pub fn session_add(
 
     let mut preset_password = password.clone();
     let shared_password = if is_shared_password {
-        // To achieve a flexible password application order, we don't treat shared password as a preset password.
+        // Existing ABI slot now carries a book selector only. Never treat it as a preset.
         preset_password = Default::default();
         Some(password)
     } else {

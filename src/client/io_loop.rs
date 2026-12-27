@@ -206,7 +206,7 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server))) => {
+            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server), grant)) => {
                 self.handler
                     .connection_round_state
                     .lock()
@@ -221,6 +221,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 match trust {
                     Ok(trust) => {
                         self.trusted_device = trust;
+                        self.trusted_device.book_grant = grant;
                         self.handler.lc.write().unwrap().enable_trusted_devices = false;
                     }
                     Err(error) => {

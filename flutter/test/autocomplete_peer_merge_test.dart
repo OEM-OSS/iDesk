@@ -17,7 +17,6 @@ Peer _peer({
     platform: '',
     tags: [],
     hash: '',
-    password: '',
     forceAlwaysRelay: false,
     rdpPort: '',
     rdpUsername: '',

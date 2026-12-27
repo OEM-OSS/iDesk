@@ -2065,6 +2065,11 @@ pub async fn http_request_sync(
     body: Option<String>,
     header: String,
 ) -> ResultType<String> {
+    if matches!(method.as_str(), "book-post" | "book-put") {
+        return crate::client::book_access::write(&url, &method, body, &header)
+            .await
+            .map_err(|_| anyhow!("Address book update denied"));
+    }
     with_tcp_proxy_fallback(
         &url,
         &method,

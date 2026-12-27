@@ -259,22 +259,64 @@ enum ShareRule {
 }
 
 class AbProfile {
-  String guid;
-  String name;
-  String owner;
-  String? note;
-  dynamic info;
-  int rule;
+  final String guid;
+  final String name;
+  final String owner;
+  final String? note;
+  final int rule;
+  final int authorizationVersion;
+  final bool _view;
+  final bool _connect;
+  final bool _use;
+  final bool _manage;
+  final bool _attach;
+  final bool _delegate;
 
-  AbProfile(this.guid, this.name, this.owner, this.note, this.rule, this.info);
+  // The disk cache is for display only. It never restores a grant.
+  AbProfile(this.guid, this.name, this.owner, this.note, this.rule)
+      : authorizationVersion = -1,
+        _view = false,
+        _connect = false,
+        _use = false,
+        _manage = false,
+        _attach = false,
+        _delegate = false;
 
   AbProfile.fromJson(Map<String, dynamic> json)
       : guid = json['guid'] ?? '',
         name = json['name'] ?? '',
         owner = json['owner'] ?? '',
         note = json['note'] ?? '',
-        info = json['info'],
-        rule = json['rule'] ?? 0;
+        rule = json['rule'] ?? 0,
+        authorizationVersion = !json.containsKey('authorization_version')
+            ? (json.keys.any((k) => k.startsWith('can_')) ? -1 : 0)
+            : json['authorization_version'] == 1 ? 1 : -1,
+        _view = json['can_view'] == true,
+        _connect = json['can_connect'] == true,
+        _use = json['can_use_credential'] == true,
+        _manage = json['can_manage_credential'] == true,
+        _attach = json['can_attach'] == true,
+        _delegate = json['can_delegate'] == true;
+
+  bool get _legacy => authorizationVersion == 0;
+  bool get canView => ShareRule.fromValue(rule) != null &&
+      (_legacy || (authorizationVersion == 1 && _view));
+  bool get canWrite => canView && rule >= ShareRule.readWrite.value;
+  bool get canAttach => canWrite && (_legacy || _attach);
+  bool get canManageCredential => canWrite && !_legacy && _manage;
+  bool get canUseCredential => selector != null && !_legacy && _use;
+  bool get canDelegate =>
+      canView && !_legacy && rule == ShareRule.fullControl.value && _delegate;
+
+  // The old bridge argument now carries only routing metadata, never a secret.
+  String? get selector {
+    if (!canView) return null;
+    if (_legacy) return 'idesk-book-manual';
+    if (!_connect || !RegExp(
+        r'^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$',
+        caseSensitive: false).hasMatch(guid)) return null;
+    return 'idesk-book-v1:$guid';
+  }
 }
 
 class AbTag {

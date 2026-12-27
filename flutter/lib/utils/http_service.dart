@@ -123,6 +123,27 @@ class HttpService {
   }
 }
 
+// Use the existing Rust bridge for authenticated shared writes. This path
+// verifies the API, bearer and TLS and never retries through the raw proxy.
+Future<bool> writeBookCredential(Uri url, Map<String, String> headers,
+    Map<String, dynamic> payload, {bool add = false}) async {
+  try {
+    final auth = headers['Authorization'];
+    if (isWeb || kIsWeb || auth == null) return false;
+    final service = HttpService();
+    service._checkAccount(url, auth);
+    final response = await bind.mainHttpRequest(
+        url: url.toString(),
+        method: add ? 'book-post' : 'book-put',
+        body: jsonEncode(payload),
+        header: jsonEncode(headers)).first;
+    service._checkAccount(url, auth);
+    return response == 'book-ok';
+  } catch (_) {
+    return false;
+  }
+}
+
 Future<http.Response> get(Uri url, {Map<String, String>? headers}) async {
   return await HttpService().sendRequest(url, HttpMethod.get, headers: headers);
 }

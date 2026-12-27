@@ -132,7 +132,7 @@ mod tests {
                     lc.conn_type = conn_type;
                     lc.config.password = vec![1; 32];
                     lc.password = vec![2; 32];
-                    lc.shared_password = Some("shared password".into());
+                    // Book logins are covered independently and never inherit personal passwords.
                     let token = lc.get_conn_token();
                     if skip {
                         assert!(lc.set_login_method("request-approval"));
@@ -226,6 +226,35 @@ mod tests {
                     lc.password
                 }
             );
+        }
+    }
+
+    #[test]
+    fn shared_sign_in_neither_replaces_nor_forgets_personal_credentials() {
+        for original in [vec![], vec![3; 32]] {
+            let id = format!("book-{}", uuid::Uuid::new_v4());
+            let mut config = PeerConfig::default();
+            config.password = original.clone();
+            config.store(&id);
+            let mut login = client::LoginConfigHandler::default();
+            login.initialize(
+                id.clone(), ConnType::DEFAULT_CONN, None, false, None,
+                Some(format!("idesk-book-v1:{}", uuid::Uuid::new_v4())), None, "",
+            );
+            assert!(login.uses_book());
+            assert!(!login.remember);
+            assert!(login.password.is_empty());
+            assert!(!login.may_send_login(false));
+            assert!(login.should_auto_login().is_empty());
+            assert!(login.get_conn_token().is_none());
+            // A queued UI event cannot enable persistence on this transport.
+            login.password = vec![9; 32];
+            login.remember = true;
+            login.handle_peer_info(&PeerInfo::default());
+            assert!(login.get_conn_token().is_none());
+            let stored = PeerConfig::load(&id);
+            PeerConfig::remove(&id);
+            assert_eq!(stored.password, original);
         }
     }
 

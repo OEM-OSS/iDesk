@@ -236,7 +236,7 @@ class AbModel {
         if (guid.isNotEmpty) {
           final profiles = {
             guid: AbProfile(guid, _personalAddressBookName,
-                gFFI.userModel.userName.value, null, ShareRule.read.value, null)
+                gFFI.userModel.userName.value, null, ShareRule.read.value)
           };
           final shared = <String, AbProfile>{};
           profilesComplete = await _getSharedAbProfiles(shared, quiet: quiet);
@@ -445,7 +445,7 @@ class AbModel {
   List<String> addressBooksCanWrite() {
     List<String> list = [];
     addressbooks.forEach((key, value) {
-      if (value.canWrite()) {
+      if (value.canAttach()) {
         list.add(key);
       }
     });
@@ -457,6 +457,10 @@ class AbModel {
 // #region peer
   Future<String?> addIdToCurrent(String id, String alias, String password,
       List<dynamic> tags, String note) async {
+    if (!current.canAttach() ||
+        (password.isNotEmpty && !current.canManageCredential())) {
+      return translate('Permission denied');
+    }
     if (currentAbPeers.where((element) => element.id == id).isNotEmpty) {
       return "$id already exists in address book ${current.name()}";
     }
@@ -484,7 +488,7 @@ class AbModel {
   ) async {
     final sync = _PeerSync();
     final ab = addressbooks[key];
-    if (ab == null || !ab.canWrite() || !ownsSession || !sync.active) {
+    if (ab == null || !ab.canAttach() || !ownsSession || !sync.active) {
       return translate('Failed');
     }
     for (var p in ps) {
@@ -615,16 +619,20 @@ class AbModel {
   Future<bool> changeSharedPassword(
       String key, String id, String password) async {
     final ab = addressbooks[key];
-    if (!ownsSession || ab == null || !ab.canWrite()) return false;
+    final sync = _PeerSync();
+    if (!ownsSession || !sync.active || ab == null ||
+        !ab.canManageCredential()) return false;
     final ret = await ab.changeSharedPassword(id, password);
+    if (!ret || !sync.active || !identical(ab, addressbooks[key])) return false;
     await ab.pullAb(quiet: true);
-    return ret;
+    return sync.active && identical(ab, addressbooks[key]);
   }
 
   Future<bool> deletePeers(List<String> ids) async {
     final book = current;
     final sync = _PeerSync();
     if (!ownsSession || !sync.active || !book.canWrite() || ids.isEmpty) return false;
+    if (!book.canRemove(ids)) return false;
     final ret = await book.deletePeers(ids);
     if (!sync.active || !identical(book, current)) return false;
     await pullNonLegacyAfterChange();
@@ -915,7 +923,7 @@ class AbModel {
           } else {
             if (guid.isEmpty) continue;
             final personal = abEntry['personal'] ?? (name == _personalAddressBookName);
-            ab = Ab(AbProfile(guid, name, '', '', ShareRule.read.value, null),
+            ab = Ab(AbProfile(guid, name, '', '', ShareRule.read.value),
                 personal == true);
             addressbooks[guid] = ab;
           }
@@ -925,7 +933,7 @@ class AbModel {
           }
           if (abEntry['peers'] is List) {
             for (var peer in abEntry['peers']) {
-              ab.peers.add(Peer.fromJson(peer));
+              ab.peers.add(Peer.fromBook(peer, personal: ab.isPersonal()));
             }
           }
           if (abEntry['tag_colors'] is String) {
@@ -1042,7 +1050,9 @@ class AbModel {
   List<Peer> allPeers() {
     List<Peer> v = [];
     addressbooks.forEach((key, value) {
-      v.addAll(value.peers.map((e) => Peer.copy(e)).toList());
+      // The generic ID field has no book identity. Team entries must start
+      // from their card, even when the same ID appears in several books.
+      if (value.isPersonal()) v.addAll(value.peers.map(Peer.copy));
     });
     return v;
   }
@@ -1073,28 +1083,6 @@ class AbModel {
 
   void removePeerUpdateListener(String key) {
     _peerIdUpdateListeners.remove(key);
-  }
-
-  String? getdefaultSharedPassword() {
-    if (current.isPersonal()) {
-      return null;
-    }
-    final profile = current.sharedProfile();
-    if (profile == null) {
-      return null;
-    }
-    try {
-      if (profile.info is Map) {
-        final password = (profile.info as Map)['password'];
-        if (password is String && password.isNotEmpty) {
-          return password;
-        }
-      }
-      return null;
-    } catch (e) {
-      debugPrint("getdefaultSharedPassword: $e");
-      return null;
-    }
   }
 
 // #endregion
@@ -1201,6 +1189,18 @@ abstract class BaseAb {
   AbProfile? sharedProfile();
 
   bool canWrite();
+
+  bool canConnect() => isPersonal() || sharedProfile()?.selector != null;
+  bool canAttach() => isPersonal()
+      ? canWrite() : sharedProfile()?.canAttach == true;
+  bool canManageCredential() =>
+      !isPersonal() && sharedProfile()?.canManageCredential == true;
+  bool canRemove(Iterable<String> ids) {
+    if (!canWrite()) return false;
+    if (isPersonal() || canManageCredential()) return true;
+    final selected = ids.toSet();
+    return !peers.any((p) => p.hasOverride && selected.contains(p.id));
+  }
 
   bool fullControl();
 
@@ -1653,8 +1653,7 @@ class Ab extends BaseAb {
     if (personal) {
       return true;
     } else {
-      return profile.rule == ShareRule.readWrite.value ||
-          profile.rule == ShareRule.fullControl.value;
+      return profile.canWrite;
     }
   }
 
@@ -1663,7 +1662,7 @@ class Ab extends BaseAb {
     if (personal) {
       return true;
     } else {
-      return profile.rule == ShareRule.fullControl.value;
+      return profile.canWrite && profile.rule == ShareRule.fullControl.value;
     }
   }
 
@@ -1734,7 +1733,7 @@ class Ab extends BaseAb {
         }
         total = count;
         for (final profile in data) {
-          final peer = Peer.fromJson(profile);
+          final peer = Peer.fromBook(profile, personal: personal);
           if (peer.id.isEmpty || !ids.add(peer.id)) throw 'Invalid address book peer';
           tmpPeers.add(peer);
         }
@@ -1823,7 +1822,7 @@ class Ab extends BaseAb {
       final api =
           "${await bind.mainGetApiServer()}/api/ab/peer/add/${profile.guid}";
       for (var p in ps) {
-        if (!_canSubmit(action)) return translate('Failed');
+        if (!_canSubmit(action) || !canAttach()) return translate('Failed');
         if (peers.firstWhereOrNull((e) => e.id == p['id']) != null) {
           continue;
         }
@@ -1834,6 +1833,13 @@ class Ab extends BaseAb {
           removePassword(p);
         } else {
           removeHash(p);
+          if (p.containsKey('password')) {
+            if (!canManageCredential() ||
+                !await http.writeBookCredential(Uri.parse(api), headers, p, add: true)) {
+              return translate('Failed');
+            }
+            continue;
+          }
         }
         String body = jsonEncode(p);
         final resp =
@@ -1920,7 +1926,7 @@ class Ab extends BaseAb {
     }
   }
 
-  Future<bool> _setPassword(Object bodyContent) async {
+  Future<bool> _setPassword(Map<String, dynamic> bodyContent) async {
     try {
       final sync = _PeerSync();
       final api =
@@ -1928,16 +1934,15 @@ class Ab extends BaseAb {
       if (!sync.active) return false;
       var headers = sync.headers;
       headers['Content-Type'] = "application/json";
-      final body = jsonEncode(bodyContent);
-      final resp = await http.put(Uri.parse(api), headers: headers, body: body);
-      final errMsg = _jsonDecodeActionResp(resp);
-      if (errMsg.isNotEmpty) {
-        BotToast.showText(contentColor: Colors.red, text: errMsg);
-        return false;
+      if (!personal) {
+        return canManageCredential() &&
+            identical(gFFI.abModel.addressbooks[profile.guid], this) &&
+            await http.writeBookCredential(Uri.parse(api), headers, bodyContent);
       }
-      return true;
-    } catch (err) {
-      debugPrint('changeSharedPassword err: ${err.toString()}');
+      final resp = await http.put(Uri.parse(api),
+          headers: headers, body: jsonEncode(bodyContent));
+      return resp.statusCode == 200 && resp.body.isEmpty;
+    } catch (_) {
       return false;
     }
   }
@@ -1951,7 +1956,7 @@ class Ab extends BaseAb {
 
   @override
   Future<bool> changeSharedPassword(String id, String password) async {
-    if (personal) return false;
+    if (!canManageCredential() || !peers.any((p) => p.id == id)) return false;
     return await _setPassword({"id": id, "password": password});
   }
 
