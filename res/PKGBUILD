@@ -1,5 +1,5 @@
 pkgname=idesk
-pkgver=1.5.6
+pkgver=1.5.7
 pkgrel=0
 epoch=
 pkgdesc="iDesk remote desktop client"

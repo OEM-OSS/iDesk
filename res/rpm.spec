@@ -1,5 +1,5 @@
 Name:       idesk
-Version:    1.5.6
+Version:    1.5.7
 Release:    0
 Summary:    iDesk remote desktop client
 License:    GPL-3.0

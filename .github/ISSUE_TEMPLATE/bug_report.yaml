@@ -41,7 +41,7 @@ body:
       label: Client versions on the controlling and controlled devices
       description: Include the exact app name, version and build on each device.
       placeholder: |
-        iDesk 1.5.6 -> iDesk 1.5.6
+        iDesk 1.5.7 -> iDesk 1.5.7
     validations:
       required: true
   - type: textarea
