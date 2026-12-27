@@ -594,12 +594,7 @@ _registerEventHandler() {
     }
     platformFFI.registerEventHandler(
         'peer_scope_changed', 'peer_scope_changed', (_) async {
-      gFFI.peerTabModel.resetPeerView();
-      gFFI.recentPeersModel.clearServerPeers();
-      gFFI.favoritePeersModel.clearServerPeers();
-      gFFI.abModel.reloadRecentPeers();
-      bind.mainLoadRecentPeers();
-      bind.mainLoadFavPeers();
+      gFFI.userModel.onPeerContextChanged();
     });
     platformFFI.registerEventHandler(
         'account_invalidated', 'account_invalidated', (_) async {

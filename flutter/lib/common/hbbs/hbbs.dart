@@ -25,6 +25,7 @@ enum UserStatus { kDisabled, kNormal, kUnverified }
 // Is all the fields of the user needed?
 class UserPayload {
   String name = '';
+  String accountUid = '';
   String displayName = '';
   String avatar = '';
   String email = '';
@@ -35,6 +36,7 @@ class UserPayload {
 
   UserPayload.fromJson(Map<String, dynamic> json)
       : name = json['name'] ?? '',
+        accountUid = json['account_uid'] ?? '',
         displayName = json['display_name'] ?? '',
         avatar = json['avatar'] ?? '',
         email = json['email'] ?? '',
@@ -51,6 +53,7 @@ class UserPayload {
     final Map<String, dynamic> map = {
       'name': name,
       'display_name': displayName,
+      if (accountUid.isNotEmpty) 'account_uid': accountUid,
       'avatar': avatar,
       'status': status == UserStatus.kDisabled
           ? 0

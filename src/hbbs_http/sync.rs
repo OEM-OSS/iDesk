@@ -50,7 +50,7 @@ impl SyncTarget {
             epoch: Config::server_epoch(),
             api: sync_api(),
             id: Config::get_id(),
-            scope: Config::peer_scope(),
+            scope: Config::server_scope(),
         }
     }
 

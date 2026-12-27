@@ -73,7 +73,7 @@ lazy_static::lazy_static! {
     pub static ref APP_NAME: RwLock<String> = RwLock::new("iDesk".to_owned());
     static ref KEY_PAIR: Mutex<Option<KeyPair>> = Default::default();
     static ref USER_DEFAULT_CONFIG: RwLock<(UserDefaultConfig, Instant)> = RwLock::new((UserDefaultConfig::load(), Instant::now()));
-    pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<String>> = Default::default();
+    pub static ref NEW_STORED_PEER_CONFIG: Mutex<HashSet<(String, String)>> = Default::default();
     pub static ref DEFAULT_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref OVERWRITE_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
     pub static ref DEFAULT_DISPLAY_SETTINGS: RwLock<HashMap<String, String>> = Default::default();
@@ -872,6 +872,7 @@ pub const SERVER_OPTIONS: [&str; 5] = [
     "websocket-port",
 ];
 static SERVER_EPOCH: AtomicU64 = AtomicU64::new(0);
+static ACCOUNT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 // Update while the write lock is held, so A -> B -> A also invalidates in-flight work.
 fn note_server_change(old: &HashMap<String, String>, new: &HashMap<String, String>) {
@@ -885,11 +886,28 @@ impl Config {
         SERVER_EPOCH.load(Ordering::Acquire)
     }
 
+    pub fn server_scope() -> String {
+        Self::server_scope_for(&Self::get_options())
+    }
+
+    pub fn account_epoch() -> u64 {
+        ACCOUNT_EPOCH.load(Ordering::Acquire)
+    }
+
+    pub fn peer_epoch() -> u64 {
+        Self::server_epoch().wrapping_add(Self::account_epoch())
+    }
+
     pub fn peer_scope() -> String {
         Self::peer_scope_for(&Self::get_options())
     }
 
     pub fn peer_scope_for(options: &HashMap<String, String>) -> String {
+        let server = Self::server_scope_for(options);
+        LOCAL_CONFIG.read().unwrap().profile_for(&server)
+    }
+
+    fn server_scope_for(options: &HashMap<String, String>) -> String {
         use sha2::{Digest, Sha256};
         let configured = |k: &str| options.get(k).filter(|v| !v.is_empty()).map(String::as_str);
         let exe = EXE_RENDEZVOUS_SERVER.read().unwrap();
@@ -2062,7 +2080,7 @@ impl RemovedPeerRevision {
     }
 }
 
-/// Keep explicit destinations in their existing locations. An unqualified ID
+/// Only anonymous legacy profiles share explicit destinations. An unqualified ID
 /// only identifies a peer within one server. Old unscoped IDs stay on disk but
 /// cannot safely be assigned to whichever server happens to be selected now.
 #[derive(Debug, Clone, PartialEq)]
@@ -2094,7 +2112,7 @@ impl PeerScope {
     }
 
     fn path(&self, id: &str) -> PathBuf {
-        let dir = if Self::is_server_id(id) {
+        let dir = if self.0.starts_with("acct-") || Self::is_server_id(id) {
             self.directory()
         } else {
             Config::path(PEERS)
@@ -2220,6 +2238,7 @@ impl PeerConfig {
         let _lock = PEER_CONFIG_WRITE_LOCK.lock().unwrap();
         let path = scope.path(id);
         let mut stored = Self::read_stored(&path)?;
+        stored.scope = scope.clone();
         edit(&mut stored)?;
         stored.commit_locked(id, &path)
     }
@@ -2227,7 +2246,7 @@ impl PeerConfig {
     // Called under PEER_CONFIG_WRITE_LOCK with credentials in storage form.
     fn commit_locked(&self, id: &str, path: &Path) -> Result<()> {
         self.replace_stored(path)?;
-        NEW_STORED_PEER_CONFIG.lock().unwrap().insert(id.to_owned());
+        NEW_STORED_PEER_CONFIG.lock().unwrap().insert((self.scope.0.clone(), id.to_owned()));
         Ok(())
     }
 
@@ -2380,7 +2399,11 @@ impl PeerConfig {
     ) -> Vec<(String, SystemTime, PathBuf)> {
         let scope = PeerScope::current();
         let mut files = Vec::new();
-        for dir in [scope.directory(), Config::path(PEERS)] {
+        let mut directories = vec![scope.directory()];
+        if !scope.as_str().starts_with("acct-") {
+            directories.push(Config::path(PEERS));
+        }
+        for dir in directories {
             let Ok(peers) = dir.read_dir() else { continue };
             let matches = peers
                 .filter_map(|res| match res {
@@ -2750,74 +2773,166 @@ pub struct LocalConfig {
 }
 
 impl LocalConfig {
-    // Keep the issuer and credentials in the same write. Neither a partially
-    // updated login nor an unscoped token from an older build is usable.
+    const LOGIN_KEYS: [&'static str; 4] = ["account-scope", "account-server", "access_token", "user_info"];
+
     fn account_matches(&self, scope: &str) -> bool {
         !scope.is_empty()
             && self.options.get("account-scope").map(String::as_str) == Some(scope)
-            && self
-                .options
-                .get("access_token")
-                .is_some_and(|s| !s.is_empty())
+            && self.options.get("access_token").is_some_and(|s| !s.is_empty())
+    }
+
+    fn account_matches_on(&self, scope: &str, server: &str) -> bool {
+        self.account_matches(scope)
+            && self.options.get("account-server").map(String::as_str) == Some(server)
+    }
+
+    fn same_login(&self, other: &Self) -> bool {
+        Self::LOGIN_KEYS.iter().all(|k| self.options.get(*k) == other.options.get(*k))
+    }
+
+    // Anonymous users keep the existing server directory. A display name or a
+    // reusable database row number is never an identity. On an older console a
+    // token change intentionally starts a new, isolated profile.
+    fn profile_for(&self, server: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let scope = self.options.get("account-scope").map(String::as_str).unwrap_or_default();
+        if !self.account_matches_on(scope, server) {
+            return server.to_owned();
+        }
+        let uid = self.options.get("user_info")
+            .and_then(|json| serde_json::from_str::<serde_json::Value>(json).ok())
+            .and_then(|user| uuid::Uuid::parse_str(user.get("account_uid")?.as_str()?).ok())
+            .filter(|id| !id.is_nil());
+        let mut hash = Sha256::new();
+        hash.update(b"idesk/account/v1\0");
+        hash.update(server.as_bytes());
+        if let Some(id) = uid {
+            hash.update(b"\0uid\0");
+            hash.update(id.as_bytes());
+        } else {
+            hash.update(b"\0session\0");
+            hash.update(self.options["access_token"].as_bytes());
+        }
+        format!("acct-{:x}", hash.finalize())
     }
 
     pub fn account_option(scope: &str, key: &str) -> String {
+        let server = Config::server_scope();
         let config = LOCAL_CONFIG.read().unwrap();
-        if config.account_matches(scope) {
+        if config.account_matches_on(scope, &server) {
             return config.options.get(key).cloned().unwrap_or_default();
         }
         String::new()
     }
 
-    pub fn save_account(scope: String, token: String, user: String) {
+    // Commit one login snapshot. Ordinary settings writes cannot resurrect a
+    // session retired in another window. Never log a login body or token.
+    fn write_replacing(&self, previous: &Self) -> Result<()> {
+        let path = Config::file_("_local");
+        let staged = StagedConfig::write(&path, self)?;
+        let disk: Self = try_load_path_for_store(path.clone())?;
+        if !previous.same_login(&disk) {
+            return Err(anyhow!("Local account changed in another process"));
+        }
+        fs::rename(&staged.0, path)?;
+        Ok(())
+    }
+
+    pub fn save_account_at(scope: String, token: String, user: String, expected_epoch: u64) {
         if scope.is_empty() || token.is_empty() {
             return;
         }
+        let server = Config::server_scope();
         let mut config = LOCAL_CONFIG.write().unwrap();
-        config.options.insert("account-scope".into(), scope);
-        config.options.insert("access_token".into(), token);
-        config.options.insert("user_info".into(), user);
-        config.store();
+        if Config::peer_epoch() != expected_epoch {
+            return;
+        }
+        let mut next = config.clone();
+        next.options.insert("account-scope".into(), scope);
+        next.options.insert("account-server".into(), server.clone());
+        next.options.insert("access_token".into(), token);
+        next.options.insert("user_info".into(), user);
+        if config.same_login(&next) || next.write_replacing(&config).is_err() {
+            return;
+        }
+        if config.profile_for(&server) != next.profile_for(&server)
+            || config.options.get("access_token") != next.options.get("access_token")
+        {
+            config.remove_session_cache();
+            ACCOUNT_EPOCH.fetch_add(1, Ordering::AcqRel);
+        }
+        *config = next;
     }
 
     pub fn update_account_user(scope: &str, token: &str, user: String) {
+        let server = Config::server_scope();
         let mut config = LOCAL_CONFIG.write().unwrap();
-        if config.account_matches(scope)
+        if config.account_matches_on(scope, &server)
             && config.options.get("access_token").map(String::as_str) == Some(token)
             && config.options.get("user_info") != Some(&user)
         {
-            config.options.insert("user_info".into(), user);
-            config.store();
+            let mut next = config.clone();
+            next.options.insert("user_info".into(), user);
+            if next.write_replacing(&config).is_ok() {
+                if config.profile_for(&server) != next.profile_for(&server) {
+                    config.remove_session_cache();
+                    ACCOUNT_EPOCH.fetch_add(1, Ordering::AcqRel);
+                }
+                *config = next;
+            }
         }
     }
 
-    // Return the removed issuer and token from the same locked snapshot. An
-    // unrelated session written by another process must never be revoked.
+    fn remove_session_cache(&self) {
+        if let Some(server) = self.options.get("account-server") {
+            let profile = self.profile_for(server);
+            if profile.starts_with("acct-") {
+                for kind in ["ab", "group"] {
+                    fs::remove_file(account_cache_path(kind, &profile)).ok();
+                }
+            }
+        }
+    }
+
     pub fn clear_other_account(scope: &str) -> Option<(String, String)> {
+        Self::clear_login(scope, None)
+    }
+
+    pub fn sign_out(token: &str) -> Option<(String, String)> {
+        Self::clear_login("", Some(token))
+    }
+
+    fn clear_login(scope: &str, expected: Option<&str>) -> Option<(String, String)> {
+        let server = Config::server_scope();
         let mut config = LOCAL_CONFIG.write().unwrap();
-        let keys = ["access_token", "user_info", "account-scope"];
-        if config.account_matches(scope) || !keys.iter().any(|k| config.options.contains_key(*k)) {
+        if config.account_matches_on(scope, &server)
+            || !Self::LOGIN_KEYS.iter().any(|k| config.options.contains_key(*k))
+            || expected.is_some_and(|value| config.options.get("access_token").map(String::as_str) != Some(value))
+        {
             return None;
         }
-        // A long-lived window can still hold an older session after another
-        // process has signed in. Do not erase that login or unrelated settings.
         let mut disk = Self::load();
-        let same = keys
-            .iter()
-            .all(|k| disk.options.get(*k) == config.options.get(*k));
-        let issuer = config.options.remove("account-scope").unwrap_or_default();
-        let token = config.options.remove("access_token").unwrap_or_default();
-        config.options.remove("user_info");
-        if same {
-            for key in keys {
-                disk.options.remove(key);
-            }
-            disk.store();
-            Ab::remove();
-            Group::remove();
-            return Some((issuer, token));
+        let same = config.same_login(&disk);
+        let issuer = config.options.get("account-scope").cloned().unwrap_or_default();
+        let token = config.options.get("access_token").cloned().unwrap_or_default();
+        for key in Self::LOGIN_KEYS {
+            disk.options.remove(key);
         }
-        Some(Default::default())
+        if same {
+            if disk.write_replacing(&config).is_err() {
+                log::error!("Local logout could not be persisted");
+            }
+            config.remove_session_cache();
+        }
+        for key in Self::LOGIN_KEYS {
+            config.options.remove(key);
+        }
+        ACCOUNT_EPOCH.fetch_add(1, Ordering::AcqRel);
+        if same {
+            Some((issuer, token))
+        } else {
+            Some(Default::default())
+        }
     }
 
     fn load() -> LocalConfig {
@@ -2825,7 +2940,9 @@ impl LocalConfig {
     }
 
     fn store(&self) {
-        Config::store_(self, "_local");
+        if self.write_replacing(self).is_err() {
+            log::warn!("Could not save local settings for this account");
+        }
     }
 
     pub fn get_kb_layout_type() -> String {
@@ -2857,7 +2974,7 @@ impl LocalConfig {
             return String::new();
         }
         self.server_remote_ids.get(scope).cloned().unwrap_or_else(|| {
-            if PeerScope::is_server_id(&self.remote_id) {
+            if scope.starts_with("acct-") || PeerScope::is_server_id(&self.remote_id) {
                 String::new()
             } else {
                 self.remote_id.clone()
@@ -2889,11 +3006,21 @@ impl LocalConfig {
     // for recovery, but only explicit destinations are shared between servers.
     fn favorites_for(&self, scope: &str) -> Vec<String> {
         let mut favorites = self.server_favorites.get(scope).cloned().unwrap_or_default();
-        favorites.extend(self.fav.iter().filter(|id| !PeerScope::is_server_id(id)).cloned());
+        if !scope.starts_with("acct-") {
+            favorites.extend(self.fav.iter().filter(|id| !PeerScope::is_server_id(id)).cloned());
+        }
         favorites
     }
 
     fn replace_favorites(&mut self, scope: &str, favorites: Vec<String>) {
+        if scope.starts_with("acct-") {
+            if favorites.is_empty() {
+                self.server_favorites.remove(scope);
+            } else {
+                self.server_favorites.insert(scope.to_owned(), favorites);
+            }
+            return;
+        }
         let (ids, explicit): (Vec<_>, Vec<_>) = favorites
             .into_iter()
             .partition(|id| PeerScope::is_server_id(id));
@@ -2907,10 +3034,13 @@ impl LocalConfig {
     }
 
     pub fn has_legacy_favorites() -> bool {
+        if Config::peer_scope().starts_with("acct-") {
+            return false;
+        }
         let local = LOCAL_CONFIG.read().unwrap();
         local.fav.iter().any(|id| {
             PeerScope::is_server_id(id)
-                && !local.server_favorites.values().any(|ids| ids.contains(id))
+                && !local.server_favorites.iter().any(|(scope, ids)| !scope.starts_with("acct-") && ids.contains(id))
         })
     }
 
@@ -2921,7 +3051,7 @@ impl LocalConfig {
         if next.fav == local.fav && next.server_favorites == local.server_favorites {
             return true;
         }
-        if let Err(err) = store_path(Config::file_("_local"), &next) {
+        if let Err(err) = next.write_replacing(&local) {
             log::error!("Failed to store favorites: {err}");
             return false;
         }
@@ -2985,17 +3115,34 @@ impl LocalConfig {
         }
     }
 
+    fn flutter_key(k: &str) -> String {
+        if k == "current-ab-name" {
+            let profile = Config::peer_scope();
+            if profile.starts_with("acct-") {
+                return format!("{k}-{profile}");
+            }
+        }
+        k.to_owned()
+    }
+
     pub fn get_flutter_option(k: &str) -> String {
+        let key = Self::flutter_key(k);
+        if key != k {
+            if let Some(fixed) = OVERWRITE_LOCAL_SETTINGS.read().unwrap().get(k) {
+                return fixed.clone();
+            }
+        }
         get_or(
             &OVERWRITE_LOCAL_SETTINGS,
             &LOCAL_CONFIG.read().unwrap().ui_flutter,
             &DEFAULT_LOCAL_SETTINGS,
-            k,
+            &key,
         )
         .unwrap_or_default()
     }
 
     pub fn set_flutter_option(k: String, v: String) {
+        let k = Self::flutter_key(&k);
         let mut config = LOCAL_CONFIG.write().unwrap();
         let v2 = if v.is_empty() { None } else { Some(&v) };
         if v2 != config.ui_flutter.get(&k) {
@@ -3283,54 +3430,105 @@ pub struct Ab {
     pub ab_entries: Vec<AbEntry>,
 }
 
-impl Ab {
-    fn path() -> PathBuf {
-        let filename = format!("{}_ab", APP_NAME.read().unwrap().clone());
-        Config::path(filename)
-    }
+// The issuer and token in a queued Flutter write must still describe the
+// active login, both before encryption and at publication.
+#[derive(Deserialize)]
+struct CacheOwner {
+    account_scope: String,
+    access_token: String,
+}
 
+fn account_cache_path(kind: &str, profile: &str) -> PathBuf {
+    let name = format!("{}_{}_{}", *APP_NAME.read().unwrap(), kind, profile);
+    Config::path(name)
+}
+
+fn cache_matches(config: &LocalConfig, server: &str, owner: &CacheOwner) -> bool {
+    config.account_matches_on(&owner.account_scope, server)
+        && config.options.get("access_token") == Some(&owner.access_token)
+}
+
+fn store_account_cache(kind: &str, json: String) -> Result<()> {
+    let owner: CacheOwner = serde_json::from_str(&json)?;
+    let server = Config::server_scope();
+    let epoch = Config::peer_epoch();
+    let profile = {
+        let config = LOCAL_CONFIG.read().unwrap();
+        if !cache_matches(&config, &server, &owner) {
+            return Err(anyhow!("Account cache owner changed"));
+        }
+        config.profile_for(&server)
+    };
+    if json.len() > 64 * 1024 * 1024 {
+        return Err(anyhow!("Invalid account cache size"));
+    }
+    let data = compress(json.as_bytes());
+    if data.is_empty() || data.len() > 64 * 1024 * 1024 {
+        return Err(anyhow!("Invalid account cache size"));
+    }
+    let data = symmetric_crypt(&data, true).map_err(|_| anyhow!("Could not encrypt account cache"))?;
+    let path = account_cache_path(kind, &profile);
+    let staged = StagedConfig(path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&staged.0)?;
+    file.write_all(&data)?;
+    file.sync_all()?;
+    drop(file);
+    let config = LOCAL_CONFIG.read().unwrap();
+    if epoch != Config::peer_epoch() || !cache_matches(&config, &server, &owner) {
+        return Err(anyhow!("Stale account cache"));
+    }
+    fs::rename(&staged.0, path)?;
+    Ok(())
+}
+
+fn load_account_cache<T: serde::de::DeserializeOwned>(kind: &str) -> Option<T> {
+    let epoch = Config::peer_epoch();
+    let server = Config::server_scope();
+    let profile = LOCAL_CONFIG.read().unwrap().profile_for(&server);
+    if !profile.starts_with("acct-") {
+        return None;
+    }
+    let path = account_cache_path(kind, &profile);
+    let file = fs::File::open(path).ok()?;
+    if file.metadata().ok()?.len() > 65 * 1024 * 1024 {
+        return None;
+    }
+    let mut data = Vec::new();
+    file.take(65 * 1024 * 1024).read_to_end(&mut data).ok()?;
+    let json = decompress(&symmetric_crypt(&data, false).ok()?);
+    let owner: CacheOwner = serde_json::from_slice(&json).ok()?;
+    let value = serde_json::from_slice(&json).ok()?;
+    let config = LOCAL_CONFIG.read().unwrap();
+    (epoch == Config::peer_epoch() && cache_matches(&config, &server, &owner)).then_some(value)
+}
+
+fn remove_account_cache(kind: &str) {
+    let server = Config::server_scope();
+    let config = LOCAL_CONFIG.read().unwrap();
+    let profile = config.profile_for(&server);
+    if profile.starts_with("acct-") {
+        fs::remove_file(account_cache_path(kind, &profile)).ok();
+    }
+}
+
+impl Ab {
     pub fn store(json: String) -> Result<()> {
-        let data = compress(json.as_bytes());
-        if data.is_empty() || data.len() > 64 * 1024 * 1024 {
-            return Err(anyhow!("Invalid address book cache size"));
-        }
-        let data = symmetric_crypt(&data, true)
-            .map_err(|_| anyhow!("Could not encrypt address book cache"))?;
-        let path = Self::path();
-        let staged = StagedConfig(path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4())));
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&staged.0)?;
-        file.write_all(&data)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&staged.0, path)?;
-        Ok(())
+        store_account_cache("ab", json)
     }
 
     pub fn load() -> Ab {
-        if let Ok(mut file) = std::fs::File::open(Self::path()) {
-            let mut data = vec![];
-            if file.read_to_end(&mut data).is_ok() {
-                if let Ok(data) = symmetric_crypt(&data, false) {
-                    let data = decompress(&data);
-                    if let Ok(ab) = serde_json::from_str::<Ab>(&String::from_utf8_lossy(&data)) {
-                        return ab;
-                    }
-                }
-            }
-        };
-        // A transient read failure must not unlink a newer replacement.
-        Ab::default()
+        load_account_cache("ab").unwrap_or_default()
     }
 
     pub fn remove() {
-        std::fs::remove_file(Self::path()).ok();
+        remove_account_cache("ab");
     }
 }
 
@@ -3425,44 +3623,16 @@ pub struct Group {
 }
 
 impl Group {
-    fn path() -> PathBuf {
-        let filename = format!("{}_group", APP_NAME.read().unwrap().clone());
-        Config::path(filename)
-    }
-
     pub fn store(json: String) {
-        if let Ok(mut file) = std::fs::File::create(Self::path()) {
-            let data = compress(json.as_bytes());
-            let max_len = 64 * 1024 * 1024;
-            if data.len() > max_len {
-                // maxlen of function decompress
-                return;
-            }
-            if let Ok(data) = symmetric_crypt(&data, true) {
-                file.write_all(&data).ok();
-            }
-        };
+        let _ = store_account_cache("group", json);
     }
 
     pub fn load() -> Self {
-        if let Ok(mut file) = std::fs::File::open(Self::path()) {
-            let mut data = vec![];
-            if file.read_to_end(&mut data).is_ok() {
-                if let Ok(data) = symmetric_crypt(&data, false) {
-                    let data = decompress(&data);
-                    if let Ok(group) = serde_json::from_str::<Self>(&String::from_utf8_lossy(&data))
-                    {
-                        return group;
-                    }
-                }
-            }
-        };
-        Self::remove();
-        Self::default()
+        load_account_cache("group").unwrap_or_default()
     }
 
     pub fn remove() {
-        std::fs::remove_file(Self::path()).ok();
+        remove_account_cache("group");
     }
 }
 
@@ -3818,7 +3988,7 @@ mod tests {
         PeerConfig::set_trusted_device_in(&id, &scope, "grant".into(), Default::default()).unwrap();
         let rdp = [("rdp_port", "3390"), ("rdp_username", "test"), ("rdp_password", "example")];
         PeerConfig::set_options_in(&id, &scope, &rdp).unwrap();
-        assert!(NEW_STORED_PEER_CONFIG.lock().unwrap().remove(&id));
+        assert!(NEW_STORED_PEER_CONFIG.lock().unwrap().remove(&(scope.0.clone(), id.clone())));
         let saved = PeerConfig::load_in(&id, &scope);
         for (key, value) in rdp {
             assert_eq!(saved.options[key], value);
@@ -3841,7 +4011,7 @@ mod tests {
         assert!(PeerConfig::set_options_in(&id, &scope, &[("alias", "other")]).is_err());
         assert!(PeerConfig::forget_password_in(&id, &scope).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "invalid = [");
-        assert!(!NEW_STORED_PEER_CONFIG.lock().unwrap().contains(&id));
+        assert!(!NEW_STORED_PEER_CONFIG.lock().unwrap().contains(&(scope.0.clone(), id.clone())));
         fs::remove_file(path).unwrap();
     }
 
@@ -3860,9 +4030,9 @@ mod tests {
         other.password = vec![2; 32];
         other.try_store(&id).unwrap();
         PeerConfig::forget_password_in(&id, &a).unwrap();
-        NEW_STORED_PEER_CONFIG.lock().unwrap().remove(&id);
+        NEW_STORED_PEER_CONFIG.lock().unwrap().remove(&(a.0.clone(), id.clone()));
         assert!(old.try_store(&id).is_err());
-        assert!(!NEW_STORED_PEER_CONFIG.lock().unwrap().contains(&id));
+        assert!(!NEW_STORED_PEER_CONFIG.lock().unwrap().contains(&(a.0.clone(), id.clone())));
         let mut fresh = PeerConfig::load_in(&id, &a);
         assert!(fresh.password.is_empty());
         assert!(fresh.password_sync_tag.is_empty());
@@ -3958,6 +4128,72 @@ mod tests {
         assert_eq!(fs::read_to_string(b.path(&id)).unwrap(), "invalid = [");
         fs::remove_file(a.path(&id)).unwrap();
         fs::remove_file(b.path(&id)).unwrap();
+    }
+
+    fn test_profile(server: &str, uid: &str, token: &str) -> LocalConfig {
+        let mut config = LocalConfig::default();
+        config.options.insert("account-scope".into(), "issuer".into());
+        config.options.insert("account-server".into(), server.into());
+        config.options.insert("access_token".into(), token.into());
+        config.options.insert("user_info".into(),
+            serde_json::json!({"name": "same-name", "account_uid": uid}).to_string());
+        config
+    }
+
+    #[test]
+    fn profile_is_stable_for_an_identity_but_never_based_on_a_display_name() {
+        let id = uuid::Uuid::new_v4().to_string();
+        let a = test_profile("root", &id, "first");
+        let personal = a.profile_for("root");
+        assert!(personal.starts_with("acct-"));
+        assert_eq!(personal, test_profile("root", &id.to_uppercase(), "second").profile_for("root"));
+        assert_ne!(personal, test_profile("other", &id, "first").profile_for("other"));
+        assert_eq!(a.profile_for("other"), "other");
+        assert_ne!(personal, test_profile("root", &uuid::Uuid::new_v4().to_string(), "first").profile_for("root"));
+        assert_ne!(test_profile("root", "", "first").profile_for("root"),
+                   test_profile("root", "", "second").profile_for("root"));
+        let mut logged_out = a.clone();
+        logged_out.options.remove("access_token");
+        assert_eq!(logged_out.profile_for("root"), "root");
+        let owner = CacheOwner { account_scope: "issuer".into(), access_token: "first".into() };
+        assert!(cache_matches(&a, "root", &owner));
+        assert!(!cache_matches(&a, "other", &owner));
+        assert!(!cache_matches(&logged_out, "root", &owner));
+        assert!(!cache_matches(&test_profile("root", &id, "second"), "root", &owner));
+    }
+
+    #[test]
+    fn account_switch_isolates_passwords_cards_and_explicit_destinations_from_anonymous() {
+        let _guard = CONFIG_STATE_TEST_LOCK.lock().unwrap();
+        let server = uuid::Uuid::new_v4().to_string();
+        let mut local = test_profile(&server, &uuid::Uuid::new_v4().to_string(), "a");
+        let a = PeerScope(local.profile_for(&server));
+        let b = PeerScope(test_profile(&server, &uuid::Uuid::new_v4().to_string(), "b").profile_for(&server));
+        let anonymous = PeerScope(server);
+        let id = format!("account-test-{}", uuid::Uuid::new_v4());
+        local.remote_id = "192.0.2.7".into();
+        local.fav = vec![local.remote_id.clone()];
+        local.replace_favorites(a.as_str(), vec![id.clone(), "192.0.2.8".into()]);
+        local.server_remote_ids.insert(a.as_str().into(), id.clone());
+        assert!(local.favorites_for(b.as_str()).is_empty());
+        assert!(local.remote_id_for(b.as_str()).is_empty());
+        assert_eq!(local.favorites_for(anonymous.as_str()), ["192.0.2.7"]);
+        assert_eq!(local.remote_id_for(anonymous.as_str()), "192.0.2.7");
+        assert_eq!(local.favorites_for(a.as_str()), [id.as_str(), "192.0.2.8"]);
+        for peer in [id.as_str(), "192.0.2.1", "host.invalid:21218", "123@a.invalid"] {
+            assert_ne!(a.path(peer), b.path(peer));
+            assert_ne!(a.path(peer), anonymous.path(peer));
+        }
+        let mut first = PeerConfig::load_in(&id, &a);
+        first.password = vec![42; 32];
+        first.options.insert("alias".into(), "private".into());
+        first.store(&id);
+        for profile in [&b, &anonymous] {
+            let other = PeerConfig::load_in(&id, profile);
+            assert!(other.password.is_empty() && !other.options.contains_key("alias"));
+        }
+        assert_eq!(PeerConfig::load_in(&id, &a).password, first.password);
+        fs::remove_file(a.path(&id)).unwrap();
     }
 
     #[test]

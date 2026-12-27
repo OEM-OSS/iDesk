@@ -72,13 +72,13 @@ impl ReportedRelays {
     fn current() -> Self {
         Self {
             epoch: Config::server_epoch(),
-            scope: Config::peer_scope(),
+            scope: Config::server_scope(),
             ..Default::default()
         }
     }
 
     fn is_current(&self) -> bool {
-        self.scope == Config::peer_scope() && self.epoch == Config::server_epoch()
+        self.scope == Config::server_scope() && self.epoch == Config::server_epoch()
     }
 
     fn remember(&self, relay_server: &str, now: Instant) {

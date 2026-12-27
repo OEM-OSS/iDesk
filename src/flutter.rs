@@ -255,6 +255,7 @@ pub struct FlutterHandler {
     // Keep the login's original scope available under the session map lock
     // without taking an active connection's login-config lock.
     peer_scope: String,
+    account_epoch: u64,
     // ui session id -> display handler data
     session_handlers: Arc<RwLock<HashMap<SessionID, SessionHandler>>>,
     display_rgbas: Arc<RwLock<HashMap<usize, RgbaData>>>,
@@ -266,6 +267,7 @@ impl Default for FlutterHandler {
     fn default() -> Self {
         Self {
             peer_scope: String::new(),
+            account_epoch: hbb_common::config::Config::account_epoch(),
             session_handlers: Default::default(),
             display_rgbas: Default::default(),
             peer_info: Default::default(),
@@ -2093,10 +2095,10 @@ pub mod sessions {
     // Several window operations group connections by ID alone, including
     // closing a desktop and its file/terminal sessions. Check all types.
     fn scope_conflicts(sessions: &SessionMap, peer_id: &str, scope: &str) -> bool {
-        PeerScope::is_server_id(peer_id)
-            && sessions.iter().any(|((id, _), session)| {
-                id == peer_id && session.ui_handler.peer_scope != scope
-            })
+        sessions.iter().any(|((id, _), session)| {
+            id == peer_id && (session.ui_handler.peer_scope != scope
+                || session.ui_handler.account_epoch != hbb_common::config::Config::account_epoch())
+        })
     }
 
     fn context_conflicts(sessions: &SessionMap, peer_id: &str, context: &str) -> bool {
@@ -2115,14 +2117,26 @@ pub mod sessions {
         current: &str,
         loaded: Option<&str>,
     ) -> ResultType<()> {
-        if !PeerScope::is_server_id(crate::ui_interface::handle_relay_id(peer_id)) {
-            return Ok(());
+        if peer_id.is_empty() {
+            bail!("Invalid peer");
         }
         let scope = expected.split_once(':').map_or("", |(_, scope)| scope);
         if scope.is_empty() || expected != current || loaded.is_some_and(|s| s != scope) {
             bail!("Server settings changed. Please reconnect.");
         }
         Ok(())
+    }
+
+    // Work on a snapshot. Closing a window can synchronously access SESSIONS.
+    #[cfg(feature = "flutter")]
+    pub(crate) fn retire_old_accounts() {
+        for session in get_sessions() {
+            let retired = session.lc.write().unwrap().retire_if_stale();
+            if retired {
+                session.close();
+                session.ui_handler.push_event::<&str>("close_connection", &[], &[]);
+            }
+        }
     }
 
     pub fn peer_session_error(peer_id: &str, expected: &str) -> ResultType<()> {
@@ -2201,8 +2215,7 @@ pub mod sessions {
             .filter(|((id, conn_type), session)| {
                 id == &peer_id
                     && *conn_type != ConnType::DEFAULT_CONN
-                    && (!PeerScope::is_server_id(id)
-                        || session.ui_handler.peer_scope == desktop.ui_handler.peer_scope)
+                    && session.ui_handler.peer_scope == desktop.ui_handler.peer_scope
             })
             .map(|(_, session)| session.clone())
             .collect();
@@ -2395,7 +2408,9 @@ pub mod sessions {
         let peer_id = session.get_id();
         // A window may have been created while another window was connecting.
         // Check and attach the UI handler under the same write lock.
-        if scope_conflicts(sessions, &peer_id, &session.ui_handler.peer_scope) {
+        if session.ui_handler.account_epoch != hbb_common::config::Config::account_epoch()
+            || scope_conflicts(sessions, &peer_id, &session.ui_handler.peer_scope)
+        {
             bail!("peer_session_conflict");
         }
         sessions
@@ -2514,7 +2529,9 @@ pub mod sessions {
             assert!(!check("0:a", "", None));
             assert!(!check("", "", None));
             for id in ["192.0.2.1/r", "host.example:21218", "123@other.example"] {
-                assert!(check_request_scope(id, "0:a", "1:b", Some("b")).is_ok());
+                assert!(check_request_scope(id, "0:a", "1:b", Some("b")).is_err());
+                assert!(check_request_scope(id, "2:acct-a", "3:acct-b", None).is_err());
+                assert!(check_request_scope(id, "2:acct-a", "2:acct-a", Some("acct-a")).is_ok());
             }
         }
 
@@ -2558,11 +2575,11 @@ pub mod sessions {
         }
 
         #[test]
-        fn explicit_destinations_do_not_depend_on_the_default_server() {
+        fn explicit_destinations_cannot_reuse_another_profile_session() {
             let mut sessions = SessionMap::new();
             for id in ["192.0.2.1", "host.example:21218", "123@other.example"] {
                 sessions.insert((id.into(), ConnType::DEFAULT_CONN), FlutterSession::default());
-                assert!(!context_conflicts(&sessions, id, "2:b"));
+                assert!(context_conflicts(&sessions, id, "2:acct-b"));
             }
         }
 

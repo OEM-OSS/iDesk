@@ -2920,6 +2920,7 @@ impl PasswordSource {
 struct ConnToken {
     peer_id: String,
     peer_scope: String,
+    peer_epoch: u64,
     #[serde(default)]
     password_revision: u64,
     password: Vec<u8>,
@@ -3042,11 +3043,36 @@ fn audit_endpoint_is_bound_to_original_account_and_server_generation() {
     }
 }
 
+#[cfg(all(test, feature = "flutter"))]
+#[test]
+fn stale_login_clears_credentials_and_cannot_issue_a_reconnect_token() {
+    let mut login = LoginConfigHandler::default();
+    login.id = "account-scope-test".to_owned();
+    login.peer_epoch = Config::peer_epoch();
+    login.password = vec![7; 32];
+    login.config.password = vec![8; 32];
+    login.config.options.insert("rdp_password".into(), "test-only".into());
+    login.shared_password = Some("pending".into());
+    let token = login.get_conn_token().unwrap();
+    login.peer_epoch = login.peer_epoch.wrapping_add(1);
+    assert!(login.get_conn_token().is_none());
+    assert!(login.retire_if_stale());
+    assert!(login.shared_password.is_none() && login.password.is_empty());
+    assert!(login.config.password.is_empty() && !login.config.options.contains_key("rdp_password"));
+    assert!(!login.retire_if_stale());
+    let mut old: ConnToken = serde_json::from_str(&token).unwrap();
+    old.peer_epoch = Config::peer_epoch().wrapping_add(1);
+    login.initialize(old.peer_id.clone(), ConnType::DEFAULT_CONN, None, false, None, None,
+        Some(serde_json::to_string(&old).unwrap()), "");
+    assert!(login.password.is_empty());
+}
+
 /// Login config handler for [`Client`].
 #[derive(Default)]
 pub struct LoginConfigHandler {
     id: String,
     peer_epoch: u64,
+    retired: bool,
     audit_owner: Option<AuditOwner>,
     // Unlike config, this follows the credential used by this login attempt.
     password_revision: u64,
@@ -3173,10 +3199,13 @@ impl LoginConfigHandler {
             }
         }
 
-        self.peer_epoch = Config::server_epoch();
+        let epoch = Config::peer_epoch();
+        let changed = self.retired || self.peer_epoch != epoch;
+        self.peer_epoch = epoch;
+        self.retired = false;
         self.audit_owner = AuditOwner::current();
         let config = PeerConfig::load(&id);
-        if self.id != id || self.config.scope != config.scope
+        if changed || self.id != id || self.config.scope != config.scope
             || self.password_revision != config.password_revision
         {
             self.password.clear();
@@ -3198,6 +3227,7 @@ impl LoginConfigHandler {
         let mut sid = 0;
         if let Some(token) = conn_token.filter(|token| {
             token.peer_id == self.id && token.peer_scope == self.config.scope.as_str()
+                && token.peer_epoch == self.peer_epoch
                 && token.password_revision == self.password_revision
         }) {
             sid = token.session_id;
@@ -3282,8 +3312,31 @@ impl LoginConfigHandler {
         }
     }
 
-    fn owns_current_server(&self) -> bool {
-        self.config.scope.as_str() == Config::peer_scope()
+    pub(crate) fn owns_current_server(&self) -> bool {
+        !self.retired && self.peer_epoch == Config::peer_epoch()
+            && self.config.scope.as_str() == Config::peer_scope()
+            && self.peer_epoch == Config::peer_epoch()
+    }
+
+    #[cfg(feature = "flutter")]
+    pub(crate) fn retire_if_stale(&mut self) -> bool {
+        if self.retired || self.owns_current_server() {
+            return false;
+        }
+        self.retired = true;
+        self.password.clear();
+        self.shared_password = None;
+        self.password_source = Default::default();
+        self.audit_owner = None;
+        self.switch_uuid = None;
+        self.remember = false;
+        self.save_ab_password_to_recent = false;
+        self.hash = Hash::default();
+        self.session_id = 0;
+        let scope = self.config.scope.clone();
+        self.config = PeerConfig::default();
+        self.config.scope = scope;
+        true
     }
 
     fn session_owner(&self) -> Option<&AuditOwner> {
@@ -3310,6 +3363,9 @@ impl LoginConfigHandler {
     /// Reload the settings for the original peer even if the global server changed.
     pub fn load_config(&self) -> PeerConfig {
         debug_assert!(self.id.len() > 0);
+        if self.retired {
+            return self.config.clone();
+        }
         PeerConfig::load_in(&self.id, &self.config.scope)
     }
 
@@ -3333,6 +3389,9 @@ impl LoginConfigHandler {
     ///
     /// * `config` - [`PeerConfig`] to save.
     pub fn save_config(&mut self, config: PeerConfig) {
+        if self.retired || config.scope != self.config.scope {
+            return;
+        }
         config.store(&self.id);
         self.config = config;
     }
@@ -3938,6 +3997,9 @@ impl LoginConfigHandler {
     /// * `username` - The name of the peer.
     /// * `pi` - The peer info.
     pub fn handle_peer_info(&mut self, pi: &PeerInfo) {
+        if !self.owns_current_server() {
+            return;
+        }
         if !pi.version.is_empty() {
             self.version = hbb_common::get_version_number(&pi.version);
         }
@@ -4245,12 +4307,13 @@ impl LoginConfigHandler {
     }
 
     pub fn get_conn_token(&self) -> Option<String> {
-        if self.password.is_empty() {
+        if !self.owns_current_server() || self.password.is_empty() {
             return None;
         }
         serde_json::to_string(&ConnToken {
             peer_id: self.id.clone(),
             peer_scope: self.config.scope.as_str().to_owned(),
+            peer_epoch: self.peer_epoch,
             password_revision: self.password_revision,
             password: self.password.clone(),
             password_source: self.password_source.clone(),
@@ -4952,6 +5015,9 @@ pub async fn handle_hash(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> bool {
+    if !lc.read().unwrap().owns_current_server() {
+        return false;
+    }
     lc.write().unwrap().hash = hash.clone();
     // Take care of password application order
 
@@ -5045,7 +5111,13 @@ pub async fn handle_hash(
         }
     }
 
-    lc.write().unwrap().password = password.clone();
+    {
+        let mut login = lc.write().unwrap();
+        if !login.owns_current_server() {
+            return false;
+        }
+        login.password = password.clone();
+    }
 
     let request_approval = lc.read().unwrap().skips_saved_password();
 
@@ -5158,11 +5230,17 @@ async fn send_login(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
-    let msg_out = lc
-        .read()
-        .unwrap()
-        .create_login_msg(os_username, os_password, password);
+    let msg_out = {
+        let login = lc.read().unwrap();
+        if !login.owns_current_server() {
+            bail!("Server settings changed. Please reconnect.");
+        }
+        login.create_login_msg(os_username, os_password, password)
+    };
     let msg_out = trust.login(msg_out).await?;
+    if !lc.read().unwrap().owns_current_server() {
+        bail!("Server settings changed. Please reconnect.");
+    }
     peer.send(&msg_out).await
 }
 
@@ -5185,6 +5263,9 @@ pub async fn handle_login_from_ui(
     trust: &mut crate::trusted_devices::client::Session,
     peer: &mut Stream,
 ) -> ResultType<()> {
+    if !lc.read().unwrap().owns_current_server() {
+        bail!("Server settings changed. Please reconnect.");
+    }
     lc.write().unwrap().refresh_password_revision();
     let mut hash_password = if password.is_empty() {
         let mut password2 = lc.read().unwrap().password.clone();
@@ -5215,7 +5296,13 @@ pub async fn handle_login_from_ui(
             .unwrap_or_default();
         res
     };
-    lc.write().unwrap().password = hash_password.clone();
+    {
+        let mut login = lc.write().unwrap();
+        if !login.owns_current_server() {
+            bail!("Server settings changed. Please reconnect.");
+        }
+        login.password = hash_password.clone();
+    }
     let mut hasher2 = Sha256::new();
     hasher2.update(&hash_password[..]);
     hasher2.update(&lc.read().unwrap().hash.challenge);

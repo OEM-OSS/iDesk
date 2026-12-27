@@ -1566,11 +1566,19 @@ pub fn main_set_peer_alias(id: String, alias: String, peer_scope: String) -> boo
 }
 
 pub fn main_get_new_stored_peers() -> String {
+    let context = crate::ui_interface::peer_context();
+    let Some(scope) = checked_peer_scope(&context) else {
+        return String::new();
+    };
     let peers: Vec<String> = config::NEW_STORED_PEER_CONFIG
         .lock()
         .unwrap()
         .drain()
+        .filter_map(|(owner, id)| (owner == scope.as_str()).then_some(id))
         .collect();
+    if checked_peer_scope(&context).is_none() {
+        return String::new();
+    }
     serde_json::to_string(&peers).unwrap_or_default()
 }
 

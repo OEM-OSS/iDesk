@@ -145,6 +145,12 @@ class _Binding extends Fake implements IDeskImpl {
   }
 
   @override
+  Future<void> mainLoadRecentPeers({dynamic hint}) async {}
+
+  @override
+  Future<void> mainLoadFavPeers({dynamic hint}) async {}
+
+  @override
   Future<String> mainLoadAb({dynamic hint}) async => cache;
 
   @override
@@ -157,6 +163,12 @@ class _Binding extends Fake implements IDeskImpl {
   Future<void> mainSetLocalOption(
       {required String key, required String value, dynamic hint}) async {
     if (key == 'access_token') token = value;
+    if (key == 'account-logout' && token == value) {
+      token = '';
+      scope = '2:server';
+      await mainClearAb();
+      await mainClearGroup();
+    }
   }
 
   @override
@@ -695,11 +707,29 @@ void main() {
     await Future<void>.delayed(Duration.zero);
     expect(loader.generation, greaterThan(generation));
     expect(invalidated, isTrue);
-    expect(loader.peers.map((p) => p.id), ['789']);
+    expect(loader.peers, isEmpty);
     expect(queries, isEmpty);
   });
 
-  for (final status in [400, 401]) {
+  test('a same-server logout also clears recent, favorite and group views', () async {
+    await refresh();
+    gFFI.recentPeersModel.peers = [Peer.fromJson({'id': '123'})];
+    gFFI.favoritePeersModel.peers = [Peer.fromJson({'id': '456'})];
+    gFFI.groupModel.searchAccessibleItemNameText.value = 'private';
+    await gFFI.userModel.reset();
+    binding
+      ..token = 'second'
+      ..scope = '3:acct-other';
+    gFFI.userModel.onPeerContextChanged();
+    expect(gFFI.abModel.addressbooks, isEmpty);
+    expect(gFFI.recentPeersModel.peers, isEmpty);
+    expect(gFFI.favoritePeersModel.peers, isEmpty);
+    expect(gFFI.groupModel.searchAccessibleItemNameText.value, isEmpty);
+    await binding.mainSetLocalOption(key: 'account-logout', value: 'first');
+    expect(binding.token, 'second');
+  });
+
+  for (final status in [400, 401, 403]) {
     test('currentUser $status clears account lists and both caches', () async {
       await refresh();
       expect(gFFI.abModel.addressbooks, isNotEmpty);

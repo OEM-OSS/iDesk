@@ -2287,7 +2287,7 @@ String? recentConnectionId(String value, String application) {
 bool shortcutMatchesScope(String expected, String current) {
   final split = current.indexOf(':');
   return split > 0 &&
-      RegExp(r'^[0-9a-f]{64}$').hasMatch(expected) &&
+      RegExp(r'^(?:acct-)?[0-9a-f]{64}$').hasMatch(expected) &&
       current.substring(split + 1) == expected;
 }
 

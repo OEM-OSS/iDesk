@@ -255,25 +255,51 @@ pub fn get_builtin_option(key: &str) -> String {
 pub fn set_local_option(key: String, value: String) {
     match key.as_str() {
         "account-session" | "account-profile" => {
-            if let Ok((scope, token, user)) = serde_json::from_str::<(String, String, String)>(&value)
-            {
+            let before = Config::peer_epoch();
+            let payload = match serde_json::from_str::<(String, String, String, String)>(&value) {
+                Ok((scope, token, user, context)) => {
+                    if checked_peer_scope(&context).is_none() {
+                        return;
+                    }
+                    Some((scope, token, user))
+                }
+                // The legacy desktop login and a token-bound profile refresh use three fields.
+                Err(_) => serde_json::from_str::<(String, String, String)>(&value).ok(),
+            };
+            if let Some((scope, token, user)) = payload {
                 if scope == account_scope() {
                     if key == "account-profile" {
                         LocalConfig::update_account_user(&scope, &token, user);
                     } else {
-                        LocalConfig::save_account(scope, token, user);
+                        #[cfg(feature = "flutter")]
+                        crate::hbbs_http::account::OidcSession::auth_cancel();
+                        LocalConfig::save_account_at(scope, token, user, before);
                     }
+                }
+            }
+            notify_login_change(before);
+            return;
+        }
+        "account-logout" | "access_token" => {
+            let before = Config::peer_epoch();
+            let removed = if key == "account-logout" {
+                LocalConfig::sign_out(&value)
+            } else if value.is_empty() {
+                LocalConfig::clear_other_account("")
+            } else {
+                None
+            };
+            if let Some((issuer, token)) = removed {
+                #[cfg(feature = "flutter")]
+                crate::hbbs_http::account::OidcSession::auth_cancel();
+                notify_login_change(before);
+                if key == "account-logout" {
+                    revoke_login(issuer, token, false);
                 }
             }
             return;
         }
-        "access_token" => {
-            if value.is_empty() {
-                let _ = LocalConfig::clear_other_account("");
-            }
-            return;
-        }
-        "account-scope" | "user_info" => return,
+        "account-scope" | "account-server" | "user_info" => return,
         _ => {}
     }
     #[cfg(windows)]
@@ -1217,7 +1243,7 @@ pub(crate) fn checked_peer_scope(context: &str) -> Option<config::PeerScope> {
 }
 
 fn peer_snapshot() -> Option<(String, config::PeerScope)> {
-    let epoch = Config::server_epoch();
+    let epoch = Config::peer_epoch();
     let scope = config::PeerScope::current();
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     if scope.as_str() != Config::peer_scope_for(&OPTIONS.lock().unwrap())
@@ -1225,7 +1251,7 @@ fn peer_snapshot() -> Option<(String, config::PeerScope)> {
     {
         return None;
     }
-    if epoch != Config::server_epoch() {
+    if epoch != Config::peer_epoch() {
         return None;
     }
     Some((format!("{epoch}:{}", scope.as_str()), scope))
@@ -1248,29 +1274,52 @@ pub(crate) fn reconcile_account() {
     reconcile_account_inner(false);
 }
 
+// Never call this while holding a login, OIDC, IPC or local settings lock.
+pub(crate) fn notify_login_change(before: u64) {
+    if before == Config::peer_epoch() {
+        return;
+    }
+    #[cfg(feature = "flutter")]
+    {
+        crate::flutter::sessions::retire_old_accounts();
+        let _ = crate::flutter::push_global_event(
+            crate::flutter::APP_TYPE_MAIN,
+            r#"{"name":"peer_scope_changed"}"#.to_owned(),
+        );
+    }
+}
+
 fn reconcile_account_inner(wait_for_logout: bool) {
+    let before = Config::peer_epoch();
+    let removed = LocalConfig::clear_other_account(&account_scope());
     #[cfg(feature = "flutter")]
     {
         use std::sync::atomic::{AtomicU64, Ordering};
         static NOTIFIED: AtomicU64 = AtomicU64::new(0);
         let epoch = Config::server_epoch();
-        if NOTIFIED.swap(epoch, Ordering::AcqRel) != epoch {
+        if NOTIFIED.swap(epoch, Ordering::AcqRel) != epoch && removed.is_none() {
             let _ = crate::flutter::push_global_event(
                 crate::flutter::APP_TYPE_MAIN,
                 r#"{"name":"peer_scope_changed"}"#.to_owned(),
             );
         }
     }
-    let Some((issuer, token)) = LocalConfig::clear_other_account(&account_scope()) else {
+    let Some((issuer, token)) = removed else {
         return;
     };
+    notify_login_change(before);
     #[cfg(feature = "flutter")]
     {
+        crate::hbbs_http::account::OidcSession::auth_cancel();
         let _ = crate::flutter::push_global_event(
             crate::flutter::APP_TYPE_MAIN,
             r#"{"name":"account_invalidated"}"#.to_owned(),
         );
     }
+    revoke_login(issuer, token, wait_for_logout);
+}
+
+fn revoke_login(issuer: String, token: String, wait_for_logout: bool) {
     if token.is_empty() {
         return;
     }

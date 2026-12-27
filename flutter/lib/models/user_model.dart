@@ -12,9 +12,32 @@ import '../utils/http_service.dart' as http;
 import 'model.dart';
 import 'platform_model.dart';
 
-bool refreshingUser = false;
-
 class UserModel {
+  int _loginRevision = 0;
+  String? _refreshToken;
+  String? _viewContext;
+
+  String get _context => isWeb ? 'web' : bind.mainGetLocalOption(key: 'peer-scope');
+
+  // Native events and the login response can arrive in either order. Apply
+  // each new profile exactly once and invalidate list requests synchronously.
+  void onPeerContextChanged() {
+    if (isWeb || _viewContext == _context) return;
+    _viewContext = _context;
+    parent.target?.peerTabModel.resetPeerView();
+    gFFI.recentPeersModel.clearServerPeers();
+    gFFI.favoritePeersModel.clearServerPeers();
+    if (!gFFI.abModel.ownsSession) {
+      unawaited(gFFI.abModel.reset(clearDisk: false));
+    }
+    if (!gFFI.groupModel.ownsSession) {
+      unawaited(gFFI.groupModel.reset(clearDisk: false));
+    }
+    gFFI.abModel.reloadRecentPeers();
+    unawaited(bind.mainLoadRecentPeers());
+    unawaited(bind.mainLoadFavPeers());
+  }
+
   final RxString userName = ''.obs;
   final RxString displayName = ''.obs;
   final RxString avatar = ''.obs;
@@ -62,17 +85,18 @@ class UserModel {
       await updateOtherModels();
       return;
     }
+    onPeerContextChanged();
     _updateLocalUserInfo();
     final url = await bind.mainGetApiServer();
     final body = {
       'id': await bind.mainGetMyId(),
       'uuid': await bind.mainGetUuid()
     };
-    if (refreshingUser || token != bind.mainGetLocalOption(key: 'access_token')) {
+    if (_refreshToken == token || token != bind.mainGetLocalOption(key: 'access_token')) {
       return;
     }
     try {
-      refreshingUser = true;
+      _refreshToken = token;
       final http.Response response;
       try {
         response = await http.post(Uri.parse('$url/api/currentUser'),
@@ -88,7 +112,7 @@ class UserModel {
       }
       if (token != bind.mainGetLocalOption(key: 'access_token')) return;
       final status = response.statusCode;
-      if (status == 401 || status == 400) {
+      if (status == 401 || status == 400 || status == 403) {
         // Both responses invalidate this login. Retire account data before
         // the finally block attempts to refresh the other models.
         await reset(resetOther: true);
@@ -105,9 +129,16 @@ class UserModel {
       }
 
       final user = UserPayload.fromJson(data);
-      _parseAndUpdateUser(user, refreshToken: token);
+      if (!isWeb) {
+        await bind.mainSetLocalOption(
+            key: 'account-profile',
+            value: jsonEncode([accountScope, token, jsonEncode(user)]));
+      }
+      if (token != bind.mainGetLocalOption(key: 'access_token')) return;
+      _parseAndUpdateUser(user);
     } catch (e) {
-      debugPrint('Failed to refreshCurrentUser: $e');
+      if (token != bind.mainGetLocalOption(key: 'access_token')) return;
+      debugPrint('Failed to refresh current user');
       // Surface failures in the address book / group tabs, which offer a
       // retry. Anything not flagged above -- transport errors, non-JSON or
       // unexpected-schema bodies (e.g. a filter's block page) -- keeps the
@@ -116,8 +147,10 @@ class UserModel {
         networkError.value = e.toString();
       }
     } finally {
-      refreshingUser = false;
-      await updateOtherModels();
+      if (_refreshToken == token) _refreshToken = null;
+      if (token == bind.mainGetLocalOption(key: 'access_token')) {
+        await updateOtherModels();
+      }
     }
   }
 
@@ -129,7 +162,7 @@ class UserModel {
     try {
       return json.decode(userInfo);
     } catch (e) {
-      debugPrint('Failed to get local user info "$userInfo": $e');
+      debugPrint('Could not decode local account profile');
     }
     return null;
   }
@@ -143,13 +176,28 @@ class UserModel {
     }
   }
 
-  Future<void> reset({bool resetOther = false}) async {
-    await bind.mainSetLocalOption(key: 'access_token', value: '');
-    await bind.mainSetLocalOption(key: 'user_info', value: '');
-    await clearLocalModels(resetOther: resetOther);
+  Future<void> reset({bool resetOther = true}) async {
+    _loginRevision++;
+    final token = bind.mainGetLocalOption(key: 'access_token');
+    final clear = clearLocalModels(resetOther: resetOther, clearDisk: isWeb);
+    if (isWeb) {
+      await bind.mainSetLocalOption(key: 'access_token', value: '');
+      await bind.mainSetLocalOption(key: 'user_info', value: '');
+      await bind.mainSetLocalOption(key: 'verifier', value: '');
+    } else if (token.isNotEmpty) {
+      // The Rust side compares the captured token, removes both caches, then
+      // revokes only that issuer in a worker with a two second timeout.
+      await bind.mainSetLocalOption(key: 'account-logout', value: token);
+    }
+    await clear;
+    onPeerContextChanged();
   }
 
   Future<void> clearLocalModels({bool resetOther = true, bool clearDisk = true}) async {
+    _refreshToken = null;
+    parent.target?.peerTabModel.resetPeerView();
+    gFFI.recentPeersModel.clearServerPeers();
+    gFFI.favoritePeersModel.clearServerPeers();
     userName.value = '';
     displayName.value = '';
     avatar.value = '';
@@ -164,7 +212,8 @@ class UserModel {
     }
   }
 
-  _parseAndUpdateUser(UserPayload user, {String? refreshToken}) {
+  void _parseAndUpdateUser(UserPayload user) {
+    onPeerContextChanged();
     parent.target?.peerTabModel.refreshPeerContext();
     userName.value = user.name;
     displayName.value = user.displayName;
@@ -174,10 +223,6 @@ class UserModel {
       bind.mainSetLocalOption(key: 'user_info', value: jsonEncode(user));
       // ugly here, tmp solution
       bind.mainSetLocalOption(key: 'verifier', value: user.verifier ?? '');
-    } else if (refreshToken != null) {
-      bind.mainSetLocalOption(
-          key: 'account-profile',
-          value: jsonEncode([accountScope, refreshToken, jsonEncode(user)]));
     }
   }
 
@@ -190,10 +235,15 @@ class UserModel {
   }
 
   Future<void> logOut({String? apiServer}) async {
+    if (!isWeb) {
+      await reset();
+      return;
+    }
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
+    final authHeaders = getHttpHeaders();
+    await reset();
     try {
       final url = apiServer ?? await bind.mainGetApiServer();
-      final authHeaders = getHttpHeaders();
       authHeaders['Content-Type'] = "application/json";
       await http
           .post(Uri.parse('$url/api/logout'),
@@ -204,15 +254,16 @@ class UserModel {
               headers: authHeaders)
           .timeout(Duration(seconds: 2));
     } catch (e) {
-      debugPrint("request /api/logout failed: err=$e");
+      debugPrint("Could not confirm remote logout");
     } finally {
-      await reset(resetOther: true);
       gFFI.dialogManager.dismissByTag(tag);
     }
   }
 
   /// throw [RequestException]
   Future<LoginResponse> login(LoginRequest loginRequest, String scope) async {
+    final revision = ++_loginRevision;
+    final context = _context;
     final url = await bind.mainGetApiServer();
     if (!isWeb && (scope.isEmpty || scope != accountScope)) {
       throw RequestException(0, 'Invalid server configuration');
@@ -238,7 +289,7 @@ class UserModel {
       throw RequestException(0, body['error']);
     }
 
-    if (scope != accountScope) {
+    if (scope != accountScope || revision != _loginRevision || context != _context) {
       throw RequestException(0, 'Invalid server configuration');
     }
     final response = LoginResponse.fromJson(body);
@@ -250,8 +301,8 @@ class UserModel {
         await bind.mainSetLocalOption(key: 'user_info', value: user);
       } else {
         await bind.mainSetLocalOption(
-            key: 'account-session', value: jsonEncode([scope, token, user]));
-        if (scope != accountScope ||
+            key: 'account-session', value: jsonEncode([scope, token, user, context]));
+        if (scope != accountScope || revision != _loginRevision ||
             bind.mainGetLocalOption(key: 'access_token') != token) {
           throw RequestException(0, 'Invalid server configuration');
         }
@@ -277,6 +328,7 @@ class UserModel {
       throw RequestException(0, 'Invalid server configuration');
     }
     if (isLogInDone && loginResponse.user != null) {
+      _loginRevision++;
       _parseAndUpdateUser(loginResponse.user!);
     }
 

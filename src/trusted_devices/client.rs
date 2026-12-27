@@ -52,9 +52,14 @@ impl Session {
         secured: bool,
         key: Option<&[u8]>,
     ) -> ResultType<Self> {
+        if !login.owns_current_server() {
+            return Ok(Self::default());
+        }
         if crate::common::is_direct_ip_access(login.get_id()) {
+            let mut credentials = Credentials::direct_ip(login.get_id());
+            credentials.scope = login.scope.clone();
             return Ok(Self {
-                credentials: Some(Credentials::direct_ip(login.get_id())),
+                credentials: Some(credentials),
                 ..Default::default()
             });
         }
@@ -66,9 +71,9 @@ impl Session {
         } else {
             // The handshake may have finished after a server switch. Do not
             // store a grant under a different issuer's server list.
-            let epoch = Config::server_epoch();
+            let epoch = Config::peer_epoch();
             let servers = Config::get_rendezvous_servers();
-            if login.scope != PeerScope::current() || epoch != Config::server_epoch() {
+            if login.scope != PeerScope::current() || epoch != Config::peer_epoch() {
                 return Ok(Self::default());
             }
             servers

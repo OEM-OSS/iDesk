@@ -1429,6 +1429,7 @@ checkConnectStatus();
 
 function set_local_user_info(user, scope, token) {
     var user_info = {name: user.name};
+    if (user.account_uid) user_info.account_uid = user.account_uid;
     if (user.display_name) {
         user_info.display_name = user.display_name;
     }

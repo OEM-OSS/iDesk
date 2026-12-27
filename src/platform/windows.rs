@@ -2484,10 +2484,11 @@ fn shortcut_target(id: &str, scope: &str) -> ResultType<(String, String)> {
         bail!("Invalid peer id for shortcut");
     }
     let name = id.replace(':', "_");
-    if !config::PeerScope::is_server_id(id) {
+    if !scope.starts_with("acct-") && !config::PeerScope::is_server_id(id) {
         return Ok((format!("iDesk - {name}"), format!("--connect {id}")));
     }
-    if scope.len() != 64 || !scope.bytes().all(|c| c.is_ascii_hexdigit()) {
+    let digest = scope.strip_prefix("acct-").unwrap_or(scope);
+    if digest.len() != 64 || !digest.bytes().all(|c| c.is_ascii_hexdigit()) {
         bail!("Invalid shortcut server scope");
     }
     Ok((
@@ -2507,6 +2508,11 @@ fn shortcut_target_is_scoped_and_branded() {
     assert_ne!(args, other_args);
     assert_eq!(args, format!("--connect-scoped 123456 {a}"));
     assert!(shortcut_target("123456", "").is_err());
+    assert!(shortcut_target("123456", "acct-").is_err());
+    assert_eq!(
+        shortcut_target("192.0.2.1", &format!("acct-{a}")).unwrap().1,
+        format!("--connect-scoped 192.0.2.1 acct-{a}")
+    );
     assert!(shortcut_target("--password", &a).is_err());
     assert!(shortcut_target("123456@host?key=data", &a).is_err());
     assert_eq!(shortcut_target("192.0.2.1", &a).unwrap().1, "--connect 192.0.2.1");

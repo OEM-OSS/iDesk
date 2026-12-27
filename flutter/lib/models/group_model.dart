@@ -371,6 +371,7 @@ class GroupModel {
 
   Future<void> reset({bool clearDisk = true}) async {
     _sessionRevision++;
+    _cacheLoadOnceFlag = false;
     _owner = null;
     _statusCode = 200;
     groupLoading.value = false;
@@ -380,6 +381,9 @@ class GroupModel {
     users.clear();
     peers.clear();
     selectedAccessibleItemName.value = '';
+    searchAccessibleItemNameText.value = '';
+    isSelectedDeviceGroup.value = false;
+    peersModel.clearServerPeers();
     _callbackPeerUpdate();
     if (clearDisk) await bind.mainClearGroup();
   }

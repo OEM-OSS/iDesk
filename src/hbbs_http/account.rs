@@ -88,6 +88,8 @@ pub enum UserStatus {
 pub struct UserPayload {
     pub name: String,
     #[serde(default)]
+    pub account_uid: Option<String>,
+    #[serde(default)]
     pub display_name: Option<String>,
     #[serde(default)]
     pub avatar: Option<String>,
@@ -229,6 +231,8 @@ impl OidcSession {
     }
 
     fn cancel_auth_attempt(&mut self) {
+        self.auth_body = None;
+        self.code_url = None;
         self.auth_attempt = self.auth_attempt.wrapping_add(1);
     }
 
@@ -314,21 +318,26 @@ impl OidcSession {
                         session.set_state(WAITING_ACCOUNT_AUTH, "Server changed".to_owned());
                         return;
                     }
+                    let before = hbb_common::config::Config::peer_epoch();
                     if auth_body.r#type == "access_token" && remember_me {
-                        LocalConfig::save_account(
+                        LocalConfig::save_account_at(
                             scope,
                             auth_body.access_token.clone(),
                             serde_json::json!({
                                 "name": auth_body.user.name,
+                                "account_uid": auth_body.user.account_uid,
                                 "display_name": auth_body.user.display_name,
                                 "avatar": auth_body.user.avatar,
                                 "status": auth_body.user.status
                             })
                             .to_string(),
+                            before,
                         );
                     }
                     session.set_state(LOGIN_ACCOUNT_AUTH, "".to_owned());
                     session.auth_body = Some(auth_body);
+                    drop(session);
+                    crate::ui_interface::notify_login_change(before);
                     return;
                 }
                 Ok(HbbHttpResponse::<_>::Error(err)) => {

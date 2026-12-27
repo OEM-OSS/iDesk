@@ -152,6 +152,7 @@ class AbModel {
   Future<void> reset({bool clearDisk = true}) async {
     print("reset ab model");
     _sessionRevision++;
+    _cacheLoadOnceFlag = false;
     _pendingForget.clear();
     reloadRecentPeers();
     _pulling = false;
