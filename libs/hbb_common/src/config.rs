@@ -122,7 +122,7 @@ pub const RENDEZVOUS_SERVERS: &[&str] =
     &[non_empty_or(option_env!("RENDEZVOUS_SERVER"), "idesk.snoss.cc")];
 pub const RS_PUB_KEY: &str = non_empty_or(
     option_env!("RS_PUB_KEY"),
-    "xU5sTFa1iw5LZ+X2uRvqRGIMsQQxhMFLG8iV4nofhVM=",
+    "xthHY3NdLu56iEJTwhLC5BBbUJmNX+3ZO7JIftOYUMk=",
 );
 pub const API_SERVER: &str = non_empty_or(option_env!("API_SERVER"), "https://idesk.snoss.cc");
 
