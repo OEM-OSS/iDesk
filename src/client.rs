@@ -68,7 +68,7 @@ use hbb_common::{
         time::{interval, Duration, Instant},
     },
     webrtc::WebRTCStream,
-    websocket::{check_ws, is_ws_endpoint},
+    websocket::{check_ws_relay, is_ws_endpoint},
     AddrMangle, ResultType, Stream,
 };
 use base::{
@@ -437,6 +437,7 @@ impl Client {
         (i32, String),
         bool,
     )> {
+        let relay_attempts = crate::relay_routing::Attempts::new();
         if config::is_incoming_only() && !is_switch_sides_back(conn_type, &interface).await {
             bail!("Incoming only mode");
         }
@@ -564,7 +565,6 @@ impl Client {
             None
         };
         let has_webrtc_offerer = webrtc_offerer.is_some();
-        let relay_attempts = crate::relay_routing::Attempts::new();
         let fut = Self::_start_inner(
             peer.to_owned(),
             key.to_owned(),
@@ -1169,14 +1169,17 @@ impl Client {
                         let pinned = crate::relay_routing::manual(&rendezvous_server);
                         let pinned_ok = pinned.is_empty() || check_port(&pinned, RELAY_PORT)
                             .eq_ignore_ascii_case(&check_port(&relay_server_rr, RELAY_PORT));
-                        let smart = pinned_ok && !rr.relay_uid.is_empty()
-                            && crate::common::check_relay_uuid(&rr.uuid).is_ok()
+                        let reservation = if pinned_ok && crate::common::check_relay_uuid(&rr.uuid).is_ok() {
+                            relay_attempts.reserve(&rr.relay_uid)
+                        } else {
+                            None
+                        };
+                        let allow_relay = reservation.is_some();
+                        let smart = allow_relay && !rr.relay_uid.is_empty()
                             && crate::relay_routing::approved(
                                 &rendezvous_server, &relay_server_rr, Some(&rr.relay_uid),
-                            ) && relay_attempts.claim(&rr.relay_uid);
-                        let allow_relay = pinned_ok && relay_attempts.remaining() > 0
-                            && (smart || rr.relay_uid.is_empty()
-                                || !relay_attempts.excluded().contains(&rr.relay_uid));
+                            ) && relay_attempts.can_retry(&rendezvous_server);
+                        let budget = relay_attempts.remaining();
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
@@ -1188,10 +1191,10 @@ impl Client {
                         );
                         connect_futures.push(
                             async move {
-                                if !allow_relay {
+                                if !allow_relay || budget == 0 {
                                     bail!("Relay unavailable or already attempted");
                                 }
-                                let conn = fut.await?;
+                                let conn = timeout(budget, fut).await??;
                                 Ok((
                                     conn,
                                     None,
@@ -1251,8 +1254,16 @@ impl Client {
                         // in scope and closes the offerer on any such exit (loss, error, cancellation).
                         feedback = rr.feedback;
                         let (mut conn, kcp, mut typ, mut direct) = match race_result {
-                            Ok(result) if result.2 != "Relay" && result.2 != "WebSocket" => result,
+                            Ok(result) if result.2 != "Relay" && result.2 != "WebSocket" => {
+                                // A winning WebRTC path may still fail identity verification.
+                                // Release the speculative dial before a new UUID is requested.
+                                drop(reservation);
+                                result
+                            }
                             relay => {
+                                if let Some(slot) = reservation {
+                                    slot.commit();
+                                }
                                 drop(webrtc_guard.take());
                                 let (stream, pk) = Self::request_relay(
                                     &peer, relay_server_rr, &rendezvous_server, &signed_id_pk,
@@ -1903,20 +1914,24 @@ impl Client {
                     let legacy = reply.uuid.is_empty() && reply.relay_server.is_empty()
                         && reply.relay_uid.is_empty();
                     let smart = if legacy && !retry {
+                        if !attempts.claim("") {
+                            bail!("Relay already attempted");
+                        }
                         false
                     } else {
                         if reply.uuid != uuid || reply.relay_uid.is_empty()
-                            || (!retry && reply.relay_server != address)
+                            || (!retry && !check_port(&reply.relay_server, RELAY_PORT)
+                                .eq_ignore_ascii_case(&check_port(&address, RELAY_PORT)))
                             || (retry && !routing::approved(rendezvous_server, &reply.relay_server, Some(&reply.relay_uid)))
                         {
                             bail!("Invalid relay allocation");
                         }
                         address = reply.relay_server;
                         let eligible = routing::approved(rendezvous_server, &address, Some(&reply.relay_uid));
-                        if eligible && !attempts.claim(&reply.relay_uid) {
+                        if !attempts.claim(&reply.relay_uid) {
                             bail!("Relay already attempted");
                         }
-                        eligible
+                        eligible && attempts.can_retry(rendezvous_server)
                     };
                     if attempts.remaining() == 0 {
                         bail!("Connection context changed");
@@ -1927,6 +1942,7 @@ impl Client {
                     ).await;
                     (stream, smart)
                 };
+                let may_retry = may_retry && attempts.can_retry(rendezvous_server);
                 let mut waiting = true;
                 let result = match stream {
                     Ok(mut conn) => {
@@ -1939,7 +1955,7 @@ impl Client {
                     }
                     Err(e) => Err(e),
                 };
-                if result.is_ok() || !waiting || !may_retry || attempts.excluded().len() >= 3 {
+                if result.is_ok() || !waiting || !may_retry || !attempts.can_retry(rendezvous_server) {
                     return result;
                 }
                 retry = true;
@@ -1960,9 +1976,9 @@ impl Client {
         crate::common::check_relay_uuid(&uuid)?;
         // The proxy's address family does not constrain the relay target.
         let relay_server = check_port(relay_server, RELAY_PORT);
-        let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
+        let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws_relay(&relay_server));
         let mut conn = connect_tcp(
-            ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+            check_ws_relay(&ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy)),
             if smart { 4500 } else { CONNECT_TIMEOUT },
         )
         .await
@@ -5650,28 +5666,47 @@ lazy_static::lazy_static! {
 /// * `text` - The text of the message.
 #[inline]
 pub fn check_if_retry(msgtype: &str, title: &str, text: &str, retry_for_relay: bool) -> bool {
+    let lower = text.to_ascii_lowercase();
+    if [
+        "expired or denied", "please reconnect", "context changed", "verified remote device",
+        "invalid relay allocation", "does not match", "already attempted", "relay attempt expired",
+        "relay attempts exhausted", "relay candidates changed", "invalid relay uuid",
+    ].iter().any(|message| lower.contains(*message)) {
+        return false;
+    }
     msgtype == "error"
         && title == "Connection Error"
         && ((text.contains("10054") || text.contains("104")) && retry_for_relay
-            || (!text.to_lowercase().contains("offline")
-                && !text.to_lowercase().contains("not exist")
-                && (!text.to_lowercase().contains("handshake")
+            || (!lower.contains("offline")
+                && !lower.contains("not exist")
+                && (!lower.contains("handshake")
                     // https://github.com/snapview/tungstenite-rs/blob/e7e060a89a72cb08e31c25a6c7284dc1bd982e23/src/error.rs#L248
-                    || text
-                        .to_lowercase()
-                        .contains("connection reset without closing handshake") && use_ws())
-                && !text.to_lowercase().contains("failed")
-                && !text.to_lowercase().contains("resolve")
-                && !text.to_lowercase().contains("mismatch")
-                && !text.to_lowercase().contains("manually")
-                && !text.to_lowercase().contains("restricted")
-                && !text.to_lowercase().contains("incoming only")
-                && !text.to_lowercase().contains("not allowed")))
+                    || lower.contains("connection reset without closing handshake") && use_ws())
+                && !lower.contains("failed")
+                && !lower.contains("resolve")
+                && !lower.contains("mismatch")
+                && !lower.contains("manually")
+                && !lower.contains("restricted")
+                && !lower.contains("incoming only")
+                && !lower.contains("not allowed")))
 }
 
 #[cfg(test)]
 mod retry_tests {
     use super::check_if_retry;
+
+    #[test]
+    fn phase_three_terminal_errors_override_socket_retry_codes() {
+        for reason in [
+            "Expired or denied", "Please reconnect", "Connection context changed",
+            "Verified remote device", "Invalid relay allocation", "does not match",
+            "Relay already attempted", "Relay attempt expired", "Relay attempts exhausted",
+            "Relay candidates changed", "Invalid relay UUID",
+        ] {
+            assert!(!check_if_retry("error", "Connection Error", &format!("104: {reason}"), true));
+        }
+        assert!(check_if_retry("error", "Connection Error", "10054", true));
+    }
 
     #[test]
     fn incoming_only_error_is_not_retryable() {

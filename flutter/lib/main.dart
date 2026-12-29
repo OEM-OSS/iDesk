@@ -600,6 +600,14 @@ _registerEventHandler() {
         'account_invalidated', 'account_invalidated', (_) async {
       if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {
         await gFFI.userModel.clearLocalModels(clearDisk: false);
+        // On startup reconciliation can precede the first navigator overlay.
+        WidgetsBinding.instance.addPostFrameCallback((_) {
+          if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {
+            showToast(translate('service_fingerprint_changed'),
+                timeout: const Duration(seconds: 8));
+          }
+        });
+        WidgetsBinding.instance.ensureVisualUpdate();
       }
     });
   }

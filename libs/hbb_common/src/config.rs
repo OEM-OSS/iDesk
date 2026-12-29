@@ -4141,6 +4141,19 @@ mod tests {
     }
 
     #[test]
+    fn bundled_key_is_part_of_the_account_scope() {
+        let mut options = HashMap::from([
+            ("custom-rendezvous-server".to_owned(), RENDEZVOUS_SERVERS[0].to_owned()),
+            ("api-server".to_owned(), API_SERVER.to_owned()),
+        ]);
+        let original = Config::server_scope_for(&options);
+        options.insert("key".into(), RS_PUB_KEY.to_owned());
+        assert_eq!(original, Config::server_scope_for(&options));
+        options.insert("key".into(), format!("{RS_PUB_KEY}-changed"));
+        assert_ne!(original, Config::server_scope_for(&options));
+    }
+
+    #[test]
     fn profile_is_stable_for_an_identity_but_never_based_on_a_display_name() {
         let id = uuid::Uuid::new_v4().to_string();
         let a = test_profile("root", &id, "first");

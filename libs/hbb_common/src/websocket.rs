@@ -469,6 +469,15 @@ pub fn is_ws_endpoint(endpoint: &str) -> bool {
  * @return The converted WebSocket endpoint
  */
 pub fn check_ws(endpoint: &str) -> String {
+    check_ws_for(endpoint, false)
+}
+
+/// An explicitly selected relay may have the same TCP port as the ID or NAT service.
+pub fn check_ws_relay(endpoint: &str) -> String {
+    check_ws_for(endpoint, true)
+}
+
+fn check_ws_for(endpoint: &str, force_relay: bool) -> String {
     if !use_ws() {
         return endpoint.to_string();
     }
@@ -495,7 +504,9 @@ pub fn check_ws(endpoint: &str) -> String {
         .map(|(_, p)| p)
         .unwrap_or(RELAY_PORT);
 
-    let (relay, dst_port) = if endpoint_port == rendezvous_port {
+    let (relay, dst_port) = if force_relay {
+        (true, endpoint_port.saturating_add(2))
+    } else if endpoint_port == rendezvous_port {
         // rendezvous
         (false, endpoint_port + 2)
     } else if endpoint_port == rendezvous_port - 1 {
@@ -656,6 +667,8 @@ mod tests {
         assert_eq!(check_ws("127.0.0.1:21117"), "ws://127.0.0.1:21119");
         assert_eq!(check_ws("rustdesk.com:21115"), "ws://rustdesk.com/ws/id");
         assert_eq!(check_ws("rustdesk.com:21116"), "ws://rustdesk.com/ws/id");
+        assert_eq!(check_ws_relay("127.0.0.1:21115"), "ws://127.0.0.1:21117");
+        assert!(check_ws_relay("rustdesk.com:21116").ends_with("/ws/relay"));
         assert_eq!(
             check_ws("rustdesk.com:21117"),
             format!("{scheme}://rustdesk.com/ws/relay")

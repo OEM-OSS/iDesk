@@ -22,7 +22,7 @@ use hbb_common::{
     socket_client,
     sodiumoxide::crypto::{box_, sign},
     timeout, tokio,
-    websocket::{check_ws, is_ws_endpoint},
+    websocket::{check_ws_relay, is_ws_endpoint},
     ResultType, Stream,
 };
 use base::message_proto::*;
@@ -407,9 +407,9 @@ async fn create_relay_connection_(
 ) -> ResultType<()> {
     // The proxy's address family does not constrain the relay target.
     let relay_server = crate::check_port(relay_server, RELAY_PORT);
-    let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws(&relay_server));
+    let use_ws_proxy = Config::is_proxy() && is_ws_endpoint(&check_ws_relay(&relay_server));
     let mut stream = socket_client::connect_tcp(
-        socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy),
+        check_ws_relay(&socket_client::ipv4_to_ipv6(relay_server, ipv4 || use_ws_proxy)),
         CONNECT_TIMEOUT,
     )
     .await?;

@@ -401,6 +401,15 @@ mod test {
     }
 
     #[test]
+    fn changed_service_requires_verification_and_sign_in_again() {
+        let key = "service_fingerprint_changed";
+        let en = super::en::T[key];
+        let cn = super::cn::T[key];
+        assert!(en.contains("fingerprint") && en.contains("sign in again"));
+        assert!(cn.contains("指纹") && cn.contains("重新登录"));
+    }
+
+    #[test]
     fn test_translations_keep_the_placeholder_of_their_key() {
         use super::*;
 
