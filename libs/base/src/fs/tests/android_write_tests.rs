@@ -126,6 +126,100 @@ pub(super) async fn resume_checks_the_open_document(path: &str, output: &Path) {
     }
 }
 
+pub(super) async fn verify_staged_contents_before_publishing(path: &str, output: &Path) {
+    use hbb_common::sha2::{Digest, Sha256};
+    use std::io::Write;
+
+    let staging = output.with_extension("staging");
+    for download in [false, true] {
+        for case in ["verified", "legacy", "short-hash", "wrong-hash", "tampered", "write-only", "offset", "cancel"] {
+            std::fs::write(output, b"original").unwrap();
+            let mut job = document_receiver(&format!("{path}/verified/{case}"), download);
+            job.is_resume = true;
+            let mut offer = digest(0, 4);
+            offer.is_resume = true;
+            offer.content_sha256 = match case {
+                "legacy" => Vec::new(),
+                "short-hash" => vec![7; 31],
+                "wrong-hash" => Sha256::digest(b"abcd!").to_vec(),
+                _ => Sha256::digest(b"abcd").to_vec(),
+            }.into();
+            assert!(matches!(
+                job.document_digest(true, &offer).await.unwrap(),
+                DigestCheckResult::NeedConfirm(d) if d.transferred_size == 0 && d.content_sha256.is_empty()
+            ));
+            assert!(!job.is_resume);
+            if case == "offset" {
+                let mut request = FileTransferSendConfirmRequest { id: job.id(), ..Default::default() };
+                request.set_offset_blk(2);
+                assert!(!job.confirm(&request).await);
+                assert_eq!(job.job_error().as_deref(), Some(RESCAN));
+                assert!(job.write(block(0, b"cd")).await.is_err());
+            } else {
+                confirm_overwrite(&mut job, 0).await;
+                job.write(block(0, b"ab")).await.unwrap();
+                job.write(block(0, b"cd")).await.unwrap();
+                assert_eq!(std::fs::read(output).unwrap(), b"original");
+                if case == "cancel" {
+                    job.cancel_document().await.unwrap();
+                } else {
+                    if case == "tampered" {
+                        // Tokio has completed the first write before accepting the
+                        // second one. Change those bytes without changing the length.
+                        std::fs::File::options().write(true).open(&staging).unwrap()
+                            .write_all(b"xy").unwrap();
+                    }
+                    let result = if download {
+                        job.write(block(0, b"")).await
+                    } else {
+                        job.finish_upload_file().await
+                    };
+                    if matches!(case, "verified" | "legacy" | "short-hash") {
+                        result.unwrap();
+                    } else {
+                        assert_eq!(result.unwrap_err().to_string(), RESCAN, "{case}");
+                        assert!(job.finish_upload_file().await.is_err());
+                    }
+                }
+            }
+            let expected: &[u8] = if matches!(case, "verified" | "legacy" | "short-hash") {
+                b"abcd"
+            } else {
+                b"original"
+            };
+            assert_eq!(std::fs::read(output).unwrap(), expected, "{case}");
+            assert!(!staging.exists(), "{case}");
+        }
+    }
+}
+
+pub(super) async fn reject_changed_document_with_matching_metadata(path: &str, output: &Path) {
+    use filetime::{set_file_mtime, FileTime};
+    use hbb_common::sha2::{Digest, Sha256};
+
+    let stamp = FileTime::from_unix_time(12, 0);
+    std::fs::write(output, b"old contents").unwrap();
+    set_file_mtime(output, stamp).unwrap();
+    let mut sender = sending(&format!("{path}/notes.txt"), true);
+    let offer = match sender.poll_read_digest().await.unwrap() {
+        Some(offer) => offer,
+        None => {
+            assert!(sender.upload_check_pending());
+            sender.finish_upload_check().await.unwrap();
+            sender.poll_read_digest().await.unwrap().unwrap()
+        }
+    };
+    assert_eq!(offer.content_sha256.as_ref(), &Sha256::digest(b"old contents")[..]);
+    std::fs::write(output, b"new contents").unwrap();
+    set_file_mtime(output, stamp).unwrap();
+    let mut request = FileTransferSendConfirmRequest { id: sender.id(), ..Default::default() };
+    request.set_offset_blk(4);
+    // The second hash may be deferred until read(). No changed byte may escape.
+    sender.confirm(&request).await;
+    assert!(sender.read().await.is_err());
+    assert_eq!(sender.job_error().as_deref(), Some(RESCAN));
+}
+
 pub(super) fn open_source(output: &Path, request: &Value) -> ResultType<Value> {
     use std::{fs::File, io::Write, os::fd::IntoRawFd};
 

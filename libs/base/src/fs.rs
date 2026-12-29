@@ -22,7 +22,7 @@ use hbb_common::{
     bail,
     compress::{compress, decompress},
     config::Config,
-    get_version_number, ResultType, Stream,
+    get_version_number, ResultType,
 };
 
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
@@ -424,6 +424,8 @@ pub struct FileDigest {
     pub modified: u64,
     #[serde(default)]
     staging_id: Option<(u64, u64)>,
+    #[serde(default)]
+    content_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Default, Serialize, Debug)]
@@ -456,8 +458,6 @@ pub struct TransferJob {
     file_skipped: bool,
     file_is_waiting: bool,
     default_overwrite_strategy: Option<bool>,
-    #[serde(skip_serializing)]
-    digest: FileDigest,
     #[serde(skip)]
     download: Option<download::DownloadState>,
     #[serde(skip)]
@@ -473,6 +473,9 @@ pub struct TransferJob {
     upload_hashes: upload::SourceHashes,
     #[serde(skip)]
     hashed_handle: Option<i32>,
+    // Keep the live offer separate: computing it cannot authorize an old cursor.
+    #[serde(skip)]
+    offered_hash: Option<(i32, [u8; 32])>,
     #[serde(skip)]
     pending_upload_offset: Option<(i32, u64)>,
     #[serde(skip)]
@@ -767,12 +770,6 @@ impl TransferJob {
     }
 
     #[inline]
-    pub fn set_digest(&mut self, size: u64, modified: u64) {
-        self.digest.size = size;
-        self.digest.modified = modified;
-    }
-
-    #[inline]
     pub fn id(&self) -> i32 {
         self.id
     }
@@ -816,8 +813,8 @@ impl TransferJob {
         }
     }
 
-    pub fn modify_time(&mut self) {
-        if let Err(err) = self.finish_download() {
+    pub async fn modify_time(&mut self) {
+        if let Err(err) = self.finish_download().await {
             log::error!("Failed to finish file transfer {}: {}", self.id, err);
         }
     }
@@ -827,7 +824,7 @@ impl TransferJob {
         if self.is_document() {
             return self.finish_document().await;
         }
-        self.finish_download()
+        self.finish_download().await
     }
 
     pub fn remove_download_file(&mut self) {
@@ -959,18 +956,16 @@ impl TransferJob {
 
     /// Get current file's digest (last_modified, file_size) for overwrite detection.
     async fn get_current_digest(&self) -> ResultType<(u64, u64)> {
-        #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() {
-            let entry = self
-                .files
-                .get(self.file_num as usize)
-                .ok_or(anyhow!("Wrong file number"))?;
-            return Ok((entry.modified_time, entry.size));
-        }
         let meta = match self.data_stream.as_ref().ok_or(anyhow!("file is None"))? {
             DataStream::FileStream(file) => file.metadata().await?,
             DataStream::BufStream(_) => bail!("No digest for buf stream"),
         };
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() && !meta.is_file() {
+            // A pipe has no seekable content or usable stat size.
+            let entry = self.files.get(self.file_num as usize).ok_or_else(|| anyhow!(RESCAN))?;
+            return Ok((0, entry.size));
+        }
         let last_modified = meta
             .modified()?
             .duration_since(SystemTime::UNIX_EPOCH)
@@ -980,45 +975,60 @@ impl TransferJob {
     }
 
     async fn init_data_stream(&mut self, stream: &mut hbb_common::Stream) -> ResultType<()> {
-        if self.open_data_stream().await? {
-            return Ok(());
-        }
-        if self.upload_cursor.is_some()
-            && (!self.enable_overwrite_detection || self.file_confirmed())
-            && !self.prepare_upload_handle().await?
-        {
-            return Ok(());
-        }
-        if self.r#type == JobType::Generic
-            && self.enable_overwrite_detection
-            && !self.file_confirmed()
-            && !self.file_is_waiting()
-        {
-            self.send_current_digest(stream).await?;
-            self.set_file_is_waiting(true);
+        if let Some(digest) = self.poll_read_digest().await? {
+            let mut msg = Message::new();
+            let mut resp = FileResponse::new();
+            resp.set_digest(digest);
+            msg.set_file_response(resp);
+            stream.send(&msg).await?;
         }
         Ok(())
     }
 
-    /// Initialize data stream for CM (Connection Manager) scenario.
-    /// Returns digest info (last_modified, file_size) if overwrite detection is enabled,
-    /// so caller can send it via IPC instead of network stream.
-    /// Returns Ok(None) if job is done or already initialized.
-    pub async fn init_data_stream_for_cm(&mut self) -> ResultType<Option<(u64, u64)>> {
+    // Network and CM timers both poll without waiting for a whole-file hash.
+    // No caller may read the shared handle until its worker has rewound it.
+    pub async fn poll_read_digest(&mut self) -> ResultType<Option<FileTransferDigest>> {
         if self.open_data_stream().await? {
             return Ok(None);
         }
-        // For overwrite detection, return digest info instead of sending via stream
-        if self.r#type == JobType::Generic
-            && self.enable_overwrite_detection
-            && !self.file_confirmed()
-            && !self.file_is_waiting()
-        {
-            let digest = self.get_current_digest().await?;
-            self.set_file_is_waiting(true);
-            return Ok(Some(digest));
+        let detect = self.r#type == JobType::Generic && self.enable_overwrite_detection;
+        if (detect || self.upload_cursor.is_some()) && !self.prepare_upload_handle().await? {
+            return Ok(None);
         }
-        Ok(None)
+        if !detect || self.file_confirmed() || self.file_is_waiting() {
+            return Ok(None);
+        }
+        let (last_modified, file_size) = self.get_current_digest().await?;
+        let entry = self.files.get(self.file_num as usize).ok_or_else(|| anyhow!(RESCAN))?;
+        if (last_modified, file_size) != (entry.modified_time, entry.size) {
+            bail!(RESCAN);
+        }
+        let hash = self.current_source_hash();
+        let digest = FileTransferDigest {
+            id: self.id,
+            file_num: self.file_num,
+            last_modified,
+            file_size,
+            content_sha256: hash.map(|bytes| bytes.to_vec().into()).unwrap_or_default(),
+            is_resume: self.is_resume && hash.is_some()
+                && (self.upload_cursor.is_none() || self.can_resume_upload(self.file_num)),
+            ..Default::default()
+        };
+        self.set_file_is_waiting(true);
+        Ok(Some(digest))
+    }
+
+    // Existing unit fixtures wait for one complete offer rather than ticking
+    // the network or connection manager timer themselves.
+    #[cfg(test)]
+    async fn init_data_stream_for_cm(&mut self) -> ResultType<Option<(u64, u64)>> {
+        loop {
+            let digest = self.poll_read_digest().await?;
+            if !self.upload_check_pending() {
+                return Ok(digest.map(|d| (d.last_modified, d.file_size)));
+            }
+            self.finish_upload_check().await?;
+        }
     }
 
     pub async fn read(&mut self) -> ResultType<Option<FileTransferBlock>> {
@@ -1031,8 +1041,8 @@ impl TransferJob {
             }
         }
 
-        if self.upload_cursor.is_some() && self.hashed_handle != Some(self.file_num)
-            && self.data_stream.is_some()
+        if (self.upload_cursor.is_some() || self.pending_upload_offset.is_some())
+            && self.hashed_handle != Some(self.file_num) && self.data_stream.is_some()
         {
             if self.bind_upload_handle().await.is_err() {
                 self.resume_failed = true;
@@ -1132,31 +1142,6 @@ impl TransferJob {
         }))
     }
 
-    // Only for generic job and file stream
-    async fn send_current_digest(&mut self, stream: &mut Stream) -> ResultType<()> {
-        let (last_modified, file_size) = self.get_current_digest().await?;
-        let mut msg = Message::new();
-        let mut resp = FileResponse::new();
-        resp.set_digest(FileTransferDigest {
-            id: self.id,
-            file_num: self.file_num,
-            last_modified,
-            file_size,
-            is_resume: self.is_resume
-                && (self.upload_cursor.is_none() || self.can_resume_upload(self.file_num)),
-            ..Default::default()
-        });
-        msg.set_file_response(resp);
-        stream.send(&msg).await?;
-        log::info!(
-            "id: {}, file_num: {}, digest message is sent. waiting for confirm. msg: {:?}",
-            self.id,
-            self.file_num,
-            msg
-        );
-        Ok(())
-    }
-
     pub fn set_overwrite_strategy(&mut self, overwrite_strategy: Option<bool>) {
         self.default_overwrite_strategy = overwrite_strategy;
     }
@@ -1207,7 +1192,8 @@ impl TransferJob {
     #[inline]
     pub fn job_completed(&self) -> bool {
         // has no error, Condition 2
-        !self.enable_overwrite_detection || (!self.file_confirmed && !self.file_is_waiting)
+        !self.upload_check_pending()
+            && (!self.enable_overwrite_detection || (!self.file_confirmed && !self.file_is_waiting))
     }
 
     /// Get job error message, useful for getting status when job had finished
@@ -1238,22 +1224,25 @@ impl TransferJob {
     }
 
     async fn set_stream_offset(&mut self, file_num: usize, offset: u64) -> ResultType<()> {
-        if self.upload_cursor.is_some() {
-            if !self.file_is_waiting() || self.file_confirmed()
-                || !self.can_resume_upload(self.file_num)
-            {
-                bail!(RESCAN);
-            }
-            let entry = self.files.get(file_num).ok_or_else(|| anyhow!(RESCAN))?;
-            if offset > entry.size || self.get_current_digest().await? != (entry.modified_time, entry.size) {
-                bail!(RESCAN);
-            }
-            // Only start the second hash after the peer confirms. Its reader
-            // shares the file position, so defer the seek until it has finished.
-            self.pending_upload_offset = Some((self.file_num, offset));
-            return Ok(());
+        let entry = self.files.get(file_num).ok_or_else(|| anyhow!(RESCAN))?;
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() && entry.modified_time == 0 {
+            // The SAF implementation reports the provider-specific reason.
+            return self.seek_stream(file_num, offset).await;
         }
-        self.seek_stream(file_num, offset).await
+        if !self.file_is_waiting() || self.file_confirmed()
+            || self.current_source_hash().is_none()
+            || (self.upload_cursor.is_some() && !self.can_resume_upload(self.file_num))
+            || entry.size > u64::from(u32::MAX)
+            || offset > entry.size || self.get_current_digest().await? != (entry.modified_time, entry.size)
+        {
+            bail!(RESCAN);
+        }
+        // A second hash on this same handle detects edits made while the peer
+        // was choosing its offset, even when size and mtime were preserved.
+        self.hashed_handle = None;
+        self.pending_upload_offset = Some((self.file_num, offset));
+        Ok(())
     }
 
     async fn seek_stream(&mut self, file_num: usize, offset: u64) -> ResultType<()> {
@@ -1289,11 +1278,16 @@ impl TransferJob {
     pub async fn confirm(&mut self, r: &FileTransferSendConfirmRequest) -> bool {
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() && self.document_transfer.receiver {
-            self.confirm_document(r);
-            return true;
+            return self.confirm_document(r);
         }
         if self.is_file_receiver() {
             self.confirm_download(r);
+            return true;
+        }
+        if self.r#type == JobType::Generic && self.enable_overwrite_detection
+            && (!self.file_is_waiting() || self.file_confirmed())
+        {
+            // Ignore duplicate or early confirmations, including during hashing.
             return true;
         }
         if self.file_num() != r.file_num {
@@ -1320,6 +1314,11 @@ impl TransferJob {
                     self.set_file_confirmed(true);
                 }
                 _ => {}
+            }
+            if self.file_confirmed() && self.upload_cursor.is_some() {
+                if let Some(hash) = self.current_source_hash() {
+                    self.upload_hashes.insert(self.file_num, hash);
+                }
             }
         }
         true
@@ -1405,11 +1404,8 @@ impl TransferJob {
         if !self.confirm(response).await {
             return false;
         }
-        // The peer found our replay already published. A local user skip still
-        // follows confirm() directly and retains its normal status.
-        if self.is_resume && self.upload_cursor.is_some() && response.skip() {
-            self.file_skipped = false;
-        }
+        // A legacy receiver may skip based on timestamps alone. Skip is
+        // not evidence that it verified or published the announced content.
         true
     }
 
@@ -1652,7 +1648,7 @@ pub async fn handle_read_jobs(
         if job.is_last_job || job.awaiting_upload_done() {
             continue;
         }
-        if job.upload_check.is_some() {
+        if job.upload_check_pending() {
             continue;
         }
         match job.read().await {
@@ -1816,6 +1812,8 @@ pub fn is_write_need_confirmation(
                 file_size: digest.file_size,
                 is_identical: true,
                 transferred_size,
+                // resume_size already matched the hash against the owned sidecar.
+                content_sha256: digest.content_sha256.clone(),
                 ..Default::default()
             }));
         }

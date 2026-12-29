@@ -1101,9 +1101,12 @@ impl Connection<'_> {
                                 conn.handle_file_read_error(id, file_num, err).await;
                             }
                         }
-                        ipc::Data::FileDigestFromCM { id, file_num, last_modified, file_size, is_resume, conn_id } => {
+                        ipc::Data::FileDigestFromCM { id, file_num, last_modified, file_size, is_resume, content_sha256, conn_id } => {
                             if conn_id == conn.inner.id() {
-                                conn.handle_file_digest_from_cm(id, file_num, last_modified, file_size, is_resume).await;
+                                conn.handle_file_digest_from_cm(FileTransferDigest {
+                                    id, file_num, last_modified, file_size, is_resume, content_sha256,
+                                    ..Default::default()
+                                }).await;
                             }
                         }
                         ipc::Data::AllFilesResult { id, conn_id, path, result } => {
@@ -4076,6 +4079,10 @@ impl Connection<'_> {
                                 }
                             }
                             Some(file_action::Union::SendConfirm(r)) => {
+                                // An empty oneof is not an OffsetBlk(0) confirmation.
+                                if r.union.is_none() {
+                                    return true;
+                                }
                                 if let Some(job) = fs::get_job(r.id, &mut self.read_jobs) {
                                     job.confirm(&r).await;
                                 } else if self.cm_read_job_ids.contains(&r.id) {
@@ -4135,6 +4142,7 @@ impl Connection<'_> {
                         last_modified: d.last_modified,
                         is_upload: true,
                         is_resume: d.is_resume,
+                        content_sha256: d.content_sha256,
                     }),
                     Some(file_response::Union::Error(e)) if self.cm_write_job_ids.contains(&e.id) => {
                         self.send_fs(ipc::FS::WriteError {
@@ -5857,32 +5865,16 @@ impl Connection<'_> {
         self.send(fs::new_error(id, err, file_num)).await;
     }
 
-    async fn handle_file_digest_from_cm(
-        &mut self,
-        id: i32,
-        file_num: i32,
-        last_modified: u64,
-        file_size: u64,
-        is_resume: bool,
-    ) {
+    async fn handle_file_digest_from_cm(&mut self, digest: FileTransferDigest) {
         // Check if the job is still valid (not cancelled)
-        if !self.cm_read_job_ids.contains(&id) {
+        if !self.cm_read_job_ids.contains(&digest.id) {
             log::debug!(
                 "Dropping digest for cancelled/unknown job id={}, file_num={}",
-                id,
-                file_num
+                digest.id,
+                digest.file_num
             );
             return;
         }
-
-        // Forward digest to client for overwrite detection
-        let mut digest = FileTransferDigest::new();
-        digest.id = id;
-        digest.file_num = file_num;
-        digest.last_modified = last_modified;
-        digest.file_size = file_size;
-        digest.is_upload = false; // Server sending to client
-        digest.is_resume = is_resume;
 
         let mut msg = Message::new();
         let mut fr = FileResponse::new();

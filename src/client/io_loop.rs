@@ -2160,7 +2160,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             let mut overwrite_strategy =
                                                 job.default_overwrite_strategy();
                                             let mut offset = 0;
-                                            if digest.is_identical && job.can_resume_upload(digest.file_num) {
+                                            if job.matches_upload_resume(&digest) {
                                                 if digest.transferred_size > 0 {
                                                     overwrite_strategy = Some(true);
                                                     let Some(checked) = checked_resume_offset(digest.transferred_size) else {
@@ -2211,7 +2211,6 @@ impl<T: InvokeUiSession> Remote<T> {
                                         if let fs::DataSource::FilePath(p) = &job.data_source {
                                             let write_path =
                                                 get_string(&fs::TransferJob::join(p, &file.name));
-                                            job.set_digest(digest.file_size, digest.last_modified);
                                             let peer_ver = self.handler.lc.read().unwrap().version;
                                             let is_support_resume =
                                                 crate::is_support_file_transfer_resume_num(
@@ -2221,11 +2220,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                             let digest_result = if job.is_document() {
                                                 job.document_digest(is_support_resume, &digest).await
                                             } else {
-                                                job.download_digest(is_support_resume, &digest)
+                                                job.download_digest(is_support_resume, &digest).await
                                             };
                                             #[cfg(not(target_os = "android"))]
                                             let digest_result =
-                                                job.download_digest(is_support_resume, &digest);
+                                                job.download_digest(is_support_resume, &digest).await;
                                             match digest_result {
                                                 Ok(res) => match res {
                                                     DigestCheckResult::IsSame => {
@@ -2348,6 +2347,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             };
                             let err = job
                                 .finish_download()
+                                .await
                                 .err()
                                 .map(|err| err.to_string())
                                 .or_else(|| job.job_error());

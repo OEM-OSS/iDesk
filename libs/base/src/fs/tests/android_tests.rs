@@ -14,6 +14,10 @@ fn provider(output: &Path, request: &str) -> ResultType<String> {
     use std::{fs::File, os::fd::IntoRawFd};
 
     let request: Value = serde_json::from_str(request)?;
+    // For integrity checks, model the provider's separate temporary document
+    // and retain the previous target until the explicit finish operation.
+    let staged = request["path"].as_str().is_some_and(|path| path.contains("/verified/"));
+    let temporary = output.with_extension("staging");
     let modified = output.metadata().map_or(0, |m| std::os::unix::fs::MetadataExt::mtime(&m));
     let metadata = json!({"name": "notes.txt", "directory": false, "size": 12, "modified": modified});
     let value = match request["op"].as_str() {
@@ -31,7 +35,13 @@ fn provider(output: &Path, request: &str) -> ResultType<String> {
             if output.exists() && request["overwrite"].as_bool() == Some(false) {
                 return Ok(json!({"error": "Document overwrite requires confirmation"}).to_string());
             }
-            json!({"fd": File::create(output)?.into_raw_fd(), "descriptor": request["path"]})
+            let file = if staged {
+                let readable = !request["path"].as_str().unwrap().contains("/write-only/");
+                File::options().create_new(true).read(readable).write(true).open(&temporary)?
+            } else {
+                File::create(output)?
+            };
+            json!({"fd": file.into_raw_fd(), "descriptor": request["path"]})
         }
         Some("open") => write_tests::open_source(output, &request)?,
         Some("close")
@@ -46,12 +56,17 @@ fn provider(output: &Path, request: &str) -> ResultType<String> {
         Some("finish") if request["path"].as_str().unwrap().ends_with("failed.txt") => {
             return Ok(json!({"error": "Publishing failed"}).to_string())
         }
-        Some("finish") => json!(true),
+        Some("finish") => {
+            if staged {
+                std::fs::rename(&temporary, output)?;
+            }
+            json!(true)
+        }
         Some("discard") => {
             if request["path"].as_str().unwrap().contains("discard-error") {
                 bail!("Provider cleanup failed");
             }
-            std::fs::remove_file(output)?;
+            std::fs::remove_file(if staged { temporary.as_path() } else { output })?;
             json!(true)
         }
         _ => bail!("Unexpected operation"),
@@ -229,7 +244,9 @@ async fn selected_folder_transfers_directly_and_preserves_data_on_publish_failur
     host_upload_respects_overwrite_support(path, &output).await;
     write_tests::upload_offers_are_single_use_and_file_specific(path, &output).await;
     write_tests::only_publish_announced_bytes(path, &output).await;
+    write_tests::verify_staged_contents_before_publishing(path, &output).await;
     write_tests::resume_checks_the_open_document(path, &output).await;
+    write_tests::reject_changed_document_with_matching_metadata(path, &output).await;
     overwrite_requires_matching_confirmation(path, &output).await;
     for (name, succeeds) in [("notes.txt", true), ("failed.txt", false)] {
         receive(&format!("{path}/{name}"), succeeds, &output).await;

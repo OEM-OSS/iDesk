@@ -118,12 +118,19 @@ async fn background_checks_preserve_the_first_byte_and_reject_an_updated_source(
     let dir = Source::new();
     dir.write("file", b"abcdef");
     let mut job = dir.job("file", 0);
-    job.init_data_stream_for_cm().await.unwrap().unwrap();
-    assert!(job.confirm_upload_response(&approve(0, 0)).await);
-    assert!(!job.prepare_upload_handle().await.unwrap());
+    assert!(job.poll_read_digest().await.unwrap().is_none());
+    assert!(job.upload_check_pending());
+    assert!(!job.job_completed());
+    // No response can approve an offer the peer has not even seen.
+    assert!(job.confirm(&approve(0, 0)).await);
+    assert!(!job.file_confirmed());
+    assert!(job.hashed_handle.is_none());
     while !job.prepare_upload_handle().await.unwrap() {
         tokio::task::yield_now().await;
     }
+    let digest = job.poll_read_digest().await.unwrap().unwrap();
+    assert_eq!(digest.content_sha256.len(), 32);
+    assert!(job.confirm_upload_response(&approve(0, 0)).await);
     assert_eq!(&job.read().await.unwrap().unwrap().data[..], b"abcdef");
     let saved = serde_json::to_string(&job.gen_meta()).unwrap();
     drop(job);
@@ -137,4 +144,82 @@ async fn background_checks_preserve_the_first_byte_and_reject_an_updated_source(
     }
     assert!(replay.resume_upload().await.is_err());
     assert!(replay.is_last_job && !replay.is_resume);
+}
+
+#[tokio::test]
+async fn both_senders_hash_before_confirmation_and_recheck_the_same_handle_on_resume() {
+    use hbb_common::sha2::{Digest, Sha256};
+
+    let dir = Source::new();
+    for tracked in [false, true] {
+        for change in [false, true] {
+            dir.write("same", b"abcdef");
+            let mut job = dir.job("same", 0);
+            if tracked {
+                send_first_block(&mut job).await;
+                let saved = serde_json::to_string(&job.gen_meta()).unwrap();
+                drop(job);
+                job = dir.job("same", 0);
+                job.stage_resume(&[saved]).unwrap();
+                job.resume_upload().await.unwrap();
+            } else {
+                // Controlled-side reads have no client upload cursor.
+                job.upload_cursor = None;
+                job.is_resume = true;
+            }
+            let digest = loop {
+                if let Some(digest) = job.poll_read_digest().await.unwrap() {
+                    break digest;
+                }
+                assert!(job.upload_check_pending());
+                tokio::task::yield_now().await;
+            };
+            assert_eq!(&digest.content_sha256[..], &Sha256::digest(b"abcdef")[..]);
+            assert!(digest.is_resume);
+            assert!(job.poll_read_digest().await.unwrap().is_none());
+            if tracked {
+                let mut answer = FileTransferDigest {
+                    id: job.id(), is_identical: true, transferred_size: 3, ..Default::default()
+                };
+                assert!(!job.matches_upload_resume(&answer));
+                answer.content_sha256 = vec![0; 32].into();
+                assert!(!job.matches_upload_resume(&answer));
+                answer.content_sha256 = digest.content_sha256;
+                assert!(job.matches_upload_resume(&answer));
+            }
+            if change {
+                dir.write("same", b"abcxyz");
+            }
+            assert!(job.confirm(&approve(0, 3)).await);
+            assert!(job.poll_read_digest().await.unwrap().is_none());
+            assert!(job.upload_check_pending());
+            assert_eq!(job.finished_size(), 0);
+            let result = job.read().await;
+            if change {
+                assert_eq!(result.unwrap_err().to_string(), RESCAN);
+                assert_eq!(job.finished_size(), 0);
+            } else {
+                assert_eq!(&result.unwrap().unwrap().data[..], b"def");
+                assert_eq!(job.finished_size(), 6);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_new_hash_cannot_authorize_a_missing_saved_upload_hash_or_hide_a_legacy_skip() {
+    let dir = Source::new();
+    dir.write("same", b"abcdef");
+    let mut job = dir.job("same", 0);
+    let saved = serde_json::to_string(&job.gen_meta()).unwrap();
+    job.stage_resume(&[saved]).unwrap();
+    job.resume_upload().await.unwrap();
+    job.init_data_stream_for_cm().await.unwrap().unwrap();
+    assert!(job.current_source_hash().is_some());
+    assert!(!job.can_resume_upload(0));
+    let mut skip = approve(0, 0);
+    skip.set_skip(true);
+    assert!(job.confirm_upload_response(&skip).await);
+    assert!(job.file_skipped() && job.job_skipped());
+    assert_eq!(job.job_error().as_deref(), Some("skipped"));
 }

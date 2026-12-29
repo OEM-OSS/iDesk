@@ -1017,6 +1017,34 @@ fn finish_cm_write(
     allow_err!(tx.send(Data::WriteJobFinished { conn_id, id, reply }));
 }
 
+// A failed digest, confirmation or block is terminal. Release the writer
+// before acknowledging it so a queued Done cannot publish a partial file.
+#[cfg(not(target_os = "ios"))]
+async fn fail_cm_write(
+    jobs: &mut Vec<fs::TransferJob>,
+    id: i32,
+    file_num: i32,
+    error: String,
+    tx: &UnboundedSender<Data>,
+    tx_log: Option<&UnboundedSender<String>>,
+    conn_id: i32,
+) {
+    let Some(job) = fs::remove_job(id, jobs) else {
+        return;
+    };
+    if let Some(log) = tx_log {
+        let _ = log.send(serialize_transfer_job(&job, false, false, &error));
+    }
+    #[cfg(target_os = "android")]
+    let mut job = job;
+    #[cfg(target_os = "android")]
+    if let Err(err) = job.cancel_document().await {
+        log::warn!("Failed to clean up document transfer {}: {}", id, err);
+    }
+    drop(job);
+    finish_cm_write(tx, conn_id, id, Some(fs::new_error(id, error, file_num)));
+}
+
 #[cfg(not(any(target_os = "ios")))]
 async fn handle_fs(
     fs: ipc::FS,
@@ -1222,20 +1250,10 @@ async fn handle_fs(
                     })
                     .await
                 {
-                    // WriteDone can still arrive after this error. Do not
-                    // publish the partial file or overwrite the failure log.
                     let failed_file = job.file_num();
-                    if let Some(log) = tx_log {
-                        let _ = log.send(serialize_transfer_job(job, false, false, &err.to_string()));
-                    }
-                    let _failed = fs::remove_job(id, write_jobs);
-                    #[cfg(target_os = "android")]
-                    if let Some(mut failed) = _failed {
-                        if let Err(error) = failed.cancel_document().await {
-                            log::warn!("Failed to clean up document transfer {}: {}", id, error);
-                        }
-                    }
-                    finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, err, failed_file)));
+                    fail_cm_write(
+                        write_jobs, id, failed_file, err.to_string(), tx, tx_log, current_conn_id,
+                    ).await;
                 }
             }
         }
@@ -1246,6 +1264,7 @@ async fn handle_fs(
             last_modified,
             is_upload,
             is_resume,
+            content_sha256,
         } => {
             if let Some(job) = fs::get_job(id, write_jobs) {
                 let mut req = FileTransferSendConfirmRequest {
@@ -1259,6 +1278,9 @@ async fn handle_fs(
                     file_num,
                     last_modified,
                     file_size,
+                    is_upload,
+                    is_resume,
+                    content_sha256,
                     ..Default::default()
                 };
                 job.is_resume = is_resume;
@@ -1268,13 +1290,12 @@ async fn handle_fs(
                         let digest_result = if job.is_document() {
                             job.document_digest(is_resume, &digest).await
                         } else {
-                            job.download_digest(is_resume, &digest)
+                            job.download_digest(is_resume, &digest).await
                         };
                         #[cfg(not(target_os = "android"))]
-                        let digest_result = job.download_digest(is_resume, &digest);
+                        let digest_result = job.download_digest(is_resume, &digest).await;
                         match digest_result {
                             Ok(digest_result) => {
-                                job.set_digest(file_size, last_modified);
                                 match digest_result {
                                     DigestCheckResult::IsSame => {
                                         req.set_skip(true);
@@ -1297,21 +1318,9 @@ async fn handle_fs(
                                 }
                             }
                             Err(err) => {
-                                // An earlier file may have failed to publish. A later
-                                // WriteDone must not turn that error into success.
-                                if let Some(log) = tx_log {
-                                    let _ = log.send(serialize_transfer_job(
-                                        job, false, false, &err.to_string(),
-                                    ));
-                                }
-                                let _failed = fs::remove_job(id, write_jobs);
-                                #[cfg(target_os = "android")]
-                                if let Some(mut failed) = _failed {
-                                    if let Err(error) = failed.cancel_document().await {
-                                        log::warn!("Failed to clean up document transfer {}: {}", id, error);
-                                    }
-                                }
-                                finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, err, file_num)));
+                                fail_cm_write(
+                                    write_jobs, id, file_num, err.to_string(), tx, tx_log, current_conn_id,
+                                ).await;
                             }
                         }
                     }
@@ -1321,7 +1330,12 @@ async fn handle_fs(
         ipc::FS::SendConfirm(bytes) => {
             if let Ok(r) = FileTransferSendConfirmRequest::parse_from_bytes(&bytes) {
                 if let Some(job) = fs::get_job(r.id, write_jobs) {
-                    job.confirm(&r).await;
+                    if !job.confirm(&r).await {
+                        let error = job.job_error().unwrap_or_else(|| "Invalid file confirmation".into());
+                        fail_cm_write(
+                            write_jobs, r.id, r.file_num, error, tx, tx_log, current_conn_id,
+                        ).await;
+                    }
                 }
             }
         }
@@ -1534,6 +1548,9 @@ async fn handle_read_jobs_tick(
     let job = &mut jobs[index];
     let error = match init_read_job_for_cm(job, tx, conn_id).await {
         Err(err) => Some(err.to_string()),
+        // Keep polling the IPC channel while the blocking worker owns the
+        // file. No data or completion can be sent until it returns the handle.
+        Ok(()) if job.upload_check_pending() => return None,
         Ok(()) => match job.read().await {
             Err(err) => Some(err.to_string()),
             Ok(Some(block)) => {
@@ -1573,36 +1590,24 @@ async fn handle_read_jobs_tick(
     Some(log)
 }
 
-/// Initialize a read job's data stream and handle digest sending for overwrite detection.
-///
-/// NOTE: This is the CM-side equivalent of `TransferJob::init_data_stream()` in
-/// `libs/base/src/fs.rs`. It calls `init_data_stream_for_cm()` and sends
-/// digest via IPC instead of direct network stream.
-/// When modifying initialization or digest logic, ensure both paths stay in sync.
+/// Forward the same verified digest and resume decision as the direct sender.
 #[cfg(not(any(target_os = "ios")))]
 async fn init_read_job_for_cm(
     job: &mut fs::TransferJob,
     tx: &UnboundedSender<Data>,
     conn_id: i32,
 ) -> ResultType<()> {
-    // Initialize data stream and get digest info if overwrite detection is needed
-    match job.init_data_stream_for_cm().await? {
-        Some((last_modified, file_size)) => {
-            // Send digest via IPC for overwrite detection
-            if let Err(e) = tx.send(Data::FileDigestFromCM {
-                id: job.id,
-                file_num: job.file_num(),
-                last_modified,
-                file_size,
-                is_resume: job.is_resume,
-                conn_id,
-            }) {
-                log::error!("error sending FileDigestFromCM via IPC: {}", e);
-            }
-        }
-        None => {
-            // Job done or already initialized, nothing to do
-        }
+    if let Some(digest) = job.poll_read_digest().await? {
+        tx.send(Data::FileDigestFromCM {
+            id: digest.id,
+            file_num: digest.file_num,
+            last_modified: digest.last_modified,
+            file_size: digest.file_size,
+            is_resume: digest.is_resume,
+            content_sha256: digest.content_sha256,
+            conn_id,
+        })
+        .map_err(|_| hbb_common::anyhow::anyhow!("CM file digest channel closed"))?;
     }
     Ok(())
 }
@@ -1972,6 +1977,196 @@ mod tests {
         ));
         assert!(writes.is_empty());
         assert!(rx.try_recv().is_err());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cancelling_a_pending_cm_hash_does_not_emit_a_digest_block_or_done() {
+        use base::fs::{DataSource, JobType, TransferJob};
+        let path = std::env::temp_dir().join(format!("idesk_cm_cancel_{}", uuid::Uuid::new_v4()));
+        fs::write(&path, b"unfinished").unwrap();
+        let mut reads = vec![TransferJob::new_read(
+            4, JobType::Generic, String::new(), DataSource::FilePath(path.clone()), 0, true, true, true,
+        ).unwrap()];
+        let (tx, mut rx) = unbounded_channel();
+        assert!(handle_read_jobs_tick(&mut reads, &tx, 7).await.is_none());
+        assert!(reads[0].upload_check_pending());
+        let mut writes = Vec::new();
+        let early = ipc::FS::SendConfirmForRead {
+            id: 4, file_num: 0, skip: false, offset_blk: 0, conn_id: 7,
+        };
+        handle_fs(early, &mut writes, &mut reads, &tx, None, 7).await;
+        assert!(!reads[0].file_confirmed());
+        let cancel = ipc::FS::CancelRead { id: 4, conn_id: 7 };
+        handle_fs(cancel, &mut writes, &mut reads, &tx, None, 7).await;
+        assert!(reads.is_empty());
+        assert!(handle_read_jobs_tick(&mut reads, &tx, 7).await.is_none());
+        assert!(rx.try_recv().is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cm_read_waits_for_digest_then_seeks_only_on_a_verified_handle() {
+        use base::fs::{DataSource, JobType, TransferJob};
+        use hbb_common::sha2::{Digest, Sha256};
+        use std::time::Duration;
+
+        let path = std::env::temp_dir().join(format!("idesk_cm_read_{}.zip", uuid::Uuid::new_v4()));
+        fs::write(&path, b"abcdef").unwrap();
+        let mut reads = vec![TransferJob::new_read(
+            3, JobType::Generic, String::new(), DataSource::FilePath(path.clone()), 0, true, true, true,
+        ).unwrap()];
+        let (tx, mut rx) = unbounded_channel();
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for step in 0..2 {
+                let event = loop {
+                    assert!(handle_read_jobs_tick(&mut reads, &tx, 7).await.is_none());
+                    if let Ok(event) = rx.try_recv() {
+                        break event;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                };
+                match (step, event) {
+                    (0, Data::FileDigestFromCM {
+                        id: 3, conn_id: 7, file_num: 0, file_size: 6, content_sha256, ..
+                    }) => {
+                        let hash: [u8; 32] = Sha256::digest(b"abcdef").into();
+                        assert_eq!(content_sha256.as_ref(), &hash[..]);
+                        assert!(reads[0].file_is_waiting());
+                        assert!(rx.try_recv().is_err());
+                        let confirm = ipc::FS::SendConfirmForRead {
+                            id: 3, file_num: 0, skip: false, offset_blk: 3, conn_id: 7,
+                        };
+                        handle_fs(confirm, &mut Vec::new(), &mut reads, &tx, None, 7).await;
+                    }
+                    (1, Data::FileBlockFromCM {
+                        id: 3, file_num: 0, conn_id: 7, data, compressed: false,
+                    }) => assert_eq!(data.as_ref(), b"def"),
+                    _ => panic!("unexpected CM read event"),
+                }
+            }
+        }).await.unwrap();
+        handle_fs(
+            ipc::FS::CancelRead { id: 3, conn_id: 7 }, &mut Vec::new(), &mut reads, &tx, None, 7,
+        ).await;
+        assert!(reads.is_empty());
+        assert!(rx.try_recv().is_err());
+        fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cm_checks_the_advertised_upload_hash_before_publishing_and_accepts_legacy_files() {
+        use hbb_common::sha2::{Digest, Sha256};
+
+        let correct = Sha256::digest(b"abc").to_vec();
+        for (content_sha256, valid) in [(correct, true), (Vec::new(), true), (vec![9; 32], false)] {
+            let dest = std::env::temp_dir().join(format!("idesk_cm_hash_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dest).unwrap();
+            let (tx, mut rx) = unbounded_channel();
+            let (mut writes, mut reads) = (Vec::new(), Vec::new());
+            let modified = 1_700_000_000;
+            let done = ipc::FS::WriteDone { id: 1, file_num: 0 };
+            for request in [
+                ipc::FS::NewWrite {
+                    path: dest.to_string_lossy().into_owned(), id: 1, file_num: 0,
+                    files: vec![("target.bin".into(), modified)], overwrite_detection: true,
+                    total_size: 3, conn_id: 7,
+                },
+                ipc::FS::CheckDigest {
+                    id: 1, file_num: 0, file_size: 3, last_modified: modified,
+                    is_upload: true, is_resume: false, content_sha256: content_sha256.into(),
+                },
+                ipc::FS::WriteBlock {
+                    id: 1, file_num: 0, data: b"abc".to_vec().into(), compressed: false,
+                },
+                done.clone(),
+                done,
+            ] {
+                handle_fs(request, &mut writes, &mut reads, &tx, None, 7).await;
+            }
+            let Ok(Data::RawMessage(confirm)) = rx.try_recv() else {
+                panic!("expected offset zero confirmation");
+            };
+            let confirm = Message::parse_from_bytes(&confirm).unwrap();
+            assert!(matches!(confirm.file_action().send_confirm().union,
+                Some(file_transfer_send_confirm_request::Union::OffsetBlk(0))));
+            let Ok(Data::WriteJobFinished { conn_id: 7, id: 1, reply: Some(bytes) }) = rx.try_recv() else {
+                panic!("missing terminal write result");
+            };
+            let reply = Message::parse_from_bytes(&bytes).unwrap();
+            let target = dest.join("target.bin");
+            if valid {
+                assert!(reply.file_response().has_done());
+                assert_eq!(fs::read(target).unwrap().as_slice(), b"abc");
+            } else {
+                assert!(reply.file_response().error().error.contains("rescan"));
+                assert!(!target.exists());
+            }
+            assert!(writes.is_empty());
+            assert!(rx.try_recv().is_err());
+            fs::remove_dir_all(dest).unwrap();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cm_upload_returns_the_matched_digest_and_honors_its_resume_confirmation() {
+        use hbb_common::sha2::{Digest, Sha256};
+        let dest = std::env::temp_dir().join(format!("idesk_cm_resume_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dest).unwrap();
+        let hash = Sha256::digest(b"abcdef").to_vec();
+        let modified = 1_700_000_000;
+        let start = |id| ipc::FS::NewWrite {
+            path: dest.to_string_lossy().into_owned(), id, file_num: 0,
+            files: vec![("target.bin".into(), modified)], overwrite_detection: true,
+            total_size: 6, conn_id: 9,
+        };
+        let digest = |id, is_resume| ipc::FS::CheckDigest {
+            id, file_num: 0, file_size: 6, last_modified: modified, is_upload: true,
+            is_resume, content_sha256: hash.clone().into(),
+        };
+        let block = |id, data: &[u8]| ipc::FS::WriteBlock {
+            id, file_num: 0, data: data.to_vec().into(), compressed: false,
+        };
+        let (tx, mut rx) = unbounded_channel();
+        let (mut writes, mut reads) = (Vec::new(), Vec::new());
+        for msg in [start(1), digest(1, false), block(1, b"abc")] {
+            handle_fs(msg, &mut writes, &mut reads, &tx, None, 9).await;
+        }
+        assert!(matches!(rx.try_recv(), Ok(Data::RawMessage(_))));
+        writes.clear(); // Disconnection retains the ordinary partial file.
+        for msg in [start(2), digest(2, true)] {
+            handle_fs(msg, &mut writes, &mut reads, &tx, None, 9).await;
+        }
+        let Ok(Data::RawMessage(offer)) = rx.try_recv() else {
+            panic!("expected a resume offer");
+        };
+        let msg = Message::parse_from_bytes(&offer).unwrap();
+        let offer = msg.file_response().digest();
+        assert!(offer.is_upload && offer.is_identical);
+        assert_eq!(offer.content_sha256.as_ref(), hash.as_slice());
+        assert_eq!((offer.id, offer.file_num, offer.transferred_size), (2, 0, 3));
+        let confirm = FileTransferSendConfirmRequest {
+            id: offer.id, file_num: offer.file_num,
+            union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(3)),
+            ..Default::default()
+        };
+        for msg in [
+            ipc::FS::SendConfirm(confirm.write_to_bytes().unwrap()),
+            block(2, b"def"),
+            ipc::FS::WriteDone { id: 2, file_num: 0 },
+        ] {
+            handle_fs(msg, &mut writes, &mut reads, &tx, None, 9).await;
+        }
+        let Ok(Data::WriteJobFinished { id: 2, conn_id: 9, reply: Some(bytes) }) = rx.try_recv() else {
+            panic!("expected resume completion");
+        };
+        assert!(Message::parse_from_bytes(&bytes).unwrap().file_response().has_done());
+        assert_eq!(fs::read(dest.join("target.bin")).unwrap().as_slice(), b"abcdef");
+        assert!(rx.try_recv().is_err());
+        fs::remove_dir_all(dest).unwrap();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]

@@ -1,12 +1,16 @@
 //! One immutable registration per private overwrite. Only this directory is
 //! enumerated. Neither the destination nor ordinary resume files are scanned.
 use super::{read_digest, sidecars, OwnedFile, StagingPair};
-use hbb_common::{anyhow::anyhow, bail, uuid::Uuid, ResultType};
+use hbb_common::{
+    anyhow::anyhow, bail, sha2::{Digest, Sha256}, uuid::Uuid, ResultType,
+};
 use serde_derive::{Deserialize, Serialize};
 use std::{
+    collections::HashSet,
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 const MAX_RECORD_BYTES: u64 = 256 * 1024;
@@ -59,12 +63,32 @@ fn check_directory(root: &Path) -> ResultType<()> {
     Ok(())
 }
 
+fn ensure_registry() -> ResultType<PathBuf> {
+    let root = registry();
+    if !root.is_absolute() {
+        bail!("Missing staging registry directory");
+    }
+    let mut builder = fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.recursive(true).create(&root)?;
+    check_directory(&root)?;
+    Ok(root)
+}
+
 fn locked(path: PathBuf, create: bool) -> ResultType<OwnedFile> {
-    if !create && !path.symlink_metadata()?.is_file() {
+    lock_file(path, create, false)
+}
+
+fn lock_file(path: PathBuf, create_new: bool, persistent: bool) -> ResultType<OwnedFile> {
+    if !create_new && !persistent && !path.symlink_metadata()?.is_file() {
         bail!("Invalid staging file");
     }
     let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(create);
+    options.read(true).write(true).create_new(create_new).create(persistent);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -77,7 +101,8 @@ fn locked(path: PathBuf, create: bool) -> ResultType<OwnedFile> {
             winbase::FILE_FLAG_OPEN_REPARSE_POINT,
             winnt::{FILE_SHARE_DELETE, FILE_SHARE_READ},
         };
-        options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        let share = if persistent { FILE_SHARE_READ } else { FILE_SHARE_READ | FILE_SHARE_DELETE };
+        options.share_mode(share)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     let owned = OwnedFile::open(&options, path)?;
@@ -92,20 +117,66 @@ fn locked(path: PathBuf, create: bool) -> ResultType<OwnedFile> {
     Ok(owned)
 }
 
+fn active_targets() -> &'static Mutex<HashSet<PathBuf>> {
+    static ACTIVE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
+    ACTIVE.get_or_init(Default::default)
+}
+
+fn target_lock_path(target: &Path) -> ResultType<PathBuf> {
+    let path = match target.canonicalize() {
+        Ok(path) => path,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let parent = target.parent().ok_or_else(|| anyhow!("Missing target directory"))?;
+            let parent = if parent.as_os_str().is_empty() { Path::new(".") } else { parent };
+            let name = target.file_name().ok_or_else(|| anyhow!("Missing target name"))?;
+            parent.canonicalize()?.join(name)
+        }
+        Err(err) => return Err(err.into()),
+    };
+    #[cfg(any(windows, target_os = "macos"))]
+    let path = PathBuf::from(path.to_string_lossy().to_lowercase());
+    let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
+    Ok(ensure_registry()?.join(format!("target-{key:x}.lock")))
+}
+
+// This file is persistent. Unlinking it on Unix could let another process
+// acquire a new inode for the same target before the old lock is released.
+#[derive(Debug)]
+pub(super) struct TargetLock(OwnedFile);
+
+impl TargetLock {
+    pub(super) fn acquire(target: &Path) -> ResultType<Self> {
+        let path = target_lock_path(target)?;
+        if !active_targets().lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
+            bail!("Download target already in use");
+        }
+        match lock_file(path.clone(), false, true) {
+            Ok(file) => Ok(Self(file)),
+            Err(err) => {
+                active_targets().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
+                Err(err)
+            }
+        }
+    }
+
+    pub(super) fn verify(&self, target: &Path) -> ResultType<()> {
+        if target_lock_path(target)? != self.0.path {
+            bail!("Download target changed");
+        }
+        self.0.verify()
+    }
+}
+
+impl Drop for TargetLock {
+    fn drop(&mut self) {
+        drop(self.0.file.take());
+        active_targets().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0.path);
+    }
+}
+
 impl Registration {
     pub(super) fn create(id: Uuid, pair: &StagingPair) -> ResultType<Self> {
-        let root = registry();
-        if !root.is_absolute() {
-            bail!("Missing staging registry directory");
-        }
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.recursive(true).create(&root)?;
-        check_directory(&root)?;
+        let root = ensure_registry()?;
         let record = Record {
             nonce: id.to_string(),
             directory: pair.data.path.parent().ok_or_else(|| anyhow!("Missing staging directory"))?
@@ -117,9 +188,24 @@ impl Registration {
         if bytes.len() as u64 > MAX_RECORD_BYTES {
             bail!("Staging record too large");
         }
-        let registration = Self(locked(root.join(&record.nonce), true)?);
+        let path = root.join(&record.nonce);
+        // Windows denies competing writers atomically on create. On Unix
+        // flock follows open, so publish the name only after writing under lock.
+        #[cfg(windows)]
+        let registration = Self(locked(path, true)?);
+        #[cfg(unix)]
+        let mut registration = Self(locked(root.join(format!(".pending-{id}")), true)?);
         registration.0.file()?.write_all(&bytes)?;
         registration.0.file()?.sync_all()?;
+        #[cfg(unix)]
+        {
+            registration.0.verify()?;
+            // A hard link installs the full record without replacing a stranger.
+            fs::hard_link(&registration.0.path, &path)?;
+            fs::remove_file(&registration.0.path)?;
+            registration.0.path = path;
+            registration.0.verify()?;
+        }
         Ok(registration)
     }
 }
@@ -175,23 +261,26 @@ pub fn cleanup_staging() {
     if !root.is_absolute() {
         return;
     }
-    STARTED.call_once(|| {
-        if check_directory(&root).is_err() {
-            return;
-        }
-        if let Ok(entries) = fs::read_dir(root) {
-            for entry in entries.flatten() {
-                // Busy, malformed or replaced entries are left untouched.
-                let _ = recover(&entry.path());
+    STARTED.call_once(move || {
+        // Resolving a recorded destination on an offline share may block.
+        let _ = std::thread::spawn(move || {
+            if check_directory(&root).is_err() {
+                return;
             }
-        }
+            if let Ok(entries) = fs::read_dir(root) {
+                for entry in entries.flatten() {
+                    // Busy, malformed or replaced entries are left untouched.
+                    let _ = recover(&entry.path());
+                }
+            }
+        });
     });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fs::{download::DownloadState, FileDigest};
+    use crate::fs::download::DownloadState;
 
     struct Fixture {
         root: PathBuf,
@@ -206,7 +295,7 @@ mod tests {
             fs::create_dir(&root).unwrap();
             let target = root.join("destination");
             fs::write(&target, b"existing").unwrap();
-            let pair = StagingPair::open(target, 7, FileDigest::default(), 0, true).unwrap();
+            let pair = StagingPair::open(target, 7, None, 0, true).unwrap();
             let fixture = Self {
                 root,
                 record: pair.ownership.as_ref().unwrap().0.path.clone(),
@@ -231,6 +320,53 @@ mod tests {
             let _ = fs::remove_file(&self.record);
             fs::remove_dir_all(&self.root).unwrap();
         }
+    }
+
+    #[test]
+    fn target_guard_excludes_process_and_os_contenders_and_reuses_the_same_inode() {
+        let (fixture, pair) = Fixture::new();
+        let target = fixture.root.join("destination");
+        let alias = fixture.root.join(".").join("destination");
+        let path = target_lock_path(&target).unwrap();
+        assert_eq!(path, target_lock_path(&alias).unwrap());
+        let name = path.file_name().unwrap().to_str().unwrap();
+        assert!(name.starts_with("target-") && name.ends_with(".lock"));
+        assert_eq!(name.len(), "target-.lock".len() + 64);
+        assert!(TargetLock::acquire(&alias).is_err());
+        assert!(lock_file(path.clone(), false, true).is_err());
+        assert!(recover(&path).is_err());
+        assert!(path.is_file());
+        let id = pair.target_lock.0.id;
+        let independent = TargetLock::acquire(&fixture.root.join("another")).unwrap();
+        drop(DownloadState::holding(pair));
+        let os_only = lock_file(path.clone(), false, true).unwrap();
+        assert_eq!(os_only.id, id);
+        assert!(TargetLock::acquire(&target).is_err());
+        drop(os_only);
+        let next = TargetLock::acquire(&target).unwrap();
+        assert_eq!(next.0.id, id);
+        drop((next, independent));
+        assert!(path.is_file());
+        assert_eq!(fs::read(target).unwrap(), b"existing");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn registration_never_replaces_a_preexisting_record_or_exposes_a_pending_name_to_recovery() {
+        let (fixture, pair) = Fixture::new();
+        let id = Uuid::new_v4();
+        let path = registry().join(id.to_string());
+        fs::write(&path, b"other").unwrap();
+        assert!(Registration::create(id, &pair).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+        let pending = registry().join(format!(".pending-{id}"));
+        assert!(!pending.exists());
+        fs::write(&pending, b"").unwrap();
+        assert!(recover(&pending).is_err());
+        assert!(pending.is_file() && fixture.data.is_file() && fixture.digest.is_file());
+        fs::remove_file(path).unwrap();
+        fs::remove_file(pending).unwrap();
+        drop(DownloadState::holding(pair));
     }
 
     #[test]

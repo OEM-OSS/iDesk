@@ -1,64 +1,96 @@
-use super::{get_recursive_files, join_validated_path, DataSource, DataStream, FileEntry, TransferJob, RESCAN};
+use super::{get_recursive_files, join_validated_path, DataSource, DataStream, FileEntry, FileTransferDigest, TransferJob, RESCAN};
 use hbb_common::{
     anyhow::anyhow,
     bail,
     sha2::{Digest, Sha256},
     ResultType,
 };
-use std::{collections::BTreeMap, io::SeekFrom};
-use tokio::{
-    fs::File,
-    io::{AsyncReadExt, AsyncSeekExt},
+use std::{
+    collections::BTreeMap,
+    io::{Read, Seek},
+    sync::{atomic::{AtomicBool, Ordering}, Arc},
 };
+use tokio::fs::File;
 
 // The replay cursor may still point to A when B is interrupted. Index both
 // hashes by the verified manifest, never by a job id assigned by the UI.
 pub(super) type SourceHashes = BTreeMap<i32, [u8; 32]>;
 
-// Dropping a cancelled transfer also cancels its background reads.
+// Aborting a JoinHandle cannot stop a blocking worker once it has started.
+// Signal the reader as well, including when its parent rescan is cancelled.
 #[derive(Debug)]
-pub(super) struct Check<T>(tokio::task::JoinHandle<ResultType<T>>);
+pub(super) struct Check<T> {
+    task: tokio::task::JoinHandle<ResultType<T>>,
+    cancelled: Arc<AtomicBool>,
+}
 
 impl<T> Check<T> {
     pub(super) async fn finish(mut self) -> ResultType<T> {
-        (&mut self.0).await.map_err(|_| anyhow!(RESCAN))?
+        (&mut self.task).await.map_err(|_| anyhow!(RESCAN))?
     }
 }
 
 impl<T> Drop for Check<T> {
     fn drop(&mut self) {
-        self.0.abort();
+        self.cancelled.store(true, Ordering::Release);
+        self.task.abort();
     }
 }
 
-async fn hash_file(file: &mut File, size: u64) -> ResultType<[u8; 32]> {
-    let before = file.metadata().await?;
-    if !before.is_file() || before.len() != size || file.seek(SeekFrom::Start(0)).await? != 0 {
-        bail!(RESCAN);
-    }
-    let mut hasher = Sha256::new();
-    let mut buf = vec![0; 256 * 1024];
-    let mut remaining = size;
-    while remaining != 0 {
-        let count = remaining.min(buf.len() as u64) as usize;
-        file.read_exact(&mut buf[..count]).await?;
-        hasher.update(&buf[..count]);
-        remaining -= count as u64;
-    }
-    let after = file.metadata().await?;
-    if after.len() != size || before.modified().ok() != after.modified().ok()
-        || file.seek(SeekFrom::Start(0)).await? != 0
-    {
-        bail!(RESCAN);
-    }
-    Ok(hasher.finalize().into())
+fn start_hash(mut file: std::fs::File, size: u64) -> Check<[u8; 32]> {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stop = cancelled.clone();
+    let task = tokio::task::spawn_blocking(move || {
+        let before = file.metadata()?;
+        if !before.is_file() || before.len() != size || stop.load(Ordering::Acquire) {
+            bail!(RESCAN);
+        }
+        let modified = before.modified()?;
+        file.rewind()?;
+        let mut hasher = Sha256::new();
+        let mut buf = vec![0; 256 * 1024];
+        let mut remaining = size;
+        while remaining != 0 {
+            if stop.load(Ordering::Acquire) {
+                bail!(RESCAN);
+            }
+            let count = remaining.min(buf.len() as u64) as usize;
+            file.read_exact(&mut buf[..count])?;
+            hasher.update(&buf[..count]);
+            remaining -= count as u64;
+        }
+        file.rewind()?;
+        let after = file.metadata()?;
+        if stop.load(Ordering::Acquire) || after.len() != size || after.modified()? != modified {
+            bail!(RESCAN);
+        }
+        Ok(hasher.finalize().into())
+    });
+    Check { task, cancelled }
+}
+
+pub(super) async fn hash_std(file: std::fs::File, size: u64) -> ResultType<[u8; 32]> {
+    start_hash(file, size).finish().await.map_err(|_| anyhow!(RESCAN))
+}
+
+pub(super) async fn hash_file(file: &mut File, size: u64) -> ResultType<[u8; 32]> {
+    hash_std(file.try_clone().await?.into_std().await, size).await
 }
 
 impl TransferJob {
+    pub(super) fn current_source_hash(&self) -> Option<[u8; 32]> {
+        self.offered_hash.filter(|(number, _)| *number == self.file_num).map(|(_, hash)| hash)
+    }
+
+    pub fn matches_upload_resume(&self, digest: &FileTransferDigest) -> bool {
+        digest.id == self.id && digest.is_identical && self.can_resume_upload(digest.file_num)
+            && self.current_source_hash().is_some_and(|hash| digest.content_sha256[..] == hash[..])
+    }
+
     pub fn can_resume_upload(&self, number: i32) -> bool {
         self.is_resume && self.resume_verified && self.upload_cursor.is_some()
             && self.file_num == number && !self.file_confirmed()
-            && self.upload_hashes.contains_key(&number)
+            && self.upload_hashes.get(&number).is_some_and(|hash| Some(*hash) == self.current_source_hash())
             && self.files.get(number as usize).is_some_and(|entry| {
                 entry.size <= u64::from(u32::MAX) && entry.modified_time != 0
             })
@@ -89,11 +121,18 @@ impl TransferJob {
             upload_hashes: self.upload_hashes.clone(),
             ..Default::default()
         };
-        self.upload_scan = Some(Check(tokio::spawn(async move { snapshot.rescan_upload().await })));
+        self.upload_scan = Some(Check {
+            task: tokio::spawn(async move { snapshot.rescan_upload().await }),
+            cancelled: Arc::new(AtomicBool::new(false)),
+        });
     }
 
     pub fn upload_scan_ready(&self) -> bool {
-        self.upload_scan.as_ref().is_some_and(|scan| scan.0.is_finished())
+        self.upload_scan.as_ref().is_some_and(|scan| scan.task.is_finished())
+    }
+
+    pub fn upload_check_pending(&self) -> bool {
+        self.upload_check.is_some()
     }
 
     // The transfer loop polls a single task per open handle. A duplicated
@@ -104,7 +143,7 @@ impl TransferJob {
             return Ok(true);
         }
         if let Some(check) = &self.upload_check {
-            if !check.0.is_finished() {
+            if !check.task.is_finished() {
                 return Ok(false);
             }
             self.finish_upload_check().await?;
@@ -115,35 +154,34 @@ impl TransferJob {
             bail!(RESCAN);
         };
         if size == 0 || size > u64::from(u32::MAX) || !file.metadata().await?.is_file() {
-            if self.upload_hashes.contains_key(&number) {
+            if self.upload_hashes.contains_key(&number) || self.current_source_hash().is_some() {
                 bail!(RESCAN);
             }
             self.hashed_handle = Some(number);
             return Ok(true);
         }
-        let mut reader = file.try_clone().await?;
-        self.upload_check = Some(Check(tokio::spawn(async move {
-            hash_file(&mut reader, size).await
-        })));
+        let reader = file.try_clone().await?.into_std().await;
+        self.upload_check = Some(start_hash(reader, size));
         Ok(false)
     }
 
-    fn record_upload_hash(&mut self, number: i32, hash: [u8; 32]) -> ResultType<()> {
-        if self.upload_hashes.get(&number).is_some_and(|old| *old != hash) {
+    pub(super) async fn finish_upload_check(&mut self) -> ResultType<()> {
+        let actual = self.upload_check.take().ok_or_else(|| anyhow!(RESCAN))?.finish().await
+            .map_err(|_| anyhow!(RESCAN))?;
+        let number = self.file_num;
+        if self.upload_hashes.get(&number).is_some_and(|old| *old != actual)
+            || self.current_source_hash().is_some_and(|old| old != actual)
+        {
+            self.resume_failed = true;
             bail!(RESCAN);
         }
+        self.offered_hash = Some((number, actual));
         if !self.enable_overwrite_detection {
             // Legacy peers do not acknowledge individual files.
             self.upload_hashes.clear();
+            self.upload_hashes.insert(number, actual);
         }
-        self.upload_hashes.insert(number, hash);
-        Ok(())
-    }
-
-    async fn finish_upload_check(&mut self) -> ResultType<()> {
-        let actual = self.upload_check.take().ok_or_else(|| anyhow!(RESCAN))?.finish().await?;
-        self.record_upload_hash(self.file_num, actual)?;
-        self.hashed_handle = Some(self.file_num);
+        self.hashed_handle = Some(number);
         Ok(())
     }
 

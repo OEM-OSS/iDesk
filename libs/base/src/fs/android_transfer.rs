@@ -1,10 +1,11 @@
 use super::{
     android, android_descriptor::DocumentDescriptor, file_transfer_send_confirm_request,
-    DataSource, DataStream, DigestCheckResult, FileTransferBlock, FileTransferDigest,
+    DataSource, DataStream, DigestCheckResult, FileDigest, FileTransferBlock, FileTransferDigest,
     FileTransferSendConfirmRequest, TransferJob, RESCAN,
 };
 use hbb_common::{anyhow::anyhow, bail, compress::decompress, ResultType};
 use serde_json::{json, Value};
+use std::convert::TryInto;
 use tokio::{
     fs::File,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -16,7 +17,7 @@ pub(super) struct DocumentTransfer {
     pub(super) receiver: bool,
     reader: Option<DocumentDescriptor>,
     pending: Option<PendingWrite>,
-    announced: Option<(i32, u64)>,
+    announced: Option<(i32, FileDigest)>,
     upload_overwrite_offered: Option<i32>,
     confirmed_file: Option<i32>,
     pub error: Option<String>,
@@ -45,7 +46,7 @@ impl TransferJob {
 
     pub async fn document_digest(
         &mut self,
-        can_resume: bool,
+        _can_resume: bool,
         digest: &FileTransferDigest,
     ) -> ResultType<DigestCheckResult> {
         if digest.id != self.id {
@@ -54,33 +55,50 @@ impl TransferJob {
         if self.document_transfer.pending.as_ref().is_some_and(|p| p.file_num == digest.file_num) {
             bail!("Unexpected digest for an active file");
         }
-        // Publish the previous document against its own announced length.
+        // Publish the previous document against its own announcement.
         self.finish_document().await?;
         let path = self.document_path(digest.file_num as usize)?;
         let state = &mut self.document_transfer;
         state.confirmed_file = None;
         state.upload_overwrite_offered = None;
         state.announced = None;
-        let resume = can_resume && self.is_resume;
+        // SAF has no durable staging identity. A fresh digest can restart
+        // from byte zero, but must never reuse an interrupted document.
         let request = digest.clone();
         let result = spawn_blocking(move || {
-            super::is_write_need_confirmation(resume, &path, &request)
+            super::is_write_need_confirmation(false, &path, &request)
         })
         .await??;
+        self.is_resume = false;
         if !self.is_remote && matches!(result, DigestCheckResult::NeedConfirm(_)) {
             state.upload_overwrite_offered = Some(digest.file_num);
         }
-        state.announced = Some((digest.file_num, digest.file_size));
+        state.announced = Some((digest.file_num, FileDigest {
+            size: digest.file_size,
+            modified: digest.last_modified,
+            content_sha256: digest.content_sha256.as_ref().try_into().ok(),
+            ..Default::default()
+        }));
         Ok(result)
     }
 
-    pub(super) fn confirm_document(&mut self, request: &FileTransferSendConfirmRequest) {
-        if request.id != self.id || self.document_transfer.pending.is_some() {
-            return;
+    pub(super) fn confirm_document(&mut self, request: &FileTransferSendConfirmRequest) -> bool {
+        if request.id != self.id {
+            return true;
+        }
+        if matches!(request.union, Some(file_transfer_send_confirm_request::Union::OffsetBlk(n)) if n != 0) {
+            // A forced offset must not leave an implicit overwrite offer active.
+            self.document_transfer.upload_overwrite_offered = None;
+            self.document_transfer.confirmed_file = None;
+            self.document_transfer.error = Some(RESCAN.to_owned());
+            return false;
+        }
+        if self.document_transfer.pending.is_some() {
+            return true;
         }
         if matches!(request.union, Some(file_transfer_send_confirm_request::Union::Skip(true))) {
-            if self.document_transfer.announced.is_some_and(|(number, _)| number != request.file_num) {
-                return;
+            if self.document_transfer.announced.as_ref().is_some_and(|(number, _)| *number != request.file_num) {
+                return true;
             }
             self.document_transfer.announced = None;
         }
@@ -93,6 +111,7 @@ impl TransferJob {
         self.document_transfer.confirmed_file = (overwrite
             && self.files.get(request.file_num as usize).is_some())
         .then_some(request.file_num);
+        true
     }
 
     fn document_path(&self, file_num: usize) -> ResultType<String> {
@@ -191,7 +210,7 @@ impl TransferJob {
             bail!("Document transfers must be restarted after interruption");
         }
         if self.enable_overwrite_detection
-            && self.document_transfer.announced.map(|(number, _)| number) != Some(block.file_num)
+            && self.document_transfer.announced.as_ref().map(|(number, _)| *number) != Some(block.file_num)
         {
             bail!(RESCAN);
         }
@@ -235,14 +254,18 @@ impl TransferJob {
         if let Some(error) = &self.document_transfer.error {
             bail!("{}", error);
         }
-        let Some(pending) = self.document_transfer.pending.take() else {
+        let state = &mut self.document_transfer;
+        let Some(pending) = state.pending.as_mut() else {
             return Ok(());
         };
-        // A delayed Skip can advance the job cursor while this descriptor is
-        // still open. Verify the file that actually owns the temporary data.
-        let expected = self.document_transfer.announced.take()
-            .and_then(|(number, size)| (number == pending.file_num).then_some(size));
-        let result = finish_write(pending, expected, self.enable_overwrite_detection).await;
+        // Keep the token on the job while hashing so a cancelled verification
+        // can still close and discard the exact temporary document.
+        let expected = state.announced.as_ref()
+            .and_then(|(number, digest)| (*number == pending.file_num).then_some(digest));
+        let checked = verify_write(pending, expected, self.enable_overwrite_detection).await;
+        state.announced = None;
+        let pending = state.pending.take().ok_or_else(|| anyhow!("No open document"))?;
+        let result = finish_write(pending, checked).await;
         if let Err(error) = &result {
             self.document_transfer.error = Some(error.to_string());
         }
@@ -250,6 +273,9 @@ impl TransferJob {
     }
 
     pub async fn cancel_document(&mut self) -> ResultType<()> {
+        self.document_transfer.announced = None;
+        self.document_transfer.confirmed_file = None;
+        self.document_transfer.upload_overwrite_offered = None;
         let Some(pending) = self.document_transfer.pending.take() else {
             return Ok(());
         };
@@ -315,32 +341,44 @@ async fn begin_write(path: String, file_num: i32, overwrite: bool) -> ResultType
     .await?
 }
 
-async fn finish_write(pending: PendingWrite, expected: Option<u64>, require_digest: bool) -> ResultType<()> {
+async fn verify_write(
+    pending: &mut PendingWrite,
+    expected: Option<&FileDigest>,
+    require_digest: bool,
+) -> ResultType<()> {
+    pending.file.flush().await?;
+    if (require_digest && expected.is_none()) || expected.is_some_and(|digest| pending.written != digest.size) {
+        bail!(RESCAN);
+    }
+    pending.file.sync_all().await?;
+    if let Some(hash) = expected.and_then(|digest| digest.content_sha256) {
+        // DocumentTree.begin opens the staging descriptor in rw mode. Hash
+        // its actual contents before closing the provider's error channel.
+        let actual = super::upload::hash_file(&mut pending.file, pending.written)
+            .await.map_err(|_| anyhow!(RESCAN))?;
+        if actual != hash {
+            bail!(RESCAN);
+        }
+    }
+    Ok(())
+}
+
+async fn finish_write(pending: PendingWrite, checked: ResultType<()>) -> ResultType<()> {
     let PendingWrite {
-        mut file,
+        file,
         descriptor,
         path,
         token,
-        written,
         ..
     } = pending;
-    let flushed: ResultType<()> = async {
-        file.flush().await?;
-        if (require_digest && expected.is_none()) || expected.is_some_and(|size| written != size) {
-            bail!(RESCAN);
-        }
-        file.sync_all().await?;
-        Ok(())
-    }
-    .await;
     drop(file);
-    let message = flushed
+    let message = checked
         .as_ref()
         .err()
         .map(ToString::to_string)
         .unwrap_or_default();
     let closed = descriptor.close(&message).await;
-    let result = match (flushed, closed) {
+    let result = match (checked, closed) {
         (Err(error), Err(close_error)) => Err(anyhow!(
             "{}; closing document failed: {}",
             error,
