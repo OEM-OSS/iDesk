@@ -1424,16 +1424,7 @@ fn logout_previous_account(url: url::Url, token: String) -> hbb_common::ResultTy
         builder = builder.use_preconfigured_tls(hbb_common::verifier::client_config(false)?);
     }
     if let Some(conf) = Config::get_socks() {
-        let address = if conf.proxy.contains("://") {
-            conf.proxy
-        } else {
-            format!("socks5://{}", conf.proxy)
-        };
-        let mut proxy = reqwest::Proxy::all(address)?;
-        if !conf.username.is_empty() && !conf.password.is_empty() {
-            proxy = proxy.basic_auth(&conf.username, &conf.password);
-        }
-        builder = builder.proxy(proxy);
+        builder = builder.proxy(crate::hbbs_http::configured_proxy(&conf)?);
     }
     let response = builder
         .build()?

@@ -163,7 +163,7 @@ impl ProxyScheme {
         Ok(ProxyScheme::Socks5 {
             addr,
             auth: None,
-            remote_dns: false,
+            remote_dns: true,
         })
     }
 
@@ -198,7 +198,7 @@ impl ProxyScheme {
         // Resolve URL to a host and port
         let to_addr = || {
             let addrs = url.socket_addrs(|| match url.scheme() {
-                "socks5" => Some(1080),
+                "socks5" | "socks5h" => Some(1080),
                 _ => None,
             })?;
             addrs
@@ -210,7 +210,7 @@ impl ProxyScheme {
         let mut scheme: Self = match url.scheme() {
             "http" => Self::http(&url[Position::BeforeHost..Position::AfterPort])?,
             "https" => Self::https(&url[Position::BeforeHost..Position::AfterPort])?,
-            "socks5" => Self::socks5(to_addr()?)?,
+            "socks5" | "socks5h" => Self::socks5(to_addr()?)?,
             e => return Err(ProxyError::UrlBadScheme(e.to_string())),
         };
 
@@ -290,21 +290,13 @@ pub trait IntoProxyScheme {
 
 impl<S: IntoUrl> IntoProxyScheme for S {
     fn into_proxy_scheme(self) -> Result<ProxyScheme, ProxyError> {
-        // validate the URL
-        let url = match self.as_str().into_url() {
-            Ok(ok) => ok,
-            Err(e) => {
-                match e {
-                    // If the string does not contain protocol headers, try to parse it using the socks5 protocol
-                    ProxyError::UrlParseScheme(_source) => {
-                        let try_this = format!("socks5://{}", self.as_str());
-                        try_this.into_url()?
-                    }
-                    _ => {
-                        return Err(e);
-                    }
-                }
-            }
+        // Preserve bare host:port configurations without reinterpreting a
+        // malformed or unsupported explicit scheme as a SOCKS host.
+        let raw = self.as_str();
+        let url = if raw.contains("://") {
+            raw.into_url()?
+        } else {
+            format!("socks5h://{raw}").into_url()?
         };
         ProxyScheme::parse(url)
     }
@@ -728,7 +720,18 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::ProxyScheme;
+    use super::{IntoProxyScheme, ProxyScheme};
+
+    #[test]
+    fn socks_variants_use_proxy_dns_and_reject_bad_explicit_urls() {
+        for raw in ["127.0.0.1:1080", "socks5://127.0.0.1", "socks5h://127.0.0.1"] {
+            assert!(matches!(raw.into_proxy_scheme(),
+                Ok(ProxyScheme::Socks5 { remote_dns: true, addr, .. }) if addr.port() == 1080));
+        }
+        for raw in ["socks5h://", "socks5://127.0.0.1:65536", "ftp://127.0.0.1"] {
+            assert!(raw.into_proxy_scheme().is_err());
+        }
+    }
 
     #[test]
     fn http_url_parses_hosts_and_ports() {

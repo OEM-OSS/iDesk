@@ -247,16 +247,7 @@ async fn discovery(scope: &Scope, old: Option<&Snapshot>) -> Option<(Pool, Optio
         builder = builder.use_preconfigured_tls(hbb_common::verifier::client_config(false).ok()?);
     }
     if let Some(conf) = Config::get_socks() {
-        let address = if conf.proxy.contains("://") {
-            conf.proxy
-        } else {
-            format!("socks5h://{}", conf.proxy)
-        };
-        let mut proxy = reqwest::Proxy::https(address).ok()?;
-        if !conf.username.is_empty() && !conf.password.is_empty() {
-            proxy = proxy.basic_auth(&conf.username, &conf.password);
-        }
-        builder = builder.proxy(proxy);
+        builder = builder.proxy(crate::hbbs_http::configured_proxy(&conf).ok()?);
     } else if Config::is_proxy() {
         return None;
     }
