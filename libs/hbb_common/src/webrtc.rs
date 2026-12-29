@@ -295,27 +295,95 @@ impl WebRTCStream {
     const ICE_POLICY_KEY: &'static str = "ice_policy";
     const ICE_POLICY_ALL: &'static str = "all";
 
-    #[inline]
-    fn get_key_for_sdp(sdp: &RTCSessionDescription) -> ResultType<String> {
-        let binding = sdp.unmarshal()?;
-        let Some(fingerprint) = binding.attribute("fingerprint") else {
-            // find fingerprint attribute in media descriptions
-            for media in &binding.media_descriptions {
-                if media.media_name.media != "application" {
-                    continue;
-                }
-                if let Some(fp) = media
-                    .attributes
-                    .iter()
-                    .find(|x| x.key == "fingerprint")
-                    .and_then(|x| x.value.clone())
-                {
-                    return Ok(fp);
-                }
-            }
-            return Err(anyhow::anyhow!("SDP fingerprint attribute not found"));
+    fn canonical_fingerprint(value: &str) -> Option<String> {
+        let (algorithm, bytes) = value.split_once([' ', '\t'])?;
+        let algorithm = algorithm.to_ascii_lowercase();
+        let count = match algorithm.as_str() {
+            "sha-256" => 32,
+            "sha-384" => 48,
+            "sha-512" => 64,
+            _ => return None,
         };
-        Ok(fingerprint.to_string())
+        let bytes = bytes.trim_matches(|c| c == ' ' || c == '\t');
+        if bytes.len() != count * 3 - 1 || !bytes.split(':').all(|byte| {
+            byte.len() == 2 && byte.bytes().all(|b| b.is_ascii_hexdigit())
+        }) {
+            return None;
+        }
+        Some(format!("{} {}", algorithm, bytes.to_ascii_uppercase()))
+    }
+
+    // The signature and the DTLS transport must bind to a single certificate.
+    // Inspect the wire lines too: a parser can ignore or fold a second attribute.
+    fn wire_fingerprint(raw: &str) -> Option<String> {
+        let mut application = false;
+        let mut in_scope = true;
+        let mut key = None;
+        for line in raw.split(['\r', '\n']).filter(|line| !line.is_empty()) {
+            if line.bytes().any(|b| b.is_ascii_control() && b != b'\t') {
+                return None;
+            }
+            let (kind, value) = line.split_once('=')?;
+            if kind.len() != 1 || !kind.as_bytes()[0].is_ascii_lowercase() {
+                return None;
+            }
+            match kind {
+                "m" => {
+                    let (media, rest) = value.split_once([' ', '\t'])?;
+                    if media.is_empty() || rest.trim().is_empty() {
+                        return None;
+                    }
+                    in_scope = media.eq_ignore_ascii_case("application");
+                    if in_scope {
+                        if application || media != "application" {
+                            return None;
+                        }
+                        application = true;
+                    }
+                }
+                "a" => {
+                    let name = value.trim_start().split(|c: char| {
+                        !c.is_ascii_alphanumeric() && c != '_'
+                    }).next()?;
+                    if name.eq_ignore_ascii_case("fingerprint") {
+                        if !in_scope || key.is_some() {
+                            return None;
+                        }
+                        key = Some(Self::canonical_fingerprint(value.strip_prefix("fingerprint:")?)?);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if application { key } else { None }
+    }
+
+    fn get_key_for_sdp(sdp: &RTCSessionDescription) -> ResultType<String> {
+        let key = Self::wire_fingerprint(&sdp.sdp)
+            .ok_or_else(|| anyhow::anyhow!("Invalid or ambiguous SDP fingerprint"))?;
+        let binding = sdp.unmarshal()?;
+        let mut attributes = binding.attributes.iter()
+            .chain(binding.media_descriptions.iter().flat_map(|m| m.attributes.iter()))
+            .filter(|a| a.key.eq_ignore_ascii_case("fingerprint"));
+        let parsed = attributes.next().and_then(|a| a.value.as_deref())
+            .and_then(Self::canonical_fingerprint);
+        if parsed.as_ref() != Some(&key) || attributes.next().is_some()
+            || binding.media_descriptions.iter().filter(|m| m.media_name.media == "application").count() != 1
+        {
+            return Err(anyhow::anyhow!("Inconsistent SDP fingerprint"));
+        }
+        Ok(key)
+    }
+
+    fn remote_description(json: &str, expected: RTCSdpType) -> ResultType<(RTCSessionDescription, String)> {
+        let mut sdp = serde_json::from_str::<RTCSessionDescription>(json)?;
+        if sdp.sdp_type != expected {
+            return Err(anyhow::anyhow!("Unexpected remote SDP type"));
+        }
+        // Pass the same unambiguous line boundaries to the native stack.
+        sdp.sdp = sdp.sdp.replace("\r\n", "\n").replace('\r', "\n").replace('\n', "\r\n");
+        let key = Self::get_key_for_sdp(&sdp)?;
+        Ok((sdp, key))
     }
 
     /// Process-local SESSIONS-map key: the DTLS fingerprint prefixed by role. An offerer and an
@@ -363,6 +431,7 @@ impl WebRTCStream {
     }
 
     #[inline]
+    #[cfg(test)]
     fn get_key_for_sdp_json(sdp_json: &str) -> ResultType<String> {
         if sdp_json.is_empty() {
             return Ok("".to_string());
@@ -602,8 +671,14 @@ impl WebRTCStream {
             Self::get_remote_offer(&remote_endpoint)?
         };
 
-        let mut key = Self::get_key_for_sdp_json(&remote_offer)?;
-        let start_local_offer = remote_offer.is_empty();
+        let start_local_offer = remote_endpoint.is_empty();
+        // Validate before looking up even a reusable cached session.
+        let (offer, mut key) = if start_local_offer {
+            (None, String::new())
+        } else {
+            let (sdp, key) = Self::remote_description(&remote_offer, RTCSdpType::Offer)?;
+            (Some(sdp), key)
+        };
         if !key.is_empty() {
             // Claim inside the lock: `close_if_abandoned` commits under it too, so this hit
             // either registers in time to call that close off, or finds the entry already rejected.
@@ -853,19 +928,19 @@ impl WebRTCStream {
                 log::debug!("Start webrtc with local key: {}", k);
                 Ok((k, endpoint))
             } else {
-                let sdp = serde_json::from_str::<RTCSessionDescription>(&remote_offer)?;
-                pc.set_remote_description(sdp.clone()).await?;
+                let sdp = offer.ok_or_else(|| anyhow::anyhow!("Missing remote offer"))?;
+                let size = sdp.sdp.len();
+                pc.set_remote_description(sdp).await?;
                 let answer = pc.create_answer(None).await?;
                 let endpoint = Self::trickle_endpoint(&answer, force_relay)?;
                 pc.set_local_description(answer).await?;
                 log::debug!(
                     "remote offer SDP received ({} bytes), local answer endpoint {} bytes",
-                    sdp.sdp.len(),
+                    size,
                     endpoint.len()
                 );
-                let k = Self::get_key_for_sdp(&sdp)?;
-                log::debug!("Start webrtc with remote key: {}", k);
-                Ok((k, endpoint))
+                log::debug!("Start webrtc with remote key: {}", key);
+                Ok((key.clone(), endpoint))
             }
         }
         .await;
@@ -1045,7 +1120,7 @@ impl WebRTCStream {
     pub async fn set_remote_endpoint(&self, endpoint: &str) -> ResultType<()> {
         let offer = Self::get_remote_offer(endpoint)?;
         log::debug!("WebRTC set remote sdp ({} bytes)", offer.len());
-        let sdp = serde_json::from_str::<RTCSessionDescription>(&offer)?;
+        let (sdp, _) = Self::remote_description(&offer, RTCSdpType::Answer)?;
         self.pc.set_remote_description(sdp).await?;
         Ok(())
     }
@@ -1799,6 +1874,39 @@ mod tests {
                 .contains("a=candidate:"),
             "encode_endpoint dropped the candidates it was handed"
         );
+    }
+
+    #[test]
+    fn require_a_unique_dtls_identity_in_all_remote_sections() {
+        use super::RTCSdpType;
+        let base = "v=0\no=- 1 2 IN IP4 0.0.0.0\ns=-\nt=0 0";
+        let app = "m=application 9 UDP/DTLS/SCTP webrtc-datachannel";
+        for bits in [256, 384, 512] {
+            let bytes = vec!["ab"; bits / 8].join(":");
+            let fp = format!("a=fingerprint:SHA-{bits} {bytes}");
+            let expected = format!("sha-{bits} {}", bytes.to_ascii_uppercase());
+            for sep in ["\r", "\n", "\r\n"] {
+                for raw in [format!("{base}\n{fp}\n{app}\n"), format!("{base}\n{app}\n{fp}\n")] {
+                    let raw = raw.replace('\n', sep);
+                    let json = serde_json::json!({"type":"answer", "sdp":raw}).to_string();
+                    assert_eq!(WebRTCStream::remote_description(&json, RTCSdpType::Answer).unwrap().1, expected);
+                    assert!(WebRTCStream::remote_description(&json, RTCSdpType::Offer).is_err());
+                }
+            }
+            let valid = format!("{base}\n{app}\n{fp}");
+            for extra in [
+                format!("{base}\n{fp}\n{app}\n{fp}"), format!("{valid}\r{fp}"),
+                format!("{valid}\n{app}"), format!("{base}\n{fp}"),
+                format!("{valid}\nm=audio 9 RTP/AVP 0\n{fp}"),
+                format!("{valid}\na=FINGERPRINT:sha-1 AA"),
+                format!("{valid}\na=fingerprint sha-256 ab"),
+                format!("{valid}\na= fingerprint :sha-256 ab"),
+                valid.replace("SHA-", "sha-1-"), valid.replace("ab", "g0"),
+                format!("{valid}:aa"), valid[..valid.len()-1].to_owned(),
+            ] {
+                assert!(WebRTCStream::wire_fingerprint(&extra).is_none());
+            }
+        }
     }
 
     #[test]
