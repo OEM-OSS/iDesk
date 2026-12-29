@@ -127,6 +127,34 @@ fn is_valid_capture_frame_length(shmem_len: usize, frame_len: usize) -> bool {
     frame_len > 0 && frame_len <= frame_capacity
 }
 
+// The caller holds the mapping lock and owns the published frame slot.
+// DXGI rows may include padding, but each row must contain all BGRA pixels.
+unsafe fn copy_capture_frame(
+    base: *const u8,
+    shmem_len: usize,
+    info: FrameInfo,
+    width: usize,
+    height: usize,
+    buffer: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    if info.width != width || info.height != height {
+        return Err(Error::from(ErrorKind::WouldBlock));
+    }
+    let len = info.length;
+    if width == 0 || height == 0 || !is_valid_capture_frame_length(shmem_len, len)
+        || len > isize::MAX as usize || len % height != 0
+        || len / height % 4 != 0 || len / height / 4 < width
+    {
+        return Err(Error::new(ErrorKind::InvalidData, "invalid portable BGRA frame"));
+    }
+    buffer.try_reserve(len.saturating_sub(buffer.len()))
+        .map_err(|_| Error::new(ErrorKind::Other, "cannot allocate portable frame"))?;
+    buffer.resize(len, 0);
+    std::ptr::copy_nonoverlapping(base.add(ADDR_CAPTURE_FRAME), buffer.as_mut_ptr(), len);
+    Ok(())
+}
+
 #[inline]
 fn write_ipc_token_to_shmem(shmem: &SharedMemory, token: &str) -> ResultType<()> {
     if !is_valid_portable_service_ipc_token(token) {
@@ -227,61 +255,37 @@ mod utils {
         CapturerPara, FrameInfo, SharedMemory, ADDR_CAPTURER_PARA, ADDR_CAPTURE_FRAME_INFO,
     };
 
-    #[inline]
-    pub fn i32_to_vec(i: i32) -> Vec<u8> {
-        i.to_ne_bytes().to_vec()
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    // Both mappings start on a page boundary. All counter slots are aligned
+    // i32s and are accessed atomically after mapping initialization.
+    pub unsafe fn load(ptr: *const u8) -> i32 {
+        (&*ptr.cast::<AtomicI32>()).load(Ordering::Acquire)
     }
 
-    #[inline]
-    pub fn ptr_to_i32(ptr: *const u8) -> i32 {
-        unsafe {
-            let v = slice::from_raw_parts(ptr, size_of::<i32>());
-            i32::from_ne_bytes([v[0], v[1], v[2], v[3]])
-        }
+    pub unsafe fn store(ptr: *mut u8, value: i32) {
+        (&*ptr.cast::<AtomicI32>()).store(value, Ordering::Release);
     }
 
-    #[inline]
-    pub fn counter_ready(counter: *const u8) -> bool {
-        unsafe {
-            let wptr = counter;
-            let rptr = counter.add(size_of::<i32>());
-            let iw = ptr_to_i32(wptr);
-            let ir = ptr_to_i32(rptr);
-            if ir != iw {
-                std::ptr::copy_nonoverlapping(wptr, rptr as *mut _, size_of::<i32>());
-                true
-            } else {
-                false
-            }
-        }
+    pub unsafe fn pending(counter: *mut u8) -> Option<i32> {
+        let written = load(counter);
+        (written != load(counter.add(size_of::<i32>()))).then_some(written)
     }
 
-    #[inline]
-    pub fn counter_equal(counter: *const u8) -> bool {
-        unsafe {
-            let wptr = counter;
-            let rptr = counter.add(size_of::<i32>());
-            let iw = ptr_to_i32(wptr);
-            let ir = ptr_to_i32(rptr);
-            iw == ir
-        }
+    pub unsafe fn consumed(counter: *mut u8, written: i32) {
+        store(counter.add(size_of::<i32>()), written);
     }
 
-    #[inline]
-    pub fn increase_counter(counter: *mut u8) {
-        unsafe {
-            let wptr = counter;
-            let rptr = counter.add(size_of::<i32>());
-            let iw = ptr_to_i32(counter);
-            let ir = ptr_to_i32(counter);
-            let iw_plus1 = if iw == i32::MAX { 0 } else { iw + 1 };
-            let v = i32_to_vec(iw_plus1);
-            std::ptr::copy_nonoverlapping(v.as_ptr(), wptr, size_of::<i32>());
-            if ir == iw_plus1 {
-                let v = i32_to_vec(iw);
-                std::ptr::copy_nonoverlapping(v.as_ptr(), rptr, size_of::<i32>());
-            }
+    pub unsafe fn increase_counter(counter: *mut u8) {
+        let rptr = counter.add(size_of::<i32>());
+        let next = |v: i32| if v == i32::MAX { 0 } else { v + 1 };
+        let mut written = next(load(counter));
+        // Never publish a value indistinguishable from an empty slot or
+        // update the consumer-owned read index on wraparound.
+        if written == load(rptr) {
+            written = next(written);
         }
+        store(counter, written);
     }
 
     #[inline]
@@ -442,6 +446,10 @@ pub mod server {
                 break;
             }
             unsafe {
+                if utils::pending(shmem.as_ptr().add(ADDR_CURSOR_COUNTER)).is_some() {
+                    std::thread::sleep(Duration::from_millis(15));
+                    continue;
+                }
                 let para = shmem.as_ptr().add(ADDR_CURSOR_PARA) as *mut CURSORINFO;
                 (*para).cbSize = size_of::<CURSORINFO>() as _;
                 let result = winuser::GetCursorInfo(para);
@@ -459,7 +467,6 @@ pub mod server {
         let mut last_current_display = usize::MAX;
         let mut last_timeout_ms: i32 = 33;
         let mut spf = Duration::from_millis(last_timeout_ms as _);
-        let mut first_frame_captured = false;
         let mut dxgi_failed_times = 0;
         let mut display_width = 0;
         let mut display_height = 0;
@@ -491,7 +498,6 @@ pub mod server {
                         Ok(mut v) => {
                             c = {
                                 last_current_display = current_display;
-                                first_frame_captured = false;
                                 if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
                                     dxgi_failed_times = 0;
                                     v.set_gdi();
@@ -531,11 +537,10 @@ pub mod server {
                         spf = Duration::from_millis(timeout_ms as _);
                     }
                 }
-                if first_frame_captured {
-                    if !utils::counter_equal(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER)) {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                        continue;
-                    }
+                // Recreating the capturer must also respect an in-flight copy.
+                if utils::pending(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER)).is_some() {
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                    continue;
                 }
                 match c.as_mut().map(|f| f.frame(spf)) {
                     Some(Ok(f)) => match f {
@@ -560,9 +565,8 @@ pub mod server {
                                 },
                             );
                             shmem.write(ADDR_CAPTURE_FRAME, f.data());
-                            shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
+                            utils::store(shmem.as_ptr().add(ADDR_CAPTURE_WOULDBLOCK), TRUE);
                             utils::increase_counter(shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER));
-                            first_frame_captured = true;
                             dxgi_failed_times = 0;
                         }
                         Frame::Texture(_) => {
@@ -585,11 +589,11 @@ pub mod server {
                             }
                             if dxgi_failed_times > MAX_DXGI_FAIL_TIME {
                                 c = None;
-                                shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(FALSE));
+                                utils::store(shmem.as_ptr().add(ADDR_CAPTURE_WOULDBLOCK), FALSE);
                                 std::thread::sleep(spf);
                             }
                         } else {
-                            shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
+                            utils::store(shmem.as_ptr().add(ADDR_CAPTURE_WOULDBLOCK), TRUE);
                         }
                     }
                     _ => {
@@ -989,6 +993,7 @@ pub mod client {
     }
 
     pub struct CapturerPortable {
+        frame_buf: Vec<u8>,
         width: usize,
         height: usize,
     }
@@ -1000,12 +1005,13 @@ pub mod client {
         {
             let mut option = SHMEM.lock().unwrap();
             if let Some(shmem) = option.as_mut() {
+                // Discard an old frame without zeroing memory under a producer.
                 unsafe {
-                    libc::memset(
-                        shmem.as_ptr().add(ADDR_CURSOR_PARA) as _,
-                        0,
-                        shmem.len().saturating_sub(ADDR_CURSOR_PARA) as _,
-                    );
+                    let counter = shmem.as_ptr().add(ADDR_CAPTURE_FRAME_COUNTER);
+                    if let Some(written) = utils::pending(counter) {
+                        utils::consumed(counter, written);
+                    }
+                    utils::store(shmem.as_ptr().add(ADDR_CAPTURE_WOULDBLOCK), TRUE);
                 }
                 utils::set_para(
                     shmem,
@@ -1015,7 +1021,6 @@ pub mod client {
                         timeout_ms: 33,
                     },
                 );
-                shmem.write(ADDR_CAPTURE_WOULDBLOCK, &utils::i32_to_vec(TRUE));
             }
             let (mut width, mut height) = (0, 0);
             if let Ok(displays) = display_service::try_get_displays() {
@@ -1024,7 +1029,7 @@ pub mod client {
                     height = display.height();
                 }
             }
-            CapturerPortable { width, height }
+            CapturerPortable { width, height, frame_buf: Vec::new() }
         }
     }
 
@@ -1049,45 +1054,23 @@ pub mod client {
                         },
                     );
                 }
-                if utils::counter_ready(base.add(ADDR_CAPTURE_FRAME_COUNTER)) {
-                    let frame_info_ptr = shmem.as_ptr().add(ADDR_CAPTURE_FRAME_INFO);
-                    let frame_info = frame_info_ptr as *const FrameInfo;
-                    let frame_len = (*frame_info).length;
-                    if !is_valid_capture_frame_length(shmem.len(), frame_len) {
-                        log::error!(
-                            "Portable service frame length exceeds shared memory capacity: frame_len={}, shmem_len={}, frame_addr={}",
-                            frame_len,
-                            shmem.len(),
-                            ADDR_CAPTURE_FRAME
-                        );
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "invalid portable service frame length".to_string(),
-                        ));
-                    }
-                    if (*frame_info).width != self.width || (*frame_info).height != self.height {
-                        log::info!(
-                            "skip frame, ({},{}) != ({},{})",
-                            (*frame_info).width,
-                            (*frame_info).height,
-                            self.width,
-                            self.height,
-                        );
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::WouldBlock,
-                            "wouldblock error".to_string(),
-                        ));
-                    }
-                    let frame_ptr = base.add(ADDR_CAPTURE_FRAME);
-                    let data = slice::from_raw_parts(frame_ptr, frame_len);
+                let counter = base.add(ADDR_CAPTURE_FRAME_COUNTER);
+                if let Some(written) = utils::pending(counter) {
+                    let info = base.add(ADDR_CAPTURE_FRAME_INFO).cast::<FrameInfo>().read_unaligned();
+                    // The producer waits on this slot until the entire copy
+                    // finishes. Discard stale or invalid frames without wedging it.
+                    let result = copy_capture_frame(
+                        base, shmem.len(), info, self.width, self.height, &mut self.frame_buf,
+                    );
+                    utils::consumed(counter, written);
+                    result?;
                     Ok(Frame::PixelBuffer(PixelBuffer::with_BGRA(
-                        data,
+                        &self.frame_buf,
                         self.width,
                         self.height,
                     )))
                 } else {
-                    let ptr = base.add(ADDR_CAPTURE_WOULDBLOCK);
-                    let wouldblock = utils::ptr_to_i32(ptr);
+                    let wouldblock = utils::load(base.add(ADDR_CAPTURE_WOULDBLOCK));
                     if wouldblock == TRUE {
                         Err(std::io::Error::new(
                             std::io::ErrorKind::WouldBlock,
@@ -1298,8 +1281,10 @@ pub mod client {
     fn get_cursor_info_(shmem: &mut SharedMemory, pci: PCURSORINFO) -> BOOL {
         unsafe {
             let shmem_addr_para = shmem.as_ptr().add(ADDR_CURSOR_PARA);
-            if utils::counter_ready(shmem.as_ptr().add(ADDR_CURSOR_COUNTER)) {
+            let counter = shmem.as_ptr().add(ADDR_CURSOR_COUNTER);
+            if let Some(written) = utils::pending(counter) {
                 std::ptr::copy_nonoverlapping(shmem_addr_para, pci as _, size_of::<CURSORINFO>());
+                utils::consumed(counter, written);
                 return TRUE;
             }
             FALSE
@@ -1458,6 +1443,47 @@ pub struct FrameInfo {
 #[cfg(test)]
 mod tests {
     use super::{is_valid_capture_frame_length, ADDR_CAPTURE_FRAME};
+
+    #[test]
+    fn published_counter_waits_for_ack_and_skips_the_reader_on_wrap() {
+        use super::{utils, ADDR_CAPTURE_FRAME_COUNTER, ADDR_CAPTURE_WOULDBLOCK, ADDR_CURSOR_COUNTER};
+        for offset in [ADDR_CAPTURE_FRAME_COUNTER, ADDR_CAPTURE_WOULDBLOCK, ADDR_CURSOR_COUNTER] {
+            assert_eq!(offset % std::mem::align_of::<std::sync::atomic::AtomicI32>(), 0);
+        }
+        let mut slots = [i32::MAX, 0];
+        let counter = slots.as_mut_ptr().cast::<u8>();
+        unsafe {
+            utils::increase_counter(counter);
+            assert_eq!(utils::pending(counter), Some(1));
+            assert_eq!(utils::pending(counter), Some(1));
+            utils::consumed(counter, 1);
+            assert_eq!(utils::pending(counter), None);
+            utils::increase_counter(counter);
+            assert_eq!(utils::pending(counter), Some(2));
+        }
+    }
+
+    #[test]
+    fn owned_frame_supports_padded_rows_and_rejects_bad_geometry() {
+        use super::{copy_capture_frame, FrameInfo};
+        use std::io::ErrorKind;
+        let mut mapping = vec![9u8; ADDR_CAPTURE_FRAME + 24];
+        let mut owned = Vec::new();
+        let copy = |data: &[u8], length, width, height, out: &mut Vec<u8>| unsafe {
+            copy_capture_frame(data.as_ptr(), data.len(), FrameInfo { length, width, height }, width, height, out)
+        };
+        copy(&mapping, 24, 2, 2, &mut owned).unwrap();
+        mapping.fill(0);
+        assert_eq!(owned, vec![9; 24]);
+        for (len, w, h) in [(0, 2, 2), (8, 2, 2), (17, 2, 2), (28, 2, 2),
+            (16, 0, 2), (16, 2, 0), (16, usize::MAX, 2)] {
+            assert_eq!(copy(&mapping, len, w, h, &mut owned).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
+        let info = FrameInfo { length: 16, width: 2, height: 2 };
+        let stale = unsafe { copy_capture_frame(mapping.as_ptr(), mapping.len(), info, 1, 2, &mut owned) };
+        assert_eq!(stale.unwrap_err().kind(), ErrorKind::WouldBlock);
+        assert_eq!(owned, vec![9; 24]);
+    }
 
     #[hbb_common::tokio::test(start_paused = true)]
     async fn portable_token_wait_allows_mapping_setup_only_for_a_pending_launch() {

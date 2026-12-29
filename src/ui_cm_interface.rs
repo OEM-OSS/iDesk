@@ -166,6 +166,8 @@ struct IpcTaskRunner<T: InvokeUiCM> {
     #[cfg(target_os = "windows")]
     file_transfer_enabled: bool,
     #[cfg(target_os = "windows")]
+    clipboard_enabled: bool,
+    #[cfg(target_os = "windows")]
     file_transfer_enabled_peer: bool,
     /// Read jobs for CM-side file reading (server to client transfers)
     read_jobs: Vec<fs::TransferJob>,
@@ -482,8 +484,30 @@ pub fn switch_back(id: i32) {
     };
 }
 
+#[cfg(any(target_os = "windows", test))]
+fn cliprdr_allowed(
+    authorized: bool,
+    context_enabled: bool,
+    file: bool,
+    clipboard: bool,
+    peer_enabled: bool,
+) -> bool {
+    authorized && context_enabled && file && clipboard && peer_enabled
+}
+
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 impl<T: InvokeUiCM> IpcTaskRunner<T> {
+    #[cfg(target_os = "windows")]
+    fn cliprdr_enabled(&self, authorized: bool) -> bool {
+        cliprdr_allowed(
+            authorized,
+            ContextSend::is_enabled(),
+            self.file_transfer_enabled,
+            self.clipboard_enabled,
+            self.file_transfer_enabled_peer,
+        )
+    }
+
     async fn run(&mut self) {
         use hbb_common::config::LocalConfig;
         use hbb_common::tokio::time::{self, Duration, Instant};
@@ -532,7 +556,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
 
         #[cfg(target_os = "windows")]
         {
-            if ContextSend::is_enabled() {
+            if self.cliprdr_enabled(is_authorized) {
                 log::debug!("Clipboard is enabled");
                 allow_err!(
                     self.stream
@@ -561,6 +585,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                     #[cfg(target_os = "windows")]
                                     {
                                         self.file_transfer_enabled = _file_transfer_enabled;
+                                        self.clipboard_enabled = clipboard;
                                     }
                                     self.running = true;
                                     break;
@@ -627,31 +652,29 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                 }
                                 #[cfg(target_os = "windows")]
                                 Data::ClipboardFile(_clip) => {
-                                    let is_stopping_allowed = _clip.is_beginning_message();
-                                    let is_clipboard_enabled = ContextSend::is_enabled();
-                                    let file_transfer_enabled = self.file_transfer_enabled;
-                                    let stop = !is_stopping_allowed && !(is_clipboard_enabled && file_transfer_enabled);
-                                    log::debug!(
-                                        "Process clipboard message from client peer, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}",
-                                        stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled);
-                                    if stop {
-                                        ContextSend::set_is_stopped();
-                                    } else {
-                                        if !is_authorized {
-                                            log::debug!("Clipboard message from client peer, but not authorized");
-                                            continue;
+                                    // Permission is required for every packet, including MonitorReady.
+                                    if !self.cliprdr_enabled(is_authorized) {
+                                        if is_authorized && _clip.is_stopping_allowed() {
+                                            ContextSend::set_is_stopped();
                                         }
-                                        let conn_id = self.conn_id;
-                                        let _ = ContextSend::proc(|context| -> ResultType<()> {
-                                            context.server_clip_file(conn_id, _clip)
-                                                .map_err(|e| e.into())
-                                        });
+                                        continue;
                                     }
+                                    let conn_id = self.conn_id;
+                                    let _ = ContextSend::proc(|context| -> ResultType<()> {
+                                        context.server_clip_file(conn_id, _clip)
+                                            .map_err(|e| e.into())
+                                    });
                                 }
                                 Data::ClipboardFileEnabled(_enabled) => {
                                     #[cfg(target_os = "windows")]
                                     {
+                                        let was_enabled = self.cliprdr_enabled(is_authorized);
                                         self.file_transfer_enabled_peer = _enabled;
+                                        if !was_enabled && self.cliprdr_enabled(is_authorized) {
+                                            allow_err!(self.stream.send(&Data::ClipboardFile(
+                                                clipboard::ClipboardFile::MonitorReady,
+                                            )).await);
+                                        }
                                     }
                                 }
                                 Data::Theme(dark) => {
@@ -755,6 +778,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                             #[cfg(target_os = "windows")]
                             if _name == "file" {
                                 self.file_transfer_enabled = *_enabled;
+                            } else if _name == "clipboard" {
+                                self.clipboard_enabled = *_enabled;
                             }
                         }
                         Data::Authorize => {
@@ -769,24 +794,17 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                     Some(_clip) => {
                         #[cfg(target_os = "windows")]
                         {
-                            let is_stopping_allowed = _clip.is_stopping_allowed();
-                            let is_clipboard_enabled = ContextSend::is_enabled();
-                            let file_transfer_enabled = self.file_transfer_enabled;
-                            let file_transfer_enabled_peer = self.file_transfer_enabled_peer;
-                            let stop = is_stopping_allowed && !(is_clipboard_enabled && file_transfer_enabled && file_transfer_enabled_peer);
-                            log::debug!(
-                                "Process clipboard message from clip, stop: {}, is_stopping_allowed: {}, is_clipboard_enabled: {}, file_transfer_enabled: {}, file_transfer_enabled_peer: {}",
-                                stop, is_stopping_allowed, is_clipboard_enabled, file_transfer_enabled, file_transfer_enabled_peer);
-                            if stop {
-                                ContextSend::set_is_stopped();
-                            } else {
-                                if _clip.is_beginning_message() && crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y" {
-                                    // If one way file transfer is enabled, don't send clipboard file to client
-                                    // Don't call `ContextSend::set_is_stopped()`, because it will stop bidirectional file copy&paste.
-                                } else {
-                                    allow_err!(self.tx.send(Data::ClipboardFile(_clip)));
+                            if !self.cliprdr_enabled(is_authorized) {
+                                if is_authorized && _clip.is_stopping_allowed() {
+                                    ContextSend::set_is_stopped();
                                 }
+                                continue;
                             }
+                            if _clip.is_beginning_message() && crate::get_builtin_option(OPTION_ONE_WAY_FILE_TRANSFER) == "Y" {
+                                // Keep the permitted incoming direction active.
+                                continue;
+                            }
+                            allow_err!(self.tx.send(Data::ClipboardFile(_clip)));
                         }
                     }
                     None => {
@@ -824,6 +842,8 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
             conn_id: 0,
             #[cfg(target_os = "windows")]
             file_transfer_enabled: false,
+            #[cfg(target_os = "windows")]
+            clipboard_enabled: false,
             #[cfg(target_os = "windows")]
             file_transfer_enabled_peer: false,
             read_jobs: Vec::new(),
@@ -982,6 +1002,21 @@ pub async fn start_listen<T: InvokeUiCM>(
     }
 }
 
+#[cfg(not(target_os = "ios"))]
+fn finish_cm_write(
+    tx: &UnboundedSender<Data>,
+    conn_id: i32,
+    id: i32,
+    message: Option<Message>,
+) {
+    let reply = message.and_then(|msg| {
+        msg.write_to_bytes()
+            .map_err(|e| log::error!("Cannot encode write result for {}: {}", id, e))
+            .ok()
+    });
+    allow_err!(tx.send(Data::WriteJobFinished { conn_id, id, reply }));
+}
+
 #[cfg(not(any(target_os = "ios")))]
 async fn handle_fs(
     fs: ipc::FS,
@@ -989,8 +1024,17 @@ async fn handle_fs(
     read_jobs: &mut Vec<fs::TransferJob>,
     tx: &UnboundedSender<Data>,
     tx_log: Option<&UnboundedSender<String>>,
-    _conn_id: i32,
+    current_conn_id: i32,
 ) {
+    if let ipc::FS::NewWrite { id, file_num, .. } | ipc::FS::ReadFile { id, file_num, .. } = &fs {
+        if fs::get_job_immutable(*id, write_jobs).is_some()
+            || fs::get_job_immutable(*id, read_jobs).is_some()
+        {
+            send_raw(fs::new_error(*id, "Duplicate transfer ID", *file_num), tx);
+            return;
+        }
+    }
+
     // Android is scoped-storage only, so every peer supplied path has to stay inside the
     // app workspace. This is the filesystem boundary, keep it enforced here even though
     // `Connection` rejects out-of-workspace requests earlier as well.
@@ -1020,7 +1064,9 @@ async fn handle_fs(
         if let Some((path, id, file_num, allow_empty)) = checked {
             if !crate::common::is_peer_path_allowed_async(path, allow_empty).await {
                 log::warn!("Reject file operation outside the app workspace: {}", path);
-                if id >= 0 {
+                if matches!(&fs, ipc::FS::NewWrite { .. }) {
+                    finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, "Permission denied", file_num)));
+                } else if id >= 0 {
                     send_raw(fs::new_error(id, "Permission denied", file_num), tx);
                 }
                 return;
@@ -1103,7 +1149,7 @@ async fn handle_fs(
             );
             if let Err(e) = job.set_files(file_entries) {
                 log::warn!("Reject unsafe transfer file list for {}: {}", path, e);
-                send_raw(fs::new_error(id, e, file_num), tx);
+                finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, e, file_num)));
                 return;
             }
             job.total_size = total_size;
@@ -1113,10 +1159,12 @@ async fn handle_fs(
         ipc::FS::CancelWrite { id } => {
             if let Some(mut job) = fs::remove_job(id, write_jobs) {
                 #[cfg(target_os = "android")]
-                if let Err(error) = job.cancel_document().await {
-                    send_raw(fs::new_error(id, error, job.file_num()), tx);
-                }
+                let reply = job.cancel_document().await.err()
+                    .map(|error| fs::new_error(id, error, job.file_num()));
+                #[cfg(not(target_os = "android"))]
+                let reply = None;
                 job.remove_download_file();
+                finish_cm_write(tx, current_conn_id, id, reply);
                 if let Some(tx) = tx_log {
                     if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
                         log::error!("error sending transfer job log via IPC: {}", e);
@@ -1130,10 +1178,10 @@ async fn handle_fs(
                     if let Some(log) = tx_log {
                         let _ = log.send(serialize_transfer_job(&job, false, false, &error.to_string()));
                     }
-                    send_raw(fs::new_error(id, error, file_num), tx);
+                    finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, error, file_num)));
                     return;
                 }
-                send_raw(fs::new_done(id, file_num), tx);
+                finish_cm_write(tx, current_conn_id, id, Some(fs::new_done(id, file_num)));
                 tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
             }
         }
@@ -1154,7 +1202,7 @@ async fn handle_fs(
                     );
                 }
                 tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &err)));
-                send_raw(fs::new_error(job.id(), err, file_num), tx);
+                finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, err, file_num)));
             }
         }
         ipc::FS::WriteBlock {
@@ -1187,7 +1235,7 @@ async fn handle_fs(
                             log::warn!("Failed to clean up document transfer {}: {}", id, error);
                         }
                     }
-                    send_raw(fs::new_error(id, err, failed_file), tx);
+                    finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, err, failed_file)));
                 }
             }
         }
@@ -1263,7 +1311,7 @@ async fn handle_fs(
                                         log::warn!("Failed to clean up document transfer {}: {}", id, error);
                                     }
                                 }
-                                send_raw(fs::new_error(id, err, file_num), &tx);
+                                finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, err, file_num)));
                             }
                         }
                     }
@@ -1822,6 +1870,110 @@ mod tests {
     use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel};
     use std::fs;
 
+    #[test]
+    fn cliprdr_requires_authorization_context_and_both_permissions_even_on_first_packet() {
+        for grants in 0..32 {
+            assert_eq!(
+                cliprdr_allowed(
+                    grants & 1 != 0,
+                    grants & 2 != 0,
+                    grants & 4 != 0,
+                    grants & 8 != 0,
+                    grants & 16 != 0,
+                ),
+                grants == 31,
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn duplicate_transfer_ids_never_replace_an_active_read_or_write() {
+        for existing_read in [false, true] {
+            let mut original = base::fs::TransferJob::default();
+            original.id = 11;
+            original.file_num = 3;
+            let (mut writes, mut reads) = (Vec::new(), Vec::new());
+            if existing_read {
+                reads.push(original);
+            } else {
+                writes.push(original);
+            }
+            let (tx, mut rx) = unbounded_channel();
+            for request in [
+                ipc::FS::NewWrite {
+                    path: String::new(),
+                    id: 11,
+                    file_num: 0,
+                    files: Vec::new(),
+                    overwrite_detection: false,
+                    total_size: 0,
+                    conn_id: 1,
+                },
+                ipc::FS::ReadFile {
+                    path: String::new(),
+                    id: 11,
+                    file_num: 0,
+                    include_hidden: false,
+                    conn_id: 1,
+                    overwrite_detection: false,
+                },
+            ] {
+                handle_fs(request, &mut writes, &mut reads, &tx, None, 1).await;
+                let Ok(Data::RawMessage(bytes)) = rx.try_recv() else {
+                    panic!("duplicate ID was not rejected");
+                };
+                let reply = Message::parse_from_bytes(&bytes).unwrap();
+                let error = reply.file_response().error();
+                assert_eq!(error.id, 11);
+                assert_eq!(error.error, "Duplicate transfer ID");
+                assert_eq!(reads.len() + writes.len(), 1);
+                let active = if existing_read { &reads } else { &writes };
+                assert_eq!(active[0].file_num(), 3);
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cm_write_failure_and_cancel_are_distinct_from_unrelated_errors() {
+        let (mut writes, mut reads) = (Vec::new(), Vec::new());
+        let (tx, mut rx) = unbounded_channel();
+        let invalid = ipc::FS::NewWrite {
+            path: String::new(),
+            id: 12,
+            file_num: 0,
+            files: vec![("../outside".into(), 0)],
+            overwrite_detection: false,
+            total_size: 1,
+            conn_id: 5,
+        };
+        handle_fs(invalid, &mut writes, &mut reads, &tx, None, 5).await;
+        assert!(writes.is_empty());
+        let raw = serde_json::to_vec(&rx.try_recv().unwrap()).unwrap();
+        let Data::WriteJobFinished { conn_id: 5, id: 12, reply: Some(bytes) } =
+            serde_json::from_slice::<Data>(&raw).unwrap()
+        else {
+            panic!("missing failed write acknowledgement");
+        };
+        let message = Message::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(message.file_response().error().id, 12);
+        assert!(!message.file_response().error().error.is_empty());
+
+        let mut retry = base::fs::TransferJob::default();
+        retry.id = 12;
+        writes.push(retry);
+        send_raw(base::fs::new_error(12, "rename failed", 0), &tx);
+        assert!(matches!(rx.try_recv(), Ok(Data::RawMessage(_))));
+        handle_fs(ipc::FS::CancelWrite { id: 12 }, &mut writes, &mut reads, &tx, None, 5).await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Data::WriteJobFinished { conn_id: 5, id: 12, reply: None })
+        ));
+        assert!(writes.is_empty());
+        assert!(rx.try_recv().is_err());
+    }
+
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[tokio::test]
     async fn cm_read_confirmation_only_applies_to_the_requested_file() {
@@ -1956,7 +2108,7 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dest);
 
-        let Ok(Data::RawMessage(bytes)) = rx.try_recv() else {
+        let Ok(Data::WriteJobFinished { conn_id: 0, id: 1, reply: Some(bytes) }) = rx.try_recv() else {
             panic!("no reply");
         };
         let reply = Message::parse_from_bytes(&bytes).unwrap();

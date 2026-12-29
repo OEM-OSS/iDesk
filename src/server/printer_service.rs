@@ -11,14 +11,14 @@ pub const NAME: &'static str = "remote-printer";
 const LIB_NAME_PRINTER_DRIVER_ADAPTER: &str = "printer_driver_adapter";
 
 // Return 0 if success, otherwise return error code.
-pub type Init = fn(tag_name: *const i8) -> i32;
-pub type Uninit = fn();
+pub type Init = unsafe extern "C" fn(tag_name: *const i8) -> i32;
+pub type Uninit = unsafe extern "C" fn();
 // dur_mills: Get the file generated in the last `dur_mills` milliseconds.
 // data: The raw prn data, xps format.
 // data_len: The length of the raw prn data.
-pub type GetPrnData = fn(dur_mills: u32, data: *mut *mut i8, data_len: *mut u32);
+pub type GetPrnData = unsafe extern "C" fn(dur_mills: u32, data: *mut *mut i8, data_len: *mut u32);
 // Free the prn data allocated by GetPrnData().
-pub type FreePrnData = fn(data: *mut i8);
+pub type FreePrnData = unsafe extern "C" fn(data: *mut i8);
 
 macro_rules! make_lib_wrapper {
     ($($field:ident : $tp:ty),+) => {
@@ -112,7 +112,8 @@ pub fn init(app_name: &str) -> ResultType<()> {
     };
 
     let tag_name = std::ffi::CString::new(app_name)?;
-    let ret = fn_init(tag_name.as_ptr());
+    // The wrapper lock keeps the adapter loaded throughout each call.
+    let ret = unsafe { fn_init(tag_name.as_ptr()) };
     if ret != 0 {
         bail!("Failed to init printer driver");
     }
@@ -122,25 +123,44 @@ pub fn init(app_name: &str) -> ResultType<()> {
 pub fn uninit() {
     let lib_wrapper = LIB_WRAPPER.lock().unwrap();
     if let Some(fn_uninit) = lib_wrapper.uninit.as_ref() {
-        fn_uninit();
+        unsafe { fn_uninit() };
     }
 }
 
 fn get_prn_data(dur_mills: u32) -> ResultType<Vec<u8>> {
     let lib_wrapper = LIB_WRAPPER.lock().unwrap();
-    if let Some(fn_get_prn_data) = lib_wrapper.get_prn_data.as_ref() {
+    if let (Some(get), Some(free)) = (lib_wrapper.get_prn_data, lib_wrapper.free_prn_data) {
         let mut data = std::ptr::null_mut();
         let mut data_len = 0u32;
-        fn_get_prn_data(dur_mills, &mut data, &mut data_len);
-        if data.is_null() || data_len == 0 {
+        unsafe { get(dur_mills, &mut data, &mut data_len) };
+        if data.is_null() {
             return Ok(Vec::new());
         }
+        if data_len as usize > isize::MAX as usize {
+            unsafe { free(data) };
+            bail!("Invalid printer data length");
+        }
+        // Copy the adapter's allocation before returning it to that same DLL.
         let bytes =
             Vec::from(unsafe { std::slice::from_raw_parts(data as *const u8, data_len as usize) });
-        lib_wrapper.free_prn_data.map(|f| f(data));
+        unsafe { free(data) };
         Ok(bytes)
     } else {
-        bail!("Failed to load func get_prn_file");
+        bail!("Failed to load get_prn_data or free_prn_data");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adapter_exports_use_c_abi() {
+        unsafe extern "C" fn init(_: *const i8) -> i32 { 0 }
+        unsafe extern "C" fn uninit() {}
+        unsafe extern "C" fn get(_: u32, _: *mut *mut i8, _: *mut u32) {}
+        unsafe extern "C" fn free(_: *mut i8) {}
+        let _: (Init, Uninit, GetPrnData, FreePrnData) = (init, uninit, get, free);
     }
 }
 

@@ -445,6 +445,13 @@ pub enum Data {
     #[cfg(windows)]
     ControlledSessionCount(usize),
     CmErr(String),
+    /// Terminal acknowledgement for one CM upload. A cancelled write has no
+    /// peer reply. Ordinary file operations can use the same ID independently.
+    WriteJobFinished {
+        conn_id: i32,
+        id: i32,
+        reply: Option<Vec<u8>>,
+    },
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error

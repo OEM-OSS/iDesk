@@ -435,7 +435,6 @@ pub struct Connection<'a> {
     // by peer
     disable_audio: bool,
     // by peer
-    #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
     enable_file_transfer: bool,
     // by peer
     audio_sender: Option<MediaSender>,
@@ -489,6 +488,7 @@ pub struct Connection<'a> {
     // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
     // cancelled or unknown jobs.
     cm_read_job_ids: HashSet<i32>,
+    cm_write_job_ids: HashSet<i32>,
     terminal_service_id: String,
     terminal_persistent: bool,
     // Used to avoid too many repeated scope violation warnings.
@@ -668,7 +668,6 @@ impl Connection<'_> {
             multi_ui_session: false,
             ip: "".to_owned(),
             disable_audio: false,
-            #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
             enable_file_transfer: false,
             disable_clipboard: false,
             disable_keyboard: false,
@@ -713,6 +712,7 @@ impl Connection<'_> {
             printer_data: Vec::new(),
             tx_post_seq,
             cm_read_job_ids: HashSet::new(),
+            cm_write_job_ids: HashSet::new(),
             terminal_service_id: "".to_owned(),
             terminal_persistent: false,
             scope_violation_messages: HashSet::new(),
@@ -891,6 +891,8 @@ impl Connection<'_> {
                                 }
                             } else if &name == "clipboard" {
                                 conn.clipboard = enabled;
+                                #[cfg(target_os = "windows")]
+                                conn.send_to_cm(ipc::Data::ClipboardFileEnabled(conn.cliprdr_enabled()));
                                 conn.send_permission(Permission::Clipboard, enabled).await;
                                 if let Some(s) = conn.server.upgrade().filter(|_| conn.authorized) {
                                     s.write().unwrap().subscribe(
@@ -917,6 +919,11 @@ impl Connection<'_> {
                                 }
                             } else if &name == "file" {
                                 conn.file = enabled;
+                                if !enabled {
+                                    conn.cancel_file_transfers();
+                                }
+                                #[cfg(target_os = "windows")]
+                                conn.send_to_cm(ipc::Data::ClipboardFileEnabled(conn.cliprdr_enabled()));
                                 conn.send_permission(Permission::File, enabled).await;
                                 #[cfg(feature = "unix-file-copy-paste")]
                                 if !enabled {
@@ -985,17 +992,26 @@ impl Connection<'_> {
                                 conn.send_permission(Permission::PrivacyMode, enabled).await;
                             }
                         }
+                        ipc::Data::WriteJobFinished { conn_id, id, reply } => {
+                            // Keep the ID reserved until CM acknowledges termination.
+                            // A late result must not release a newly reused ID.
+                            if conn_id == conn.inner.id() && conn.cm_write_job_ids.remove(&id)
+                                && conn.file_channel_enabled()
+                            {
+                                if let Some(bytes) = reply {
+                                    allow_err!(conn.stream.send_raw(bytes).await);
+                                }
+                            }
+                        }
                         ipc::Data::RawMessage(bytes) => {
-                            allow_err!(conn.stream.send_raw(bytes).await);
+                            // CM file responses may already be queued when permission is revoked.
+                            if conn.file_channel_enabled() {
+                                allow_err!(conn.stream.send_raw(bytes).await);
+                            }
                         }
                         #[cfg(target_os = "windows")]
                         ipc::Data::ClipboardFile(clip) => {
-                            if !conn.is_remote() {
-                                continue;
-                            }
-                            // The CM can send MonitorReady before this connection is authorized.
-                            if !conn.authorized {
-                                log::debug!("Discarding file clipboard message before authorization");
+                            if !conn.cliprdr_enabled() {
                                 continue;
                             }
                             match clip {
@@ -1091,7 +1107,7 @@ impl Connection<'_> {
                             }
                         }
                         ipc::Data::AllFilesResult { id, conn_id, path, result } => {
-                            if conn_id == conn.inner.id() {
+                            if conn_id == conn.inner.id() && conn.file_channel_enabled() {
                                 conn.handle_all_files_result(id, path, result).await;
                             }
                         }
@@ -2339,6 +2355,9 @@ impl Connection<'_> {
         self.send(msg_out).await;
         self.update_scoped_login_options().await;
         if let Some((dir, show_hidden)) = self.file_transfer.clone() {
+            if !self.file_channel_enabled() {
+                return false;
+            }
             self.keyboard = false;
             let is_existing_dir = !dir.is_empty() && std::path::Path::new(&dir).is_dir();
             #[cfg(target_os = "android")]
@@ -2509,6 +2528,47 @@ impl Connection<'_> {
         self.file && self.enable_file_transfer
     }
 
+    fn file_channel_enabled(&self) -> bool {
+        allow_file_channel(
+            self.authorized,
+            self.file,
+            self.enable_file_transfer,
+            self.file_transfer.is_some(),
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    fn cliprdr_enabled(&self) -> bool {
+        self.authorized && self.is_remote() && self.file_transfer_enabled() && self.clipboard_enabled()
+    }
+
+    fn cancel_file_transfers(&mut self) {
+        self.delayed_read_dir = None;
+        for cancel in file_cancellations(
+            &mut self.cm_read_job_ids,
+            &self.cm_write_job_ids,
+            self.inner.id(),
+        ) {
+            self.send_fs(cancel);
+        }
+        for job in std::mem::take(&mut self.read_jobs) {
+            if job.r#type == JobType::Printer {
+                self.read_jobs.push(job);
+            } else {
+                self.send_to_cm(ipc::Data::FileTransferLog((
+                    "transfer".to_string(),
+                    fs::serialize_transfer_job(&job, false, true, ""),
+                )));
+            }
+        }
+    }
+
+    fn transfer_id_in_use(&self, id: i32) -> bool {
+        self.cm_read_job_ids.contains(&id)
+            || self.cm_write_job_ids.contains(&id)
+            || fs::get_job_immutable(id, &self.read_jobs).is_some()
+    }
+
     #[cfg(feature = "unix-file-copy-paste")]
     fn can_sub_file_clipboard_service(&self) -> bool {
         self.clipboard_enabled()
@@ -2538,6 +2598,8 @@ impl Connection<'_> {
             privacy_mode: self.privacy_mode,
             from_switch: self.from_switch,
         });
+        #[cfg(target_os = "windows")]
+        self.send_to_cm(ipc::Data::ClipboardFileEnabled(self.cliprdr_enabled()));
     }
 
     #[inline]
@@ -2919,6 +2981,7 @@ impl Connection<'_> {
 
     fn reset_session_scope_for_login(&mut self) {
         self.file_transfer = None;
+        self.enable_file_transfer = false;
         self.view_camera = false;
         self.terminal = false;
         self.port_forward_address.clear();
@@ -3095,6 +3158,9 @@ impl Connection<'_> {
                         sleep(1.).await;
                         return false;
                     }
+                    // A dedicated file login opts in itself. Its scoped options omit
+                    // the desktop file-clipboard flag, including on older peers.
+                    self.enable_file_transfer = true;
                     self.file_transfer = Some((ft.dir, ft.show_hidden));
                 }
                 Some(login_request::Union::ViewCamera(_vc)) => {
@@ -3609,6 +3675,10 @@ impl Connection<'_> {
                 }
                 #[cfg(any(target_os = "windows", feature = "unix-file-copy-paste"))]
                 Some(message::Union::Cliprdr(clip)) => {
+                    #[cfg(target_os = "windows")]
+                    if !self.cliprdr_enabled() {
+                        return true;
+                    }
                     if let Some(cliprdr::Union::Files(files)) = &clip.union {
                         self.post_file_audit(
                             FileAuditType::RemoteReceive,
@@ -3688,15 +3758,7 @@ impl Connection<'_> {
                     }
                 }
                 Some(message::Union::FileAction(fa)) => {
-                    let mut handle_fa = self.file_transfer.is_some();
-                    if !handle_fa {
-                        if let Some(file_action::Union::Send(s)) = fa.union.as_ref() {
-                            if JobType::from_proto(s.file_type) == JobType::Printer {
-                                handle_fa = true;
-                            }
-                        }
-                    }
-                    if handle_fa {
+                    if self.file_channel_enabled() || is_printer_send(&fa) {
                         if self.delayed_read_dir.is_some() {
                             if let Some(file_action::Union::ReadDir(rd)) = fa.union {
                                 self.delayed_read_dir = Some((rd.path, rd.include_hidden));
@@ -3861,6 +3923,10 @@ impl Connection<'_> {
                             Some(file_action::Union::Send(s)) => {
                                 // server to client
                                 let id = s.id;
+                                if self.transfer_id_in_use(id) {
+                                    self.send(fs::new_error(id, "Duplicate transfer ID", s.file_num)).await;
+                                    return true;
+                                }
                                 let path = s.path.clone();
                                 let job_type = JobType::from_proto(s.file_type);
                                 match job_type {
@@ -3928,6 +3994,11 @@ impl Connection<'_> {
                             }
                             Some(file_action::Union::Receive(r)) => {
                                 // client to server
+                                if self.transfer_id_in_use(r.id) {
+                                    self.send(fs::new_error(r.id, "Duplicate transfer ID", r.file_num)).await;
+                                    return true;
+                                }
+                                self.cm_write_job_ids.insert(r.id);
                                 // note: 1.1.10 introduced identical file detection, which breaks original logic of send/recv files
                                 // whenever got send/recv request, check peer version to ensure old version of rustdesk
                                 let od = can_enable_overwrite_detection(get_version_number(
@@ -3988,12 +4059,15 @@ impl Connection<'_> {
                                 )));
                             }
                             Some(file_action::Union::Cancel(c)) => {
-                                self.send_fs(ipc::FS::CancelWrite { id: c.id });
-                                let _ = self.cm_read_job_ids.remove(&c.id);
-                                self.send_fs(ipc::FS::CancelRead {
-                                    id: c.id,
-                                    conn_id: self.inner.id(),
-                                });
+                                if self.cm_write_job_ids.contains(&c.id) {
+                                    self.send_fs(ipc::FS::CancelWrite { id: c.id });
+                                }
+                                if self.cm_read_job_ids.remove(&c.id) {
+                                    self.send_fs(ipc::FS::CancelRead {
+                                        id: c.id,
+                                        conn_id: self.inner.id(),
+                                    });
+                                }
                                 if let Some(job) = fs::remove_job(c.id, &mut self.read_jobs) {
                                     self.send_to_cm(ipc::Data::FileTransferLog((
                                         "transfer".to_string(),
@@ -4013,7 +4087,7 @@ impl Connection<'_> {
                                         offset_blk: r.offset_blk(),
                                         conn_id: self.inner.id(),
                                     });
-                                } else {
+                                } else if self.cm_write_job_ids.contains(&r.id) {
                                     if let Ok(sc) = r.write_to_bytes() {
                                         self.send_fs(ipc::FS::SendConfirm(sc));
                                     }
@@ -4039,8 +4113,8 @@ impl Connection<'_> {
                         }
                     }
                 }
-                Some(message::Union::FileResponse(fr)) => match fr.union {
-                    Some(file_response::Union::Block(block)) => {
+                Some(message::Union::FileResponse(fr)) if self.file_channel_enabled() => match fr.union {
+                    Some(file_response::Union::Block(block)) if self.cm_write_job_ids.contains(&block.id) => {
                         self.send_fs(ipc::FS::WriteBlock {
                             id: block.id,
                             file_num: block.file_num,
@@ -4048,13 +4122,13 @@ impl Connection<'_> {
                             compressed: block.compressed,
                         });
                     }
-                    Some(file_response::Union::Done(d)) => {
+                    Some(file_response::Union::Done(d)) if self.cm_write_job_ids.contains(&d.id) => {
                         self.send_fs(ipc::FS::WriteDone {
                             id: d.id,
                             file_num: d.file_num,
                         });
                     }
-                    Some(file_response::Union::Digest(d)) => self.send_fs(ipc::FS::CheckDigest {
+                    Some(file_response::Union::Digest(d)) if self.cm_write_job_ids.contains(&d.id) => self.send_fs(ipc::FS::CheckDigest {
                         id: d.id,
                         file_num: d.file_num,
                         file_size: d.file_size,
@@ -4062,7 +4136,7 @@ impl Connection<'_> {
                         is_upload: true,
                         is_resume: d.is_resume,
                     }),
-                    Some(file_response::Union::Error(e)) => {
+                    Some(file_response::Union::Error(e)) if self.cm_write_job_ids.contains(&e.id) => {
                         self.send_fs(ipc::FS::WriteError {
                             id: e.id,
                             file_num: e.file_num,
@@ -4169,18 +4243,24 @@ impl Connection<'_> {
                     #[cfg(feature = "flutter")]
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     Some(misc::Union::SwitchSidesRequest(s)) => {
-                        if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid.to_vec()[..]) {
-                            if crate::server::insert_pending_switch_sides_uuid(
-                                self.lr.my_id.clone(),
-                                uuid.clone(),
-                            ) {
-                                crate::run_me(vec![
-                                    "--connect",
-                                    &self.lr.my_id,
-                                    "--switch_uuid",
-                                    uuid.to_string().as_ref(),
-                                ])
-                                .ok();
+                        if !switch_sides_allowed(
+                            &self.lr.my_id,
+                            self.peer_keyboard_enabled(),
+                            config::is_incoming_only(),
+                            crate::platform::is_prelogin(),
+                        ) {
+                            return true;
+                        }
+                        if let Ok(uuid) = uuid::Uuid::from_slice(&s.uuid) {
+                            let id = &self.lr.my_id;
+                            if !insert_pending_switch_sides_uuid(id.clone(), uuid) {
+                                return true;
+                            }
+                            if let Err(err) = launch_switch_sides(id, &uuid) {
+                                // Consume the pending authorization without enabling replay.
+                                claim_pending_switch_sides_uuid(id, &uuid);
+                                log::warn!("Cannot launch switch sides: {}", err);
+                                return true;
                             }
                             self.on_close("switch sides", false).await;
                             return false;
@@ -4226,7 +4306,9 @@ impl Connection<'_> {
                             }
                             if self.file_transfer.is_some() {
                                 if let Some((dir, show_hidden)) = self.delayed_read_dir.take() {
-                                    self.read_dir(&dir, show_hidden);
+                                    if self.file_channel_enabled() {
+                                        self.read_dir(&dir, show_hidden);
+                                    }
                                 }
                             } else if self.view_camera {
                                 self.try_sub_camera_displays();
@@ -4307,6 +4389,9 @@ impl Connection<'_> {
                 }
                 Some(message::Union::PortForwardChannel(ch)) => self.handle_port_forward_channel(ch),
                 Some(message::Union::TerminalAction(action)) => {
+                    if !self.terminal || self.authed_conn_type() != Some(AuthConnType::Terminal) {
+                        return true;
+                    }
                     #[cfg(not(any(target_os = "android", target_os = "ios")))]
                     allow_err!(self.handle_terminal_action(action).await);
                     #[cfg(any(target_os = "android", target_os = "ios"))]
@@ -4404,9 +4489,8 @@ impl Connection<'_> {
                 }
                 Err(e) => {
                     log::error!("Failed to ensure primary token: {}", e);
-                    self.terminal_user_token = Some(TerminalUserToken::CurrentLogonUser(
-                        crate::terminal_service::UserToken::new(token as usize),
-                    ));
+                    self.terminal_user_token = None;
+                    return Some("Failed to get user token.");
                 }
             }
             None
@@ -5229,10 +5313,6 @@ impl Connection<'_> {
         if let Ok(q) = o.enable_file_transfer.enum_value() {
             if q != BoolOption::NotSet {
                 self.enable_file_transfer = q == BoolOption::Yes;
-                #[cfg(target_os = "windows")]
-                self.send_to_cm(ipc::Data::ClipboardFileEnabled(
-                    self.file_transfer_enabled(),
-                ));
                 #[cfg(feature = "unix-file-copy-paste")]
                 if !self.enable_file_transfer {
                     self.try_empty_file_clipboard();
@@ -5258,6 +5338,12 @@ impl Connection<'_> {
                     );
                 }
             }
+        }
+        #[cfg(target_os = "windows")]
+        if !Self::is_bool_option_not_set(o.enable_file_transfer)
+            || !Self::is_bool_option_not_set(o.disable_clipboard)
+        {
+            self.send_to_cm(ipc::Data::ClipboardFileEnabled(self.cliprdr_enabled()));
         }
         if let Ok(q) = o.disable_keyboard.enum_value() {
             if q != BoolOption::NotSet {
@@ -6256,7 +6342,7 @@ impl Connection<'_> {
             return None;
         }
         let allowed = match conn_type {
-            AuthConnType::Remote => true,
+            AuthConnType::Remote => !matches!(msg.union.as_ref(), Some(message::Union::TerminalAction(_))),
             AuthConnType::FileTransfer => Self::is_file_transfer_scoped_message(msg),
             AuthConnType::PortForward => Self::is_port_forward_scoped_message(msg),
             AuthConnType::ViewCamera => Self::is_view_camera_scoped_message(msg),
@@ -6643,6 +6729,63 @@ impl Connection<'_> {
 
         Ok(())
     }
+}
+
+fn allow_file_channel(authorized: bool, file: bool, peer_enabled: bool, file_session: bool) -> bool {
+    authorized && file && peer_enabled && file_session
+}
+
+fn is_printer_send(action: &FileAction) -> bool {
+    matches!(action.union.as_ref(), Some(file_action::Union::Send(s))
+        if JobType::from_proto(s.file_type) == JobType::Printer)
+}
+
+fn file_cancellations(
+    reads: &mut HashSet<i32>,
+    writes: &HashSet<i32>,
+    conn_id: i32,
+) -> Vec<ipc::FS> {
+    reads
+        .drain()
+        .map(|id| ipc::FS::CancelRead { id, conn_id })
+        .chain(writes.iter().map(|&id| ipc::FS::CancelWrite { id }))
+        .collect()
+}
+
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+fn switch_sides_allowed(id: &str, keyboard: bool, incoming_only: bool, prelogin: bool) -> bool {
+    keyboard && !incoming_only && !prelogin && !id.starts_with('-')
+        && crate::common::is_valid_untrusted_peer_id(id)
+}
+
+#[cfg(all(feature = "flutter", not(any(target_os = "android", target_os = "ios"))))]
+fn launch_switch_sides(id: &str, uuid: &uuid::Uuid) -> ResultType<()> {
+    let uuid_string = uuid.to_string();
+    let args = vec!["--connect", id, "--switch_uuid", &uuid_string];
+    #[cfg(windows)]
+    let child = crate::platform::run_as_user(args)?;
+    #[cfg(not(windows))]
+    let child = if unsafe { hbb_common::libc::geteuid() } == 0 {
+        #[cfg(target_os = "linux")]
+        {
+            let user = crate::platform::get_active_user_id_name();
+            if user.0.parse::<u32>().unwrap_or_default() == 0 || user.1.is_empty() || user.1 == "root" {
+                bail!("No active non-root session");
+            }
+            crate::platform::run_as_user(args, Some(user), None::<(&str, &str)>)?
+        }
+        // launchctl asuser changes the bootstrap context, not the process UID.
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("Refusing to start a switch-sides GUI as root")
+        }
+    } else {
+        Some(crate::run_me(args)?)
+    };
+    if let Some(child) = child {
+        super::CHILD_PROCESS.lock().unwrap().push(child);
+    }
+    Ok(())
 }
 
 #[cfg(feature = "flutter")]
@@ -7792,6 +7935,50 @@ mod test {
         assert_eq!(unauthorized_count(), 0);
     }
 
+    #[test]
+    fn file_traffic_requires_all_grants_except_the_in_memory_printer_send() {
+        for grants in 0..16 {
+            assert_eq!(
+                allow_file_channel(grants & 1 != 0, grants & 2 != 0, grants & 4 != 0, grants & 8 != 0),
+                grants == 15,
+            );
+        }
+        let printer = fs::new_send(1, JobType::Printer, "print".into(), 0, false);
+        let generic = fs::new_send(1, JobType::Generic, "print".into(), 0, false);
+        assert!(is_printer_send(printer.file_action()));
+        assert!(!is_printer_send(generic.file_action()));
+        assert!(!is_printer_send(&FileAction::new()));
+    }
+
+    #[test]
+    fn file_revocation_cancels_both_directions_and_reserves_writes_until_ack() {
+        let mut reads = HashSet::from([7]);
+        let mut writes = HashSet::from([8]);
+        let cancellations = file_cancellations(&mut reads, &writes, 19);
+        assert!(matches!(cancellations.as_slice(), [
+            ipc::FS::CancelRead { id: 7, conn_id: 19 },
+            ipc::FS::CancelWrite { id: 8 }
+        ]));
+        assert!(reads.is_empty());
+        assert!(writes.remove(&8));
+        assert!(file_cancellations(&mut reads, &writes, 19).is_empty());
+    }
+
+    #[cfg(feature = "flutter")]
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn switch_sides_requires_an_interactive_permitted_session_and_a_peer_id() {
+        for id in ["123456789", "user-name"] {
+            assert!(switch_sides_allowed(id, true, false, false));
+            assert!(!switch_sides_allowed(id, false, false, false));
+            assert!(!switch_sides_allowed(id, true, true, false));
+            assert!(!switch_sides_allowed(id, true, false, true));
+        }
+        for id in ["", "-k", "--install", "a b", "a\0b", "a\"b", "../id"] {
+            assert!(!switch_sides_allowed(id, true, false, false));
+        }
+    }
+
     #[cfg(feature = "flutter")]
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[test]
@@ -8197,7 +8384,10 @@ mod test {
                         msg(|m| m.set_screenshot_request(ScreenshotRequest::new())),
                         None,
                     ),
-                    (msg(|m| m.set_terminal_action(TerminalAction::new())), None),
+                    (
+                        msg(|m| m.set_terminal_action(TerminalAction::new())),
+                        Some("terminal_action"),
+                    ),
                     (
                         misc_msg(|m| m.set_switch_sides_request(SwitchSidesRequest::new())),
                         None,

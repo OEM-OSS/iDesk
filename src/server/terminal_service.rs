@@ -30,6 +30,7 @@ use super::terminal_helper::{
 const MAX_OUTPUT_BUFFER_SIZE: usize = 1024 * 1024; // 1MB per terminal
 const MAX_BUFFER_LINES: usize = 10000;
 const MAX_SERVICES: usize = 100; // Maximum number of persistent terminal services
+const MAX_SESSIONS_PER_SERVICE: usize = 16;
 const SERVICE_IDLE_TIMEOUT: Duration = Duration::from_secs(3600); // 1 hour idle timeout
 const CHANNEL_BUFFER_SIZE: usize = 500; // Channel buffer size. Max per-message size ~4KB (reader buffer), so worst case ~500*4KB ≈ 2MB/terminal. Increased from 100 to reduce data loss during disconnects.
 const COMPRESS_THRESHOLD: usize = 512; // Compress terminal data larger than this
@@ -106,32 +107,19 @@ pub fn generate_service_id() -> String {
     format!("ts_{}", uuid::Uuid::new_v4())
 }
 
+#[cfg(not(target_os = "windows"))]
 fn get_default_shell() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        // Use shared implementation from terminal_helper
-        super::terminal_helper::get_default_shell()
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        // First try the SHELL environment variable
-        if let Ok(shell) = std::env::var("SHELL") {
-            if !shell.is_empty() {
-                return shell;
-            }
+    if let Ok(shell) = std::env::var("SHELL") {
+        if !shell.is_empty() {
+            return shell;
         }
-
-        // Check for common shells in order of preference
-        let shells = ["/bin/bash", "/bin/zsh", "/bin/sh"];
-        for shell in &shells {
-            if std::path::Path::new(shell).exists() {
-                return shell.to_string();
-            }
-        }
-
-        // Final fallback to /bin/sh which should exist on all POSIX systems
-        "/bin/sh".to_string()
     }
+    for shell in ["/bin/bash", "/bin/zsh", "/bin/sh"] {
+        if std::path::Path::new(shell).exists() {
+            return shell.to_string();
+        }
+    }
+    "/bin/sh".to_string()
 }
 
 #[cfg(target_os = "macos")]
@@ -1151,6 +1139,12 @@ impl TerminalServiceProxy {
             return Ok(Some(response));
         }
 
+        // The caller holds the service lock through insertion. Reconnecting
+        // above consumes no new slot, even when the service is full.
+        if service.sessions.len() >= MAX_SESSIONS_PER_SERVICE {
+            return Err(anyhow!("Terminal session limit reached for this service"));
+        }
+
         // Windows with user_token: use helper process to run shell as the logged-in user
         // This solves the ConPTY + CreateProcessAsUserW incompatibility issue where
         // vim, Claude Code, and other TUI applications hang when ConPTY is created
@@ -1181,6 +1175,9 @@ impl TerminalServiceProxy {
         let pty_pair = pty_system.openpty(pty_size).context("Failed to open PTY")?;
 
         // Use default shell for the platform
+        #[cfg(target_os = "windows")]
+        let shell = super::terminal_helper::get_default_shell()?;
+        #[cfg(not(target_os = "windows"))]
         let shell = get_default_shell();
         log::debug!("Using shell: {}", shell);
 
@@ -2088,6 +2085,25 @@ impl TerminalServiceProxy {
 #[cfg(test)]
 mod tests {
     use super::{OutputBuffer, Utf8ChunkAccumulator, MAX_BUFFER_LINES};
+
+    #[test]
+    fn full_service_allows_reconnect_but_no_new_pty() {
+        use super::*;
+        let mut service = PersistentTerminalService::new("test".into(), true, false);
+        let proxy = TerminalServiceProxy::new("test".into(), Some(true), None);
+        for id in 1..=MAX_SESSIONS_PER_SERVICE as i32 {
+            service.sessions.insert(id, Arc::new(Mutex::new(TerminalSession::new(id, 24, 80))));
+        }
+        let mut open = OpenTerminal::new();
+        open.terminal_id = 1;
+        assert!(proxy.handle_open(&mut service, &open).unwrap().unwrap().opened().success);
+        open.terminal_id = MAX_SESSIONS_PER_SERVICE as i32 + 1;
+        assert!(proxy.handle_open(&mut service, &open).is_err());
+        assert_eq!(service.sessions.len(), MAX_SESSIONS_PER_SERVICE);
+        service.needs_session_sync = true;
+        assert!(proxy.handle_open(&mut service, &open).unwrap().unwrap().opened().success);
+        assert_eq!(service.sessions.len(), MAX_SESSIONS_PER_SERVICE);
+    }
 
     #[test]
     fn utf8_chunk_accumulator_buffers_leading_split_multibyte_output() {

@@ -5,6 +5,7 @@
 #include <xpsprint.h>
 #include <cstdio>
 #include <cstdint>
+#include <cwchar>
 #include <intrin.h>
 #include <string>
 #include <memory>
@@ -13,7 +14,7 @@
 #include <versionhelpers.h>
 #include <vector>
 #include <sddl.h>
-#include <memory>
+#include <mutex>
 
 #ifdef IDESK_SCITER
 // Share the runner's service operations without loading either UI framework.
@@ -34,17 +35,7 @@ extern "C" DWORD run_service_control()
 
 extern "C" uint32_t get_session_user_info(PWSTR bufin, uint32_t nin, uint32_t id);
 
-void flog(char const *fmt, ...)
-{
-    FILE *h = fopen("C:\\Windows\\temp\\test_idesk.log", "at");
-    if (!h)
-        return;
-    va_list arg;
-    va_start(arg, fmt);
-    vfprintf(h, fmt, arg);
-    va_end(arg);
-    fclose(h);
-}
+extern "C" void idesk_session_protocol_error(DWORD sessionId, DWORD error);
 
 static BOOL GetProcessUserName(DWORD processID, LPWSTR outUserName, DWORD inUserNameSize)
 {
@@ -247,47 +238,95 @@ extern "C"
         return IsWindows10OrGreater();
     }
 
-    HANDLE LaunchProcessWin(LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, BOOL show, DWORD *pDwTokenPid)
+    static bool interactive_user_token(HANDLE token, DWORD sessionId)
     {
-        HANDLE hProcess = NULL;
-        HANDLE hToken = NULL;
-        if (GetSessionUserTokenWin(&hToken, dwSessionId, as_user, pDwTokenPid))
-        {
-            STARTUPINFOW si;
-            ZeroMemory(&si, sizeof si);
-            si.cb = sizeof si;
-            si.dwFlags = STARTF_USESHOWWINDOW;
-            if (show)
-            {
-                si.lpDesktop = (LPWSTR)L"winsta0\\default";
-                si.wShowWindow = SW_SHOW;
-            }
-            wchar_t buf[MAX_PATH];
-            wcscpy_s(buf, MAX_PATH, cmd);
-            PROCESS_INFORMATION pi;
-            LPVOID lpEnvironment = NULL;
-            DWORD dwCreationFlags = DETACHED_PROCESS;
-            if (as_user)
-            {
+        DWORD actual = 0, size = 0;
+        alignas(TOKEN_USER) BYTE user[sizeof(TOKEN_USER) + SECURITY_MAX_SID_SIZE];
+        if (sessionId == 0 || sessionId == MAXDWORD ||
+            !GetTokenInformation(token, TokenSessionId, &actual, sizeof(actual), &size) ||
+            actual != sessionId ||
+            !GetTokenInformation(token, TokenUser, user, sizeof(user), &size))
+            return false;
+        PSID sid = reinterpret_cast<TOKEN_USER *>(user)->User.Sid;
+        if (!IsValidSid(sid) || IsWellKnownSid(sid, WinLocalSystemSid) ||
+            IsWellKnownSid(sid, WinLocalServiceSid) || IsWellKnownSid(sid, WinNetworkServiceSid))
+            return false;
 
-                CreateEnvironmentBlock(&lpEnvironment, // Environment block
-                                       hToken,         // New token
-                                       TRUE);          // Inheritance
-            }
-            if (lpEnvironment)
-            {
-                dwCreationFlags |= CREATE_UNICODE_ENVIRONMENT;
-            }
-            if (CreateProcessAsUserW(hToken, NULL, buf, NULL, NULL, FALSE, dwCreationFlags, lpEnvironment, NULL, &si, &pi))
-            {
-                CloseHandle(pi.hThread);
-                hProcess = pi.hProcess;
-            }
-            CloseHandle(hToken);
-            if (lpEnvironment)
-                DestroyEnvironmentBlock(lpEnvironment);
+        LPWSTR buffer = nullptr;
+        if (!WTSQuerySessionInformationW(WTS_CURRENT_SERVER_HANDLE, sessionId,
+                                         WTSConnectState, &buffer, &size))
+            return false;
+        std::unique_ptr<wchar_t, decltype(&WTSFreeMemory)> state(buffer, WTSFreeMemory);
+        return buffer && size >= sizeof(WTS_CONNECTSTATE_CLASS) &&
+               *reinterpret_cast<WTS_CONNECTSTATE_CLASS *>(buffer) == WTSActive;
+    }
+
+    HANDLE LaunchProcessWin(LPCWSTR application, LPCWSTR cmd, DWORD dwSessionId, BOOL as_user, BOOL show, DWORD *pDwTokenPid)
+    {
+        if (!application || !*application || !cmd || !*cmd)
+        {
+            SetLastError(ERROR_INVALID_PARAMETER);
+            return nullptr;
         }
-        return hProcess;
+        const size_t length = wcsnlen_s(cmd, 32767);
+        if (length >= 32767)
+        {
+            SetLastError(ERROR_FILENAME_EXCED_RANGE);
+            return nullptr;
+        }
+        std::vector<wchar_t> command;
+        try
+        {
+            command.assign(cmd, cmd + length + 1);
+        }
+        catch (...)
+        {
+            SetLastError(ERROR_NOT_ENOUGH_MEMORY);
+            return nullptr;
+        }
+        HANDLE hToken = NULL;
+        if (!GetSessionUserTokenWin(&hToken, dwSessionId, as_user, pDwTokenPid))
+            return nullptr;
+        if (as_user && !interactive_user_token(hToken, dwSessionId))
+        {
+            CloseHandle(hToken);
+            SetLastError(ERROR_ACCESS_DENIED);
+            return nullptr;
+        }
+
+        STARTUPINFOW si = {};
+        si.cb = sizeof si;
+        si.dwFlags = STARTF_USESHOWWINDOW;
+        if (as_user || show)
+            si.lpDesktop = const_cast<LPWSTR>(L"winsta0\\default");
+        si.wShowWindow = show ? SW_SHOW : SW_HIDE;
+        PROCESS_INFORMATION pi = {};
+        LPVOID lpEnvironment = nullptr;
+        DWORD dwCreationFlags = DETACHED_PROCESS;
+        if (as_user)
+        {
+            if (!CreateEnvironmentBlock(&lpEnvironment, hToken, FALSE) || !lpEnvironment)
+            {
+                const DWORD error = GetLastError();
+                CloseHandle(hToken);
+                SetLastError(error ? error : ERROR_INVALID_DATA);
+                return nullptr;
+            }
+            dwCreationFlags |= CREATE_UNICODE_ENVIRONMENT;
+        }
+        const BOOL started = CreateProcessAsUserW(hToken, application, command.data(), nullptr,
+            nullptr, FALSE, dwCreationFlags, lpEnvironment, nullptr, &si, &pi);
+        const DWORD error = started ? ERROR_SUCCESS : GetLastError();
+        CloseHandle(hToken);
+        if (lpEnvironment)
+            DestroyEnvironmentBlock(lpEnvironment);
+        if (!started)
+        {
+            SetLastError(error);
+            return nullptr;
+        }
+        CloseHandle(pi.hThread);
+        return pi.hProcess;
     }
 
     // Switch the current thread to the specified desktop
@@ -338,7 +377,6 @@ extern "C"
             return FALSE;
         }
         CloseDesktop(input);
-        // flog("%s %s\n", currentname, inputname);
         return strcmp(currentname, inputname) == 0 ? TRUE : FALSE;
     }
 
@@ -566,14 +604,12 @@ extern "C"
         DWORD bytes = 0;
         if (!WTSQuerySessionInformationA(
                 WTS_CURRENT_SERVER_HANDLE, session_id, WTSClientProtocolType, &buffer, &bytes)) {
-            flog("Failed to query protocol for session %lu: Windows error %lu\n",
-                session_id, GetLastError());
+            idesk_session_protocol_error(session_id, GetLastError());
             return false;
         }
         std::unique_ptr<char, decltype(&WTSFreeMemory)> protocol_info(buffer, WTSFreeMemory);
         if (!buffer || bytes < sizeof(USHORT)) {
-            flog("Failed to query protocol for session %lu: Windows error %lu\n",
-                session_id, static_cast<DWORD>(ERROR_INVALID_DATA));
+            idesk_session_protocol_error(session_id, ERROR_INVALID_DATA);
             return false;
         }
         return *reinterpret_cast<const USHORT *>(buffer) == WTS_PROTOCOL_TYPE_RDP;
@@ -955,63 +991,55 @@ typedef HRESULT(WINAPI *StartXpsPrintJobFunc)(
     IXpsPrintJobStream** documentStream,
     IXpsPrintJobStream** printTicketStream);
 
-static HMODULE xpsPrintModule = nullptr;
 static StartXpsPrintJobFunc StartXpsPrintJobPtr = nullptr;
 
-static bool InitXpsPrint()
+static HRESULT InitXpsPrint()
 {
-    if (xpsPrintModule == nullptr)
-    {
-        xpsPrintModule = LoadLibraryA("XpsPrint.dll");
-        if (xpsPrintModule == nullptr)
+    static std::once_flag once;
+    static HRESULT status = E_FAIL;
+    std::call_once(once, [] {
+        // Keep the successful module reference for the process lifetime.
+        // No concurrent print job can unload another job's function pointer.
+        HMODULE module = LoadLibraryExW(L"XpsPrint.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+        if (!module)
         {
-            flog("Failed to load XpsPrint.dll. Error: %d\n", GetLastError());
-            return false;
+            const DWORD error = GetLastError();
+            status = HRESULT_FROM_WIN32(error ? error : ERROR_MOD_NOT_FOUND);
+            return;
         }
-        
-        StartXpsPrintJobPtr = (StartXpsPrintJobFunc)GetProcAddress(xpsPrintModule, "StartXpsPrintJob");
-        if (StartXpsPrintJobPtr == nullptr)
+        StartXpsPrintJobPtr = reinterpret_cast<StartXpsPrintJobFunc>(
+            GetProcAddress(module, "StartXpsPrintJob"));
+        if (!StartXpsPrintJobPtr)
         {
-            flog("Failed to get StartXpsPrintJob function. Error: %d\n", GetLastError());
-            FreeLibrary(xpsPrintModule);
-            xpsPrintModule = nullptr;
-            return false;
+            const DWORD error = GetLastError();
+            status = HRESULT_FROM_WIN32(error ? error : ERROR_PROC_NOT_FOUND);
+            FreeLibrary(module);
+            return;
         }
-    }
-    return true;
+        status = S_OK;
+    });
+    return status;
 }
 #pragma warning(push)
 #pragma warning(disable : 4995)
 
-#define PRINT_XPS_CHECK_HR(hr, msg)                      \
-    if (FAILED(hr))                                      \
-    {                                                    \
-        _com_error err(hr);                              \
-        flog("%s Error: %s\n", msg, err.ErrorMessage()); \
-        return -1;                                       \
-    }
-
-    int PrintXPSRawData(LPWSTR printerName, BYTE *rawData, ULONG dataSize)
+    static HRESULT PrintXpsJob(LPCWSTR printerName, const BYTE *rawData, ULONG dataSize)
     {
-        // Check if XPS Print DLL is available
-        if (!InitXpsPrint())
-        {
-            flog("XPS Print functionality not available on this system\n");
-            return -1;
-        }
+        if (!printerName || !*printerName || !rawData || dataSize == 0)
+            return E_INVALIDARG;
+        HRESULT hr = InitXpsPrint();
+        if (FAILED(hr))
+            return hr;
 
-        BOOL isCoInitializeOk = FALSE;
-        HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
         if (hr == RPC_E_CHANGED_MODE)
         {
             hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
         }
-        if (hr == S_OK)
-        {
-            isCoInitializeOk = TRUE;
-        }
-        std::shared_ptr<int> coInitGuard(nullptr, [isCoInitializeOk](int *) {
-            if (isCoInitializeOk) CoUninitialize();
+        if (FAILED(hr))
+            return hr;
+        std::shared_ptr<int> coInitGuard(nullptr, [](int *) {
+            CoUninitialize();
         });
 
         IXpsOMObjectFactory *xpsFactory = nullptr;
@@ -1021,7 +1049,8 @@ static bool InitXpsPrint()
             CLSCTX_INPROC_SERVER,
             __uuidof(IXpsOMObjectFactory),
             reinterpret_cast<LPVOID *>(&xpsFactory));
-        PRINT_XPS_CHECK_HR(hr, "Failed to create XPS object factory.");
+        if (FAILED(hr) || !xpsFactory)
+            return FAILED(hr) ? hr : E_POINTER;
         std::shared_ptr<IXpsOMObjectFactory> xpsFactoryGuard(
             xpsFactory,
             [](IXpsOMObjectFactory *xpsFactory) {
@@ -1031,8 +1060,8 @@ static bool InitXpsPrint()
         HANDLE completionEvent = CreateEvent(nullptr, TRUE, FALSE, nullptr);
         if (completionEvent == nullptr)
         {
-            flog("Failed to create completion event. Last error: %d\n", GetLastError());
-            return -1;
+            const DWORD error = GetLastError();
+            return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
         }
         std::shared_ptr<HANDLE> completionEventGuard(
             &completionEvent,
@@ -1056,7 +1085,12 @@ static bool InitXpsPrint()
             &job,
             &jobStream,
             nullptr);
-        PRINT_XPS_CHECK_HR(hr, "Failed to start XPS print job.");
+        if (FAILED(hr) || !job || !jobStream)
+        {
+            if (jobStream) jobStream->Release();
+            if (job) job->Release();
+            return FAILED(hr) ? hr : E_POINTER;
+        }
 
         std::shared_ptr<IXpsPrintJobStream> jobStreamGuard(jobStream, [](IXpsPrintJobStream *jobStream) {
                 jobStream->Release();
@@ -1070,33 +1104,45 @@ static bool InitXpsPrint()
             job->Release();
         });
 
-        DWORD bytesWritten = 0;
-        hr = jobStream->Write(rawData, dataSize, &bytesWritten);
-        PRINT_XPS_CHECK_HR(hr, "Failed to write data to print job stream.");
+        ULONG offset = 0;
+        while (offset < dataSize)
+        {
+            const ULONG remaining = dataSize - offset;
+            ULONG written = 0;
+            hr = jobStream->Write(rawData + offset, remaining, &written);
+            if (FAILED(hr))
+                return hr;
+            if (!written || written > remaining)
+                return HRESULT_FROM_WIN32(ERROR_WRITE_FAULT);
+            offset += written;
+        }
 
         hr = jobStream->Close();
-        PRINT_XPS_CHECK_HR(hr, "Failed to close print job stream.");
+        if (FAILED(hr))
+            return hr;
 
         // Wait about 5 minutes for the print job to complete.
         DWORD waitMillis = 300 * 1000;
         DWORD waitResult = WaitForSingleObject(completionEvent, waitMillis);
         if (waitResult != WAIT_OBJECT_0)
         {
-            flog("Wait for print job completion failed. Last error: %d\n", GetLastError());
-            return -1;
+            const DWORD error = waitResult == WAIT_TIMEOUT ? ERROR_TIMEOUT : GetLastError();
+            return error ? HRESULT_FROM_WIN32(error) : E_FAIL;
         }
         jobOk = TRUE;
 
         return 0;
     }
 
-    void CleanupXpsPrint()
+    HRESULT PrintXPSRawData(LPCWSTR printerName, const BYTE *rawData, ULONG dataSize)
     {
-        if (xpsPrintModule != nullptr)
+        try
         {
-            FreeLibrary(xpsPrintModule);
-            xpsPrintModule = nullptr;
-            StartXpsPrintJobPtr = nullptr;
+            return PrintXpsJob(printerName, rawData, dataSize);
+        }
+        catch (...)
+        {
+            return E_FAIL;
         }
     }
 
