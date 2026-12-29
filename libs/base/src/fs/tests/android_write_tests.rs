@@ -17,6 +17,20 @@ fn digest(number: i32, size: u64) -> FileTransferDigest {
 }
 
 pub(super) async fn upload_offers_are_single_use_and_file_specific(path: &str, output: &Path) {
+    for download in [false, true] {
+        for announced in [false, true] {
+            std::fs::write(output, b"original").unwrap();
+            let mut job = document_receiver(path, download);
+            if announced {
+                job.document_digest(false, &digest(0, 3)).await.unwrap();
+            }
+            confirm_overwrite(&mut job, 1).await;
+            let error = job.write(block(1, b"bad")).await.unwrap_err();
+            assert_eq!(error.to_string(), RESCAN);
+            assert_eq!(std::fs::read(output).unwrap(), b"original");
+        }
+    }
+
     for confirm in [false, true] {
         std::fs::write(output, b"original").unwrap();
         let mut job = document_receiver(path, false);
@@ -64,6 +78,8 @@ pub(super) async fn only_publish_announced_bytes(path: &str, output: &Path) {
             let mut skip = FileTransferSendConfirmRequest { id: 1, ..Default::default() };
             skip.set_skip(true);
             job.confirm(&skip).await;
+            assert_eq!(job.file_num, 0);
+            assert!(!job.file_skipped());
         }
         let error = match case {
             "eof" => job.write(block(0, b"")).await.unwrap_err(),

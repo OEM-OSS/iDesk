@@ -55,6 +55,7 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     } else {
         crate::read_custom_client(custom_client_config);
     }
+    base::fs::download::cleanup_staging();
     #[cfg(target_os = "android")]
     {
         // flexi_logger can't work when android_logger initialized.
@@ -3275,6 +3276,7 @@ pub mod server_side {
                 crate::read_custom_client(&custom_client_config);
             }
         }
+        base::fs::download::cleanup_staging();
         // MainService can be recreated while the Rust registration loop is
         // still alive. Refresh the service context and paths on each creation.
         static SERVER: std::sync::Once = std::sync::Once::new();

@@ -151,7 +151,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("empty_address_book_tip", "Oh dear, it appears that there are currently no peers listed in your address book."),
         ("Empty Username", "Empty username"),
         ("Empty Password", "Empty password"),
-        ("identical_file_tip", "This file is identical with the peer's one."),
+        ("identical_file_tip", "File size and modification time match. File contents have not been verified."),
         ("show_monitors_tip", "Show monitors in toolbar"),
         ("View Mode", "View mode"),
         ("verify_idesk_password_tip", "Verify iDesk password"),

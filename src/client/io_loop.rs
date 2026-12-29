@@ -388,6 +388,15 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         _ = status_timer.tick() => {
+                            // Complete the rescan on this loop. A cancellation removes
+                            // the owning row, so a reused transfer id cannot wake it.
+                            let ready = self.read_jobs.iter()
+                                .find(|job| job.upload_scan_ready()).map(|job| job.id());
+                            if let Some(id) = ready {
+                                if !self.handle_msg_from_ui(Data::ResumeJob((id, false)), &mut peer).await {
+                                    break;
+                                }
+                            }
                             if self.handler.is_restarting_remote_device()
                                 && last_recv_time.elapsed() >= RESTART_REMOTE_DEVICE_NO_DATA_TIMEOUT
                             {
@@ -1152,6 +1161,10 @@ impl<T: InvokeUiSession> Remote<T> {
                         match &job.data_source {
                             fs::DataSource::FilePath(_p) => {
                                 if !job.is_last_job {
+                                    return true;
+                                }
+                                if !job.upload_scan_ready() {
+                                    job.begin_upload_scan();
                                     return true;
                                 }
                                 if let Err(err) = job.resume_upload().await {
@@ -2147,7 +2160,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                             let mut overwrite_strategy =
                                                 job.default_overwrite_strategy();
                                             let mut offset = 0;
-                                            if digest.is_identical && job.is_resume {
+                                            if digest.is_identical && job.can_resume_upload(digest.file_num) {
                                                 if digest.transferred_size > 0 {
                                                     overwrite_strategy = Some(true);
                                                     let Some(checked) = checked_resume_offset(digest.transferred_size) else {

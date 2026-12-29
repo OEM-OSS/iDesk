@@ -15,6 +15,9 @@ use std::{
 };
 use tokio::{fs, io::AsyncWriteExt};
 
+mod ownership;
+pub use ownership::cleanup_staging;
+
 #[derive(Default, Debug)]
 pub(super) struct DownloadState {
     confirmation: Option<(i32, u32)>,
@@ -114,9 +117,10 @@ struct OwnedFile {
 
 #[derive(Debug)]
 struct StagingPair {
+    file_num: i32,
     data: OwnedFile,
     digest: OwnedFile,
-    alternate: bool,
+    ownership: Option<ownership::Registration>,
 }
 
 fn identity(file: &File) -> ResultType<(u64, u64)> {
@@ -135,14 +139,17 @@ fn identity(file: &File) -> ResultType<(u64, u64)> {
     #[cfg(windows)]
     {
         use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
-        use winapi::um::fileapi::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        use winapi::um::{
+            fileapi::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
+            winnt::FILE_ATTRIBUTE_REPARSE_POINT,
+        };
         let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
         if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) } == 0 {
             return Err(std::io::Error::last_os_error().into());
         }
         let info = unsafe { info.assume_init() };
-        if info.nNumberOfLinks != 1 {
-            bail!("hard-linked staging path");
+        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            bail!("linked staging path");
         }
         Ok((
             u64::from(info.dwVolumeSerialNumber),
@@ -236,18 +243,20 @@ pub(super) fn resume_size(target: &Path, digest: &FileTransferDigest) -> ResultT
 impl StagingPair {
     fn open(
         target: PathBuf,
+        file_num: i32,
         mut expected: super::FileDigest,
         offset: u64,
         overwrite: bool,
     ) -> ResultType<Self> {
         let resume = offset > 0;
         let (mut staging, mut digest) = sidecars(&target)?;
-        let alternate = !resume && overwrite
-            && (target.try_exists()? || staging.try_exists()? || digest.try_exists()?);
-        if alternate {
+        let private_id = (!resume && overwrite
+            && (target.try_exists()? || staging.try_exists()? || digest.try_exists()?))
+            .then(hbb_common::uuid::Uuid::new_v4);
+        if let Some(id) = private_id {
             // Approval covers the destination only. Leave any interrupted
             // transfer (or ordinary file with a reserved suffix) intact.
-            let unique = target.with_file_name(format!(".idesk-{}", hbb_common::uuid::Uuid::new_v4()));
+            let unique = target.with_file_name(format!(".idesk-{id}"));
             (staging, digest) = sidecars(&unique)?;
         }
         let mut options = OpenOptions::new();
@@ -297,7 +306,7 @@ impl StagingPair {
                 }
             }
         };
-        let mut pair = Self { data, digest: metadata, alternate };
+        let mut pair = Self { file_num, data, digest: metadata, ownership: None };
         if !resume {
             if let Err(err) = pair.digest.write_digest(&expected) {
                 pair.discard();
@@ -305,6 +314,15 @@ impl StagingPair {
             }
         }
         pair.verify()?;
+        if let Some(id) = private_id {
+            match ownership::Registration::create(id, &pair) {
+                Ok(registration) => pair.ownership = Some(registration),
+                Err(err) => {
+                    pair.discard();
+                    return Err(err);
+                }
+            }
+        }
         Ok(pair)
     }
 
@@ -335,11 +353,12 @@ impl StagingPair {
 impl DownloadState {
     pub(super) fn open(
         target: PathBuf,
+        file_num: i32,
         expected: super::FileDigest,
         offset: u64,
         overwrite: bool,
     ) -> ResultType<Self> {
-        StagingPair::open(target, expected, offset, overwrite).map(Self::holding)
+        StagingPair::open(target, file_num, expected, offset, overwrite).map(Self::holding)
     }
 
     // Keep ownership across task cancellation, handle cloning and publication
@@ -360,6 +379,10 @@ impl DownloadState {
     }
 
     pub(super) fn cancel(&mut self) {
+        self.confirmation = None;
+        self.offered_resume = None;
+        self.upload_overwrite_offered = None;
+        self.announced = None;
         if let Some(mut pair) = self.active.take() {
             pair.discard();
         }
@@ -369,7 +392,7 @@ impl DownloadState {
 impl Drop for DownloadState {
     fn drop(&mut self) {
         // Only the ordinary, deterministic pair can be resumed.
-        if self.active.as_ref().is_some_and(|pair| pair.alternate) {
+        if self.active.as_ref().is_some_and(|pair| pair.ownership.is_some()) {
             self.cancel();
         }
     }
@@ -396,15 +419,18 @@ impl TransferJob {
         can_resume: bool,
         digest: &FileTransferDigest,
     ) -> ResultType<DigestCheckResult> {
-        if self.data_stream.is_some() {
-            if self.file_num == digest.file_num {
+        if digest.id != self.id {
+            bail!("Wrong id");
+        }
+        if let Some(pair) = self.download.as_ref().and_then(|state| state.active.as_ref()) {
+            if pair.file_num == digest.file_num {
                 bail!("Unexpected digest for an active file");
             }
             self.finish_download()?;
         }
         let target = self.download_target(digest.file_num)?;
         let state = self.download.as_mut().ok_or_else(|| anyhow!("Missing file receiver"))?;
-        state.announced = Some((digest.file_num, digest.file_size));
+        state.announced = None;
         state.offered_resume = None;
         state.upload_overwrite_offered = None;
         state.confirmation = None;
@@ -431,6 +457,7 @@ impl TransferJob {
                 state.offered_resume = Some((digest.file_num, info.transferred_size));
             }
         }
+        state.announced = Some((digest.file_num, digest.file_size));
         Ok(result)
     }
 
@@ -441,6 +468,16 @@ impl TransferJob {
         let Some(download) = self.download.as_mut() else {
             return;
         };
+        // A delayed Skip must not withdraw the approval for an open writer.
+        if download.active.is_some() {
+            return;
+        }
+        if matches!(request.union, Some(file_transfer_send_confirm_request::Union::Skip(true))) {
+            if download.announced.is_some_and(|(number, _)| number != request.file_num) {
+                return;
+            }
+            download.announced = None;
+        }
         download.upload_overwrite_offered = None;
         download.confirmation = self.files.get(request.file_num as usize).and_then(|_| {
             let offset = match request.union {
@@ -491,7 +528,7 @@ impl TransferJob {
             staging_id: None,
         };
         let mut pending = tokio::task::spawn_blocking(move || {
-            DownloadState::open(target, expected, offset, confirmation == Some(0))
+            DownloadState::open(target, file_num, expected, offset, confirmation == Some(0))
         }).await??;
         let file = fs::File::from_std(pending.active_pair()?.data.file()?.try_clone()?);
         state.active = pending.active.take();
@@ -509,7 +546,13 @@ impl TransferJob {
         if block.file_num as usize >= self.files.len() {
             bail!("Wrong file number");
         }
-        if block.file_num != self.file_num || self.data_stream.is_none() {
+        let state = self.download.as_ref().ok_or_else(|| anyhow!("Missing file receiver"))?;
+        if self.enable_overwrite_detection
+            && state.announced.map(|(number, _)| number) != Some(block.file_num)
+        {
+            bail!(super::RESCAN);
+        }
+        if state.active.as_ref().map(|pair| pair.file_num) != Some(block.file_num) {
             self.start_download_file(block.file_num).await?;
         }
         let data = if block.compressed {
@@ -529,15 +572,19 @@ impl TransferJob {
 
     fn verify_download(&self, state: &DownloadState) -> ResultType<PathBuf> {
         let pair = state.active.as_ref().ok_or_else(|| anyhow!("Missing staging files"))?;
-        let target = self.download_target(self.file_num)?;
-        if target.try_exists()? && self.download_confirmation_offset(self.file_num) != Some(0) {
+        let target = self.download_target(pair.file_num)?;
+        if target.try_exists()? && self.download_confirmation_offset(pair.file_num) != Some(0) {
             bail!("Failed to save {}: overwrite requires confirmation", target.display());
         }
         pair.verify()?;
-        if let Some((number, size)) = state.announced {
-            if number == self.file_num && pair.data.file()?.metadata()?.len() != size {
+        let expected = state.announced
+            .and_then(|(number, size)| (number == pair.file_num).then_some(size));
+        if let Some(size) = expected {
+            if pair.data.file()?.metadata()?.len() != size {
                 bail!(super::RESCAN);
             }
+        } else if self.enable_overwrite_detection {
+            bail!(super::RESCAN);
         }
         if !self.is_remote {
             pair.data.file()?.sync_all()?;
@@ -547,7 +594,7 @@ impl TransferJob {
 
     pub fn finish_download(&mut self) -> ResultType<()> {
         let Some(state) = &self.download else { return Ok(()) };
-        if self.data_stream.is_none() {
+        if state.active.is_none() {
             return Ok(());
         }
         // Validate and sync before releasing the stream. A failed publication
@@ -557,6 +604,7 @@ impl TransferJob {
         let state = self.download.as_mut().unwrap();
         let pair = state.active.take().ok_or_else(|| anyhow!("Missing staging files"))?;
         let mut pending = DownloadState::holding(pair);
+        state.announced = None;
         state.confirmation = None;
         state.offered_resume = None;
         let target = verified?;
@@ -569,8 +617,8 @@ impl TransferJob {
         // No data sidecar remains after a successful rename.
         let mut published = pending.active.take().unwrap();
         published.digest.remove()?;
+        let modified = self.files[published.file_num as usize].modified_time;
         drop(published);
-        let modified = self.files[self.file_num as usize].modified_time;
         set_published_mtime(&target, modified);
         Ok(())
     }

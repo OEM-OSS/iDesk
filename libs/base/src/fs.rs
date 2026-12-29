@@ -37,6 +37,10 @@ mod android_transfer;
 mod android_descriptor;
 
 pub mod download;
+mod upload;
+#[cfg(test)]
+mod upload_tests;
+
 
 #[cfg(test)]
 #[path = "fs/download_tests.rs"]
@@ -465,6 +469,16 @@ pub struct TransferJob {
     // Only client uploads have a peer publication acknowledgement.
     #[serde(skip)]
     upload_cursor: Option<i32>,
+    #[serde(skip)]
+    upload_hashes: upload::SourceHashes,
+    #[serde(skip)]
+    hashed_handle: Option<i32>,
+    #[serde(skip)]
+    pending_upload_offset: Option<(i32, u64)>,
+    #[serde(skip)]
+    upload_check: Option<upload::Check<[u8; 32]>>,
+    #[serde(skip)]
+    upload_scan: Option<upload::Check<Vec<FileEntry>>>,
     // Last file with a payload, not just EOF, a resume offset or a skip.
     #[serde(skip)]
     upload_payload: Option<i32>,
@@ -477,6 +491,10 @@ type TransferManifest = Vec<(String, u64, u64)>;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct TransferJobMeta {
+    #[serde(default)]
+    cursor_version: u8,
+    #[serde(default, skip_serializing_if = "upload::SourceHashes::is_empty")]
+    upload_hashes: upload::SourceHashes,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manifest: Option<TransferManifest>,
     #[serde(default)]
@@ -646,6 +664,8 @@ impl TransferJob {
         let is_file_receiver = is_file_receiver
             && !matches!(&data_source, DataSource::FilePath(path) if android::is_path(path));
         Self {
+            #[cfg(any(target_os = "android", all(test, unix)))]
+            document_transfer: android_transfer::DocumentTransfer::receiver(),
             id,
             r#type,
             remote,
@@ -963,6 +983,12 @@ impl TransferJob {
         if self.open_data_stream().await? {
             return Ok(());
         }
+        if self.upload_cursor.is_some()
+            && (!self.enable_overwrite_detection || self.file_confirmed())
+            && !self.prepare_upload_handle().await?
+        {
+            return Ok(());
+        }
         if self.r#type == JobType::Generic
             && self.enable_overwrite_detection
             && !self.file_confirmed()
@@ -1005,6 +1031,22 @@ impl TransferJob {
             }
         }
 
+        if self.upload_cursor.is_some() && self.hashed_handle != Some(self.file_num)
+            && self.data_stream.is_some()
+        {
+            if self.bind_upload_handle().await.is_err() {
+                self.resume_failed = true;
+                bail!(RESCAN);
+            }
+        }
+        if let Some((number, offset)) = self.pending_upload_offset.take() {
+            if number != self.file_num || self.hashed_handle != Some(number)
+                || self.seek_stream(number as usize, offset).await.is_err()
+            {
+                self.resume_failed = true;
+                bail!(RESCAN);
+            }
+        }
         let file_num = self.file_num as usize;
         let name = match &self.data_source {
             DataSource::FilePath(p) => {
@@ -1100,7 +1142,8 @@ impl TransferJob {
             file_num: self.file_num,
             last_modified,
             file_size,
-            is_resume: self.is_resume,
+            is_resume: self.is_resume
+                && (self.upload_cursor.is_none() || self.can_resume_upload(self.file_num)),
             ..Default::default()
         });
         msg.set_file_response(resp);
@@ -1184,6 +1227,8 @@ impl TransferJob {
 
     pub fn set_file_skipped(&mut self) -> bool {
         log::debug!("skip file {} in job {}", self.file_num, self.id);
+        self.upload_check.take();
+        self.pending_upload_offset = None;
         self.data_stream.take();
         self.set_file_confirmed(false);
         self.set_file_is_waiting(false);
@@ -1193,6 +1238,25 @@ impl TransferJob {
     }
 
     async fn set_stream_offset(&mut self, file_num: usize, offset: u64) -> ResultType<()> {
+        if self.upload_cursor.is_some() {
+            if !self.file_is_waiting() || self.file_confirmed()
+                || !self.can_resume_upload(self.file_num)
+            {
+                bail!(RESCAN);
+            }
+            let entry = self.files.get(file_num).ok_or_else(|| anyhow!(RESCAN))?;
+            if offset > entry.size || self.get_current_digest().await? != (entry.modified_time, entry.size) {
+                bail!(RESCAN);
+            }
+            // Only start the second hash after the peer confirms. Its reader
+            // shares the file position, so defer the seek until it has finished.
+            self.pending_upload_offset = Some((self.file_num, offset));
+            return Ok(());
+        }
+        self.seek_stream(file_num, offset).await
+    }
+
+    async fn seek_stream(&mut self, file_num: usize, offset: u64) -> ResultType<()> {
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             if let Err(error) = self.seek_document(offset).await {
@@ -1224,15 +1288,13 @@ impl TransferJob {
 
     pub async fn confirm(&mut self, r: &FileTransferSendConfirmRequest) -> bool {
         #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() {
+        if self.is_document() && self.document_transfer.receiver {
             self.confirm_document(r);
+            return true;
         }
         if self.is_file_receiver() {
             self.confirm_download(r);
-            // Open receiver resume streams in write() so validation errors reach the caller.
-            if matches!(r.union, Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) if offset > 0) {
-                return true;
-            }
+            return true;
         }
         if self.file_num() != r.file_num {
             // This branch will always be hit if:
@@ -1276,6 +1338,14 @@ impl TransferJob {
         if self.file_num < 0 || matches.next().is_some() {
             bail!(RESCAN);
         }
+        // Old upload cursors could advance past an unpublished file. Never
+        // upgrade an unsafe saved row just because the UI saved it again.
+        if !self.is_remote && meta.cursor_version < 2 && self.file_num > 0 {
+            bail!(RESCAN);
+        }
+        if !self.is_remote && meta.cursor_version == 2 {
+            self.upload_hashes = meta.upload_hashes;
+        }
         self.saved_manifest = meta.manifest;
         self.is_last_job = true;
         Ok(())
@@ -1318,6 +1388,7 @@ impl TransferJob {
             if let Some(sent) = self.upload_payload {
                 if sent < file_num {
                     self.upload_cursor = Some(sent);
+                    self.upload_hashes.retain(|number, _| *number >= sent);
                 }
             }
         }
@@ -1355,11 +1426,10 @@ impl TransferJob {
     }
 
     pub async fn resume_upload(&mut self) -> ResultType<()> {
-        let source = self.data_source.to_meta();
-        let hidden = self.show_hidden;
-        let files = tokio::task::spawn_blocking(move || get_recursive_files(&source, hidden))
-            .await.map_err(|err| anyhow!("{RESCAN} {err}"))??;
-        self.verify_manifest(&files)?;
+        let files = match self.upload_scan.take() {
+            Some(check) => check.finish().await?,
+            None => self.rescan_upload().await?,
+        };
         // Older saved jobs may already point past the unacknowledged last file.
         if self.upload_cursor.is_some() && self.file_num > 0 && self.file_num as usize == files.len() {
             self.file_num -= 1;
@@ -1378,6 +1448,8 @@ impl TransferJob {
     #[inline]
     pub fn gen_meta(&self) -> TransferJobMeta {
         TransferJobMeta {
+            cursor_version: 2,
+            upload_hashes: self.upload_hashes.clone(),
             manifest: if self.is_last_job || (self.is_resume && !self.resume_verified) {
                 self.saved_manifest.clone()
             } else if self.files.is_empty() {
@@ -1578,6 +1650,9 @@ pub async fn handle_read_jobs(
     let mut finished = Vec::new();
     for job in jobs.iter_mut() {
         if job.is_last_job || job.awaiting_upload_done() {
+            continue;
+        }
+        if job.upload_check.is_some() {
             continue;
         }
         match job.read().await {

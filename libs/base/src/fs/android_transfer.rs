@@ -13,12 +13,19 @@ use tokio::{
 
 #[derive(Debug, Default)]
 pub(super) struct DocumentTransfer {
+    pub(super) receiver: bool,
     reader: Option<DocumentDescriptor>,
     pending: Option<PendingWrite>,
     announced: Option<(i32, u64)>,
     upload_overwrite_offered: Option<i32>,
     confirmed_file: Option<i32>,
     pub error: Option<String>,
+}
+
+impl DocumentTransfer {
+    pub(super) fn receiver() -> Self {
+        Self { receiver: true, ..Self::default() }
+    }
 }
 
 #[derive(Debug)]
@@ -53,7 +60,7 @@ impl TransferJob {
         let state = &mut self.document_transfer;
         state.confirmed_file = None;
         state.upload_overwrite_offered = None;
-        state.announced = Some((digest.file_num, digest.file_size));
+        state.announced = None;
         let resume = can_resume && self.is_resume;
         let request = digest.clone();
         let result = spawn_blocking(move || {
@@ -63,12 +70,19 @@ impl TransferJob {
         if !self.is_remote && matches!(result, DigestCheckResult::NeedConfirm(_)) {
             state.upload_overwrite_offered = Some(digest.file_num);
         }
+        state.announced = Some((digest.file_num, digest.file_size));
         Ok(result)
     }
 
     pub(super) fn confirm_document(&mut self, request: &FileTransferSendConfirmRequest) {
-        if request.id != self.id {
+        if request.id != self.id || self.document_transfer.pending.is_some() {
             return;
+        }
+        if matches!(request.union, Some(file_transfer_send_confirm_request::Union::Skip(true))) {
+            if self.document_transfer.announced.is_some_and(|(number, _)| number != request.file_num) {
+                return;
+            }
+            self.document_transfer.announced = None;
         }
         self.document_transfer.upload_overwrite_offered = None;
         let overwrite = matches!(
@@ -176,6 +190,11 @@ impl TransferJob {
         if self.is_resume {
             bail!("Document transfers must be restarted after interruption");
         }
+        if self.enable_overwrite_detection
+            && self.document_transfer.announced.map(|(number, _)| number) != Some(block.file_num)
+        {
+            bail!(RESCAN);
+        }
         let path = self.document_path(block.file_num as usize)?;
         if self.document_transfer.pending.as_ref().map(|p| (p.file_num, &p.path))
             != Some((block.file_num, &path))
@@ -221,9 +240,9 @@ impl TransferJob {
         };
         // A delayed Skip can advance the job cursor while this descriptor is
         // still open. Verify the file that actually owns the temporary data.
-        let expected = self.document_transfer.announced
+        let expected = self.document_transfer.announced.take()
             .and_then(|(number, size)| (number == pending.file_num).then_some(size));
-        let result = finish_write(pending, expected).await;
+        let result = finish_write(pending, expected, self.enable_overwrite_detection).await;
         if let Err(error) = &result {
             self.document_transfer.error = Some(error.to_string());
         }
@@ -296,7 +315,7 @@ async fn begin_write(path: String, file_num: i32, overwrite: bool) -> ResultType
     .await?
 }
 
-async fn finish_write(pending: PendingWrite, expected: Option<u64>) -> ResultType<()> {
+async fn finish_write(pending: PendingWrite, expected: Option<u64>, require_digest: bool) -> ResultType<()> {
     let PendingWrite {
         mut file,
         descriptor,
@@ -307,7 +326,7 @@ async fn finish_write(pending: PendingWrite, expected: Option<u64>) -> ResultTyp
     } = pending;
     let flushed: ResultType<()> = async {
         file.flush().await?;
-        if expected.is_some_and(|size| written != size) {
+        if (require_digest && expected.is_none()) || expected.is_some_and(|size| written != size) {
             bail!(RESCAN);
         }
         file.sync_all().await?;

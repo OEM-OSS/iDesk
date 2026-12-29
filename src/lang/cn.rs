@@ -460,7 +460,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Empty Username", "空用户名"),
         ("Empty Password", "空密码"),
         ("Me", "我"),
-        ("identical_file_tip", "此文件与对方的一致"),
+        ("identical_file_tip", "文件大小和修改时间相同，尚未校验文件内容。"),
         ("show_monitors_tip", "在工具栏上显示监视器"),
         ("View Mode", "浏览模式"),
         ("verify_idesk_password_tip", "验证 iDesk 密码"),

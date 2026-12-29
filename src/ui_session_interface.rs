@@ -1485,6 +1485,7 @@ impl<T: InvokeUiSession> Session<T> {
                 continue;
             };
             job.remove("manifest");
+            job.remove("upload_hashes");
             let visible = value.to_string();
             self.load_last_job(
                 cnt,

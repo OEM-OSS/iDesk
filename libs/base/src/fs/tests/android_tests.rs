@@ -165,11 +165,12 @@ async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
         } else if output.exists() {
             std::fs::remove_file(output).unwrap();
         }
+        let name = if exists { "notes.txt" } else { "new.txt" };
         let mut job = TransferJob::new_write(
             1,
             JobType::Generic,
             String::new(),
-            DataSource::FilePath(format!("{path}/notes.txt").into()),
+            DataSource::FilePath(format!("{path}/{name}").into()),
             0,
             false,
             false,
@@ -177,13 +178,19 @@ async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
         )
         .with_files(vec![FileEntry::default()])
         .unwrap();
+        if overwrite_detection && !exists {
+            let digest = super::super::FileTransferDigest {
+                id: 1, file_size: b"replacement".len() as u64, ..Default::default()
+            };
+            assert!(matches!(
+                job.document_digest(false, &digest).await.unwrap(),
+                super::super::DigestCheckResult::NoSuchFile
+            ));
+        }
         let result = job.write(block(0, b"replacement")).await;
-        // Only legacy uploaders without detection may omit the prompt.
+        // Only legacy uploaders without detection may omit the digest.
         if exists && overwrite_detection {
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "Document overwrite requires confirmation"
-            );
+            assert_eq!(result.unwrap_err().to_string(), super::super::RESCAN);
             assert_eq!(std::fs::read(output).unwrap(), b"original");
         } else {
             result.unwrap();
