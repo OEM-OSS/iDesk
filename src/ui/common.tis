@@ -416,7 +416,7 @@ function httpRequest(url, type, params, _onSuccess, _onError, headers="") {
     if (type != #post) {
         stderr.println("only post ok");
     }
-    var scope = handler.get_local_option("account-scope");
+    var scope = handler.get_local_option("account-login-scope");
     if (headers && (url.indexOf(handler.get_api_server() + "/api/") != 0 ||
             headers != getHttpHeaders() || !handler.get_local_option("access_token"))) {
         _onError(translate("Invalid server configuration"), 0);
@@ -428,7 +428,7 @@ function httpRequest(url, type, params, _onSuccess, _onError, headers="") {
         if (status == " ") self.timer(0.1s, check_status);
         else {
             try {
-                if (scope != handler.get_local_option("account-scope") ||
+                if (scope != handler.get_local_option("account-login-scope") ||
                         (headers && headers != getHttpHeaders())) {
                     if (url.indexOf("/api/logout") < 0) {
                         _onError(translate("Invalid server configuration"), 0);

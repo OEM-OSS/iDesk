@@ -176,21 +176,28 @@ class UserModel {
     }
   }
 
-  Future<void> reset({bool resetOther = true}) async {
+  Future<bool> reset({bool resetOther = true}) async {
     _loginRevision++;
     final token = bind.mainGetLocalOption(key: 'access_token');
-    final clear = clearLocalModels(resetOther: resetOther, clearDisk: isWeb);
     if (isWeb) {
       await bind.mainSetLocalOption(key: 'access_token', value: '');
       await bind.mainSetLocalOption(key: 'user_info', value: '');
       await bind.mainSetLocalOption(key: 'verifier', value: '');
     } else if (token.isNotEmpty) {
-      // The Rust side compares the captured token, removes both caches, then
-      // revokes only that issuer in a worker with a two second timeout.
       await bind.mainSetLocalOption(key: 'account-logout', value: token);
+      final current = bind.mainGetLocalOption(key: 'access_token');
+      if (current.isNotEmpty) {
+        // A new login owns its own models. A failed write retains this one.
+        if (current == token) {
+          networkError.value = translate('local_logout_failed');
+          showToast(networkError.value, timeout: const Duration(seconds: 8));
+        }
+        return false;
+      }
     }
-    await clear;
+    await clearLocalModels(resetOther: resetOther, clearDisk: isWeb);
     onPeerContextChanged();
+    return true;
   }
 
   Future<void> clearLocalModels({bool resetOther = true, bool clearDisk = true}) async {
@@ -234,11 +241,8 @@ class UserModel {
     ]);
   }
 
-  Future<void> logOut({String? apiServer}) async {
-    if (!isWeb) {
-      await reset();
-      return;
-    }
+  Future<bool> logOut({String? apiServer}) async {
+    if (!isWeb) return reset();
     final tag = gFFI.dialogManager.showLoading(translate('Waiting'));
     final authHeaders = getHttpHeaders();
     await reset();
@@ -258,6 +262,7 @@ class UserModel {
     } finally {
       gFFI.dialogManager.dismissByTag(tag);
     }
+    return true;
   }
 
   /// throw [RequestException]

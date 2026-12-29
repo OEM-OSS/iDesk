@@ -2843,6 +2843,8 @@ impl LocalConfig {
             return;
         }
         let server = Config::server_scope();
+        // Serialize the epoch check and login replacement with config changes.
+        let _settings = CONFIG2.read().unwrap();
         let mut config = LOCAL_CONFIG.write().unwrap();
         if Config::peer_epoch() != expected_epoch {
             return;
@@ -2894,45 +2896,54 @@ impl LocalConfig {
         }
     }
 
-    pub fn clear_other_account(scope: &str) -> Option<(String, String)> {
+    pub fn clear_other_account(scope: &str) -> Result<Option<(String, String)>> {
         Self::clear_login(scope, None)
     }
 
-    pub fn sign_out(token: &str) -> Option<(String, String)> {
+    pub fn sign_out(token: &str) -> Result<Option<(String, String)>> {
         Self::clear_login("", Some(token))
     }
 
-    fn clear_login(scope: &str, expected: Option<&str>) -> Option<(String, String)> {
+    fn clear_login(scope: &str, expected: Option<&str>) -> Result<Option<(String, String)>> {
         let server = Config::server_scope();
         let mut config = LOCAL_CONFIG.write().unwrap();
         if config.account_matches_on(scope, &server)
             || !Self::LOGIN_KEYS.iter().any(|k| config.options.contains_key(*k))
             || expected.is_some_and(|value| config.options.get("access_token").map(String::as_str) != Some(value))
         {
-            return None;
+            return Ok(None);
         }
-        let mut disk = Self::load();
-        let same = config.same_login(&disk);
-        let issuer = config.options.get("account-scope").cloned().unwrap_or_default();
-        let token = config.options.get("access_token").cloned().unwrap_or_default();
-        for key in Self::LOGIN_KEYS {
-            disk.options.remove(key);
-        }
-        if same {
-            if disk.write_replacing(&config).is_err() {
-                log::error!("Local logout could not be persisted");
-            }
-            config.remove_session_cache();
-        }
-        for key in Self::LOGIN_KEYS {
-            config.options.remove(key);
-        }
+        let disk: Self = try_load_path(Config::file_("_local"))?;
+        let removed = config.clear_persisted_login(disk, Self::write_replacing)?;
         ACCOUNT_EPOCH.fetch_add(1, Ordering::AcqRel);
+        Ok(Some(removed))
+    }
+
+    fn clear_persisted_login(
+        &mut self,
+        disk: Self,
+        persist: impl FnOnce(&Self, &Self) -> Result<()>,
+    ) -> Result<(String, String)> {
+        // A profile refresh may have changed user_info in another window.
+        // Keep its other settings, and never delete a newer account's token.
+        let same = ["access_token", "account-scope", "account-server"]
+            .iter()
+            .all(|key| self.options.get(*key) == disk.options.get(*key));
+        let mut removed = (String::new(), String::new());
         if same {
-            Some((issuer, token))
-        } else {
-            Some(Default::default())
+            let mut next = disk.clone();
+            for key in Self::LOGIN_KEYS {
+                next.options.remove(key);
+            }
+            persist(&next, &disk).context("Local logout could not be persisted")?;
+            self.remove_session_cache();
+            removed.0 = self.options.get("account-scope").cloned().unwrap_or_default();
+            removed.1 = self.options.get("access_token").cloned().unwrap_or_default();
         }
+        for key in Self::LOGIN_KEYS {
+            self.options.remove(key);
+        }
+        Ok(removed)
     }
 
     fn load() -> LocalConfig {
@@ -4207,6 +4218,27 @@ mod tests {
         }
         assert_eq!(PeerConfig::load_in(&id, &a).password, first.password);
         fs::remove_file(a.path(&id)).unwrap();
+    }
+
+    #[test]
+    fn failed_logout_is_retryable_and_does_not_revoke_a_replacement() {
+        let mut current = LocalConfig::default();
+        current.options.insert("access_token".into(), "original".into());
+        let mut disk = current.clone();
+        disk.options.insert("user_info".into(), "refreshed".into());
+        let error = current.clear_persisted_login(disk.clone(), |next, previous| {
+            assert!(!next.options.contains_key("access_token"));
+            assert_eq!(previous.options["user_info"], "refreshed");
+            Err(anyhow::anyhow!("read-only"))
+        });
+        assert!(error.is_err());
+        assert_eq!(current.options["access_token"], "original");
+        let mut other = current.clone();
+        other.options.insert("access_token".into(), "replacement".into());
+        let mut stale = current.clone();
+        assert_eq!(stale.clear_persisted_login(other, |_, _| panic!("newer login")).unwrap().1, "");
+        assert_eq!(current.clear_persisted_login(disk, |_, _| Ok(())).unwrap().1, "original");
+        assert!(!current.options.contains_key("access_token"));
     }
 
     #[test]

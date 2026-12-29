@@ -805,6 +805,7 @@ pub static ref T: std::collections::HashMap<&'static str, &'static str> =
         ("Off", "關閉"),
         ("api_server_connection_tip", "自訂伺服器正在使用未加密的 HTTP。請聯絡管理員啟用 HTTPS。"),
         ("peer_session_conflict", "另一台伺服器上仍有此 ID 的工作階段。請先關閉該 ID 的舊工作階段，再連線至目前的伺服器。"),
+        ("local_logout_failed", "本機登出未能寫入磁碟，請檢查儲存權限後再試。"),
         ("service_fingerprint_changed", "伺服器位址或公鑰指紋已變更。請核實服務資訊後重新登入。"),
         ("Server settings changed. Please reconnect.", "伺服器設定已變更，請重新連線。"),
         ("api_server_empty_tip", "API 伺服器留空時，自訂伺服器預設使用 HTTP。請聯絡管理員啟用 HTTPS。"),

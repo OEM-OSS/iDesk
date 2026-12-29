@@ -1129,9 +1129,15 @@ Future<bool?> verificationCodeDialog(
 
 void logOutConfirmDialog() {
   gFFI.dialogManager.show((setState, close, context) {
-    submit() {
-      close();
-      gFFI.userModel.logOut();
+    var submitting = false;
+    submit() async {
+      if (submitting) return;
+      submitting = true;
+      try {
+        if (await gFFI.userModel.logOut()) close();
+      } finally {
+        submitting = false;
+      }
     }
 
     return CustomAlertDialog(

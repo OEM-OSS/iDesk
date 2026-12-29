@@ -1339,6 +1339,7 @@ pub fn get_webrtc_enabled(server: &str) -> bool {
 pub fn get_local_option(key: &str) -> String {
     match key {
         "account-scope" => return crate::ui_interface::account_scope(),
+        "account-login-scope" => return crate::ui_interface::login_scope(),
         "peer-scope" => return crate::ui_interface::peer_context(),
         "has-legacy-favorites" => {
             return String::from(if LocalConfig::has_legacy_favorites() { "Y" } else { "" });
