@@ -19,6 +19,7 @@ use tokio::{fs, io::AsyncWriteExt};
 pub(super) struct DownloadState {
     confirmation: Option<(i32, u32)>,
     offered_resume: Option<(i32, u64)>,
+    announced: Option<(i32, u64)>,
     active: Option<StagingPair>,
 }
 
@@ -298,13 +299,17 @@ impl TransferJob {
         can_resume: bool,
         digest: &FileTransferDigest,
     ) -> ResultType<DigestCheckResult> {
-        if self.file_num != digest.file_num && self.data_stream.is_some() {
+        if self.data_stream.is_some() {
+            if self.file_num == digest.file_num {
+                bail!("Unexpected digest for an active file");
+            }
             let result = self.finish_download();
             self.data_stream.take();
             result?;
         }
         let target = self.download_target(digest.file_num)?;
         let state = self.download.as_mut().ok_or_else(|| anyhow!("Missing file receiver"))?;
+        state.announced = Some((digest.file_num, digest.file_size));
         state.offered_resume = None;
         state.confirmation = None;
         let resume = can_resume && self.is_resume && !target.try_exists()?;
@@ -425,6 +430,11 @@ impl TransferJob {
             bail!("Failed to save {}: overwrite requires confirmation", target.display());
         }
         pair.verify()?;
+        if let Some((number, size)) = state.announced {
+            if number == self.file_num && pair.data.file.metadata()?.len() != size {
+                bail!(super::RESCAN);
+            }
+        }
         if !self.is_remote {
             pair.data.file.sync_all()?;
         }

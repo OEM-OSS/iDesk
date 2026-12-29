@@ -460,6 +460,8 @@ pub struct TransferJob {
     saved_manifest: Option<TransferManifest>,
     #[serde(skip)]
     resume_verified: bool,
+    #[serde(skip)]
+    resume_failed: bool,
 }
 
 // The index has meaning only within this ordered, complete snapshot.
@@ -884,6 +886,9 @@ impl TransferJob {
     /// Open the data stream for the current file.
     /// Returns Ok(true) if job is done, Ok(false) otherwise.
     async fn open_data_stream(&mut self) -> ResultType<bool> {
+        if self.resume_failed {
+            bail!(RESCAN);
+        }
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             return self.open_document_stream().await;
@@ -983,6 +988,9 @@ impl TransferJob {
     }
 
     pub async fn read(&mut self) -> ResultType<Option<FileTransferBlock>> {
+        if self.resume_failed {
+            bail!(RESCAN);
+        }
         if self.r#type == JobType::Generic {
             if self.enable_overwrite_detection && !self.file_confirmed() {
                 return Ok(None);
@@ -1150,7 +1158,7 @@ impl TransferJob {
 
     /// Get job error message, useful for getting status when job had finished
     pub fn job_error(&self) -> Option<String> {
-        if self.is_resume && self.is_remote && !self.resume_verified {
+        if self.resume_failed || (self.is_resume && self.is_remote && !self.resume_verified) {
             return Some(RESCAN.to_owned());
         }
         #[cfg(any(target_os = "android", all(test, unix)))]
@@ -1173,36 +1181,33 @@ impl TransferJob {
         true
     }
 
-    async fn set_stream_offset(&mut self, file_num: usize, offset: u64) {
+    async fn set_stream_offset(&mut self, file_num: usize, offset: u64) -> ResultType<()> {
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             if let Err(error) = self.seek_document(offset).await {
                 self.fail_document_read(error.to_string());
             }
-            return;
+            return Ok(());
         }
-        if file_num >= self.files.len() {
-            return;
+        let entry = self.files.get(file_num).ok_or_else(|| anyhow!(RESCAN))?;
+        let DataSource::FilePath(base) = &self.data_source else { bail!(RESCAN) };
+        self.resolve_entry_path(base, &entry.name).ok_or_else(|| anyhow!(RESCAN))?;
+        if !self.file_is_waiting() || offset > entry.size
+            || self.get_current_digest().await? != (entry.modified_time, entry.size)
+        {
+            bail!(RESCAN);
         }
-        if let DataSource::FilePath(p) = &self.data_source {
-            let entry = &self.files[file_num];
-            let Some(path) = self.resolve_entry_path(p, &entry.name) else {
-                return;
-            };
-            // This is the sending side. Never open a sibling staging file for writing.
-            let mut f = match File::open(&path).await {
-                Ok(file) => file,
-                Err(err) => {
-                    log::warn!("Failed to open source {}: {}", path.display(), err);
-                    return;
-                }
-            };
-            if f.seek(std::io::SeekFrom::Start(offset)).await.is_ok() {
-                self.data_stream = Some(DataStream::FileStream(f));
-                self.transferred += offset;
-                self.finished_size += offset;
-            }
+        // Seek the same handle that supplied the digest. Reopening a path can
+        // switch to a different file between the offer and its confirmation.
+        let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() else {
+            bail!(RESCAN);
+        };
+        if file.seek(std::io::SeekFrom::Start(offset)).await? != offset {
+            bail!(RESCAN);
         }
+        self.transferred += offset;
+        self.finished_size += offset;
+        Ok(())
     }
 
     pub async fn confirm(&mut self, r: &FileTransferSendConfirmRequest) -> bool {
@@ -1234,12 +1239,11 @@ impl TransferJob {
                     }
                 }
                 Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) => {
-                    self.set_file_confirmed(true);
-                    // If offset is greater than 0, we need to seek to the offset
-                    if offset > 0 {
-                        self.set_stream_offset(r.file_num as usize, offset as u64)
-                            .await;
+                    if offset > 0 && self.set_stream_offset(r.file_num as usize, u64::from(offset)).await.is_err() {
+                        self.resume_failed = true;
+                        return false;
                     }
+                    self.set_file_confirmed(true);
                 }
                 _ => {}
             }

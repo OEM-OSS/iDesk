@@ -459,3 +459,50 @@ fn unreadable_nested_entry_aborts_the_entire_scan() {
     assert!(get_recursive_files(&get_string(&dir.0), true)
         .unwrap_err().to_string().contains("rescan"));
 }
+
+#[tokio::test]
+async fn invalid_or_changed_source_cannot_restart_from_byte_zero_after_confirming_resume() {
+    let dir = DownloadDir::new();
+    let path = dir.0.join("source");
+    for case in ["past-end", "changed", "closed", "ok"] {
+        std::fs::write(&path, b"abcdefgh").unwrap();
+        let mut job = TransferJob::new_read(
+            1, JobType::Generic, "/dst".into(), DataSource::FilePath(path.clone()),
+            0, false, false, true,
+        ).unwrap();
+        assert!(job.init_data_stream_for_cm().await.unwrap().is_some());
+        match case {
+            "closed" => { job.data_stream.take(); }
+            "changed" => std::fs::write(&path, b"x").unwrap(),
+            _ => {}
+        }
+        let offset = if case == "past-end" { 9 } else { 3 };
+        if case == "ok" {
+            assert!(job.confirm(&approval(0, offset)).await);
+            let block = job.read().await.unwrap().unwrap();
+            assert_eq!(block.data.as_ref(), b"defgh");
+        } else {
+            assert!(!job.confirm(&approval(0, offset)).await);
+            assert!(job.read().await.is_err());
+            assert!(job.init_data_stream_for_cm().await.is_err());
+            assert_eq!(job.job_error().as_deref(), Some(RESCAN));
+        }
+    }
+}
+
+#[tokio::test]
+async fn early_done_cannot_publish_a_partial_file_over_a_confirmed_target() {
+    let dir = DownloadDir::new();
+    for mut job in [dir.job(), upload(&dir)] {
+        let target = dir.0.join("file.txt");
+        std::fs::write(&target, b"keep").unwrap();
+        let digest = FileTransferDigest { id: 1, file_size: 20, last_modified: 3, ..Default::default() };
+        job.download_digest(true, &digest).unwrap();
+        job.set_digest(20, 3);
+        job.confirm(&approval(0, 0)).await;
+        job.write(block()).await.unwrap();
+        assert!(job.finish_upload_file().await.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+        job.remove_download_file();
+    }
+}
