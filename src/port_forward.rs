@@ -16,41 +16,8 @@ use hbb_common::{
 };
 use base::message_proto::*;
 
-fn run_rdp(port: u16, name: &str) {
-    std::process::Command::new("cmdkey")
-        .arg("/delete:localhost")
-        .output()
-        .ok();
-    let username = std::env::var("rdp_username").unwrap_or_default();
-    let password = std::env::var("rdp_password").unwrap_or_default();
-    if !username.is_empty() || !password.is_empty() {
-        let mut args = vec!["/generic:localhost".to_owned()];
-        if !username.is_empty() {
-            args.push(format!("/user:{}", username));
-        }
-        if !password.is_empty() {
-            args.push(format!("/pass:{}", password));
-        }
-        std::process::Command::new("cmdkey")
-            .args(&args)
-            .output()
-            .ok();
-    }
-    // Keep using /v instead of a generated .rdp file: mstsc then preserves the
-    // user's Default.rdp settings and avoids unsigned-file warnings or policies.
-    match std::process::Command::new("mstsc")
-        .arg(format!("/v:localhost:{}", port))
-        .spawn()
-    {
-        Ok(child) => {
-            #[cfg(windows)]
-            crate::platform::set_rdp_window_title(child, name.to_owned());
-            #[cfg(not(windows))]
-            let _ = (child, name);
-        }
-        Err(err) => log::warn!("Failed to launch mstsc: {}", err),
-    }
-}
+#[cfg(windows)]
+pub(crate) mod rdp;
 
 // Show the peer identity with its hostname, using the ID when no alias exists.
 fn rdp_display_name(lc: &Arc<RwLock<LoginConfigHandler>>, id: &str) -> String {
@@ -81,12 +48,31 @@ pub async fn listen(
     remote_host: String,
     remote_port: i32,
 ) -> ResultType<()> {
-    let listener = tcp::new_listener(format!("127.0.0.1:{}", port), true).await?;
+    let is_rdp = port == 0;
+    #[cfg(windows)]
+    let rdp = is_rdp.then(rdp::Target::new);
+    #[cfg(windows)]
+    let host = rdp.as_ref().map(|session| session.host()).unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+    #[cfg(not(windows))]
+    let host = std::net::Ipv4Addr::LOCALHOST;
+    let listener = tcp::new_listener(format!("{}:{}", host, port), !is_rdp).await?;
     let addr = listener.local_addr()?;
     log::info!("listening on port {:?}", addr);
-    let is_rdp = port == 0;
+    let launch = || -> ResultType<()> {
+        let name = rdp_display_name(&lc, &id);
+        #[cfg(windows)]
+        if let Some(session) = &rdp {
+            session.launch(addr.port(), name, &lc.read().unwrap())?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            std::process::Command::new("mstsc").arg(format!("/v:{}", addr)).spawn()?;
+        }
+        Ok(())
+    };
     if is_rdp {
-        run_rdp(addr.port(), &rdp_display_name(&lc, &id));
+        launch()?;
     }
     let mut ui_receiver = ui_receiver;
     // One tunnel per mapping; the listener drops it on its way out, and that
@@ -142,12 +128,13 @@ pub async fn listen(
             }
             d = ui_receiver.recv() => {
                 match d {
-                    Some(Data::Close) => {
+                    Some(Data::Close) | None => {
                         break;
                     }
-                    Some(Data::NewRDP) => {
-                        println!("receive run_rdp from ui_receiver");
-                        run_rdp(addr.port(), &rdp_display_name(&lc, &id));
+                    Some(Data::NewRDP) if is_rdp => {
+                        if let Err(err) = launch() {
+                            interface.on_establish_connection_error(err.to_string());
+                        }
                     }
                     _ => {}
                 }

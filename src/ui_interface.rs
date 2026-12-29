@@ -1279,6 +1279,8 @@ pub(crate) fn notify_login_change(before: u64) {
     if before == Config::peer_epoch() {
         return;
     }
+    #[cfg(windows)]
+    crate::port_forward::rdp::retire_old_accounts();
     #[cfg(feature = "flutter")]
     {
         crate::flutter::sessions::retire_old_accounts();

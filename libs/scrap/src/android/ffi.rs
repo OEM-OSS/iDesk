@@ -137,6 +137,22 @@ pub extern "system" fn Java_ffi_FFI_onAudioFrameUpdate(
     }
 }
 
+fn clipboard_update(data: &[u8]) -> Option<(bool, MultiClipboards)> {
+    let (&side, payload) = data.split_first()?;
+    if payload.is_empty() {
+        return None;
+    }
+    Some((side == 1, MultiClipboards::parse_from_bytes(payload).ok()?))
+}
+
+#[test]
+fn rejects_empty_truncated_and_malformed_clipboard_frames() {
+    assert!(clipboard_update(&[]).is_none());
+    assert!(clipboard_update(&[1]).is_none());
+    assert!(clipboard_update(&[0, 0xff]).is_none());
+    assert!(clipboard_update(&[1, 0x0a, 0]).unwrap().0);
+}
+
 #[no_mangle]
 pub extern "system" fn Java_ffi_FFI_onClipboardUpdate(
     env: JNIEnv,
@@ -145,9 +161,11 @@ pub extern "system" fn Java_ffi_FFI_onClipboardUpdate(
 ) {
     if let Ok(data) = env.get_direct_buffer_address(&buffer) {
         if let Ok(len) = env.get_direct_buffer_capacity(&buffer) {
+            if data.is_null() || len < 2 {
+                return;
+            }
             let data = unsafe { std::slice::from_raw_parts(data, len) };
-            if let Ok(clips) = MultiClipboards::parse_from_bytes(&data[1..]) {
-                let is_client = data[0] == 1;
+            if let Some((is_client, clips)) = clipboard_update(data) {
                 if is_client {
                     *CLIPBOARDS_CLIENT.lock().unwrap() = Some(clips);
                 } else {
