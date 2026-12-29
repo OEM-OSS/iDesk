@@ -230,7 +230,6 @@ pub extern "system" fn Java_ffi_FFI_setClipboardManager(
 ) {
     log::debug!("ClipboardManager init from java");
     if let Ok(jvm) = env.get_java_vm() {
-        let java_vm = jvm.get_java_vm_pointer() as *mut c_void;
         let mut jvm_lock = JVM.write().unwrap();
         if jvm_lock.is_none() {
             *jvm_lock = Some(jvm);
@@ -288,6 +287,47 @@ pub fn clear_codec_info() {
     *MEDIA_CODEC_INFOS.write().unwrap() = None;
 }
 
+// A Java exception must not survive a callback on a persistent native thread.
+// Capture the result first, including errors from creating the local frame.
+macro_rules! finish_callback {
+    ($env:ident, $result:expr) => {{
+        let result = $result;
+        if $env.exception_check()? {
+            $env.exception_clear()?;
+        }
+        result
+    }};
+}
+
+#[test]
+fn callback_clears_java_exceptions_before_propagating_the_result() -> JniResult<()> {
+    struct Thread {
+        pending: bool,
+        clears: usize,
+    }
+    impl Thread {
+        fn exception_check(&self) -> JniResult<bool> {
+            Ok(self.pending)
+        }
+
+        fn exception_clear(&mut self) -> JniResult<()> {
+            self.pending = false;
+            self.clears += 1;
+            Ok(())
+        }
+    }
+    let mut env = Thread { pending: true, clears: 0 };
+    let error: JniResult<()> = finish_callback!(env, Err(JniError::JavaException));
+    assert!(matches!(error, Err(JniError::JavaException)));
+    assert!(!env.pending);
+    assert_eq!(finish_callback!(env, Ok::<_, JniError>("next"))?, "next");
+    assert_eq!(env.clears, 1);
+    env.pending = true;
+    finish_callback!(env, Ok::<_, JniError>(()))?;
+    assert_eq!(env.clears, 2);
+    Ok(())
+}
+
 // another way to fix "reference table overflow" error caused by new_string and call_main_service_pointer_input frequently called
 // is below, but here I change kind from string to int for performance
 /*
@@ -314,7 +354,7 @@ pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) ->
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
         let kind = if kind == "touch" { 0 } else { 1 };
-        env.call_method(
+        let result = env.call_method(
             &ctx,
             "rustPointerInput",
             "(IIII)V",
@@ -324,8 +364,8 @@ pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) ->
                 JValue::Int(x),
                 JValue::Int(y),
             ],
-        )?;
-        return Ok(());
+        ).map(|_| ());
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -338,7 +378,7 @@ pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
         // This thread remains attached across key events.
-        return env.with_local_frame(2, |env| -> JniResult<()> {
+        let result = env.with_local_frame(2, |env| -> JniResult<()> {
             let data = env.byte_array_from_slice(data)?;
             env.call_method(
                 &ctx,
@@ -348,6 +388,7 @@ pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
             )?;
             Ok(())
         });
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -363,8 +404,8 @@ where
         CLIPBOARD_MANAGER.read().unwrap().as_ref(),
     ) {
         let mut env = jvm.attach_current_thread()?;
-        env.call_method(cm, name, sig, args)?;
-        return Ok(());
+        let result = env.call_method(cm, name, sig, args).map(|_| ());
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -386,11 +427,7 @@ pub fn call_clipboard_manager_update_clipboard(data: &[u8]) -> JniResult<()> {
             )?;
             Ok(())
         });
-        // Preserve the error for the caller and allow the next clipboard update.
-        if env.exception_check()? {
-            env.exception_clear()?;
-        }
-        return result;
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -424,8 +461,8 @@ pub fn call_main_service_get_by_name(name: &str) -> JniResult<String> {
             let res = env.get_string(&res)?;
             let res = res.to_string_lossy().to_string();
             Ok(res)
-        })?;
-        Ok(res)
+        });
+        finish_callback!(env, res)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -441,7 +478,7 @@ pub fn call_main_service_set_by_name(
         main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
-        env.with_local_frame(10, |env| -> JniResult<()> {
+        let result = env.with_local_frame(10, |env| -> JniResult<()> {
             let name = env.new_string(name)?;
             let arg1 = env.new_string(arg1.unwrap_or(""))?;
             let arg2 = env.new_string(arg2.unwrap_or(""))?;
@@ -457,8 +494,8 @@ pub fn call_main_service_set_by_name(
                 ],
             )?;
             Ok(())
-        })?;
-        return Ok(());
+        });
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
