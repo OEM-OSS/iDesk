@@ -1215,18 +1215,10 @@ async fn handle_fs(
                 };
                 job.is_resume = is_resume;
                 if job.files().get(file_num as usize).is_some() {
-                    if let fs::DataSource::FilePath(_base) = &job.data_source {
+                    if matches!(&job.data_source, fs::DataSource::FilePath(_)) {
                         #[cfg(target_os = "android")]
                         let digest_result = if job.is_document() {
-                            let path = fs::get_string(&fs::TransferJob::join(
-                                _base, &job.files()[file_num as usize].name,
-                            ));
-                            spawn_blocking(move || {
-                                fs::is_write_need_confirmation(is_resume, &path, &digest)
-                            })
-                            .await
-                            .map_err(hbb_common::anyhow::Error::from)
-                            .and_then(|result| result)
+                            job.document_digest(is_resume, &digest).await
                         } else {
                             job.download_digest(is_resume, &digest)
                         };
@@ -1323,7 +1315,7 @@ async fn handle_fs(
         }
         ipc::FS::SendConfirmForRead {
             id,
-            file_num: _,
+            file_num,
             skip,
             offset_blk,
             conn_id: _,
@@ -1331,7 +1323,7 @@ async fn handle_fs(
             if let Some(job) = fs::get_job(id, read_jobs) {
                 let req = FileTransferSendConfirmRequest {
                     id,
-                    file_num: job.file_num(),
+                    file_num,
                     union: if skip {
                         Some(file_transfer_send_confirm_request::Union::Skip(true))
                     } else {
@@ -1829,6 +1821,28 @@ mod tests {
     use base::message_proto::{FileDirectory, Message};
     use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel};
     use std::fs;
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cm_read_confirmation_only_applies_to_the_requested_file() {
+        let mut job = base::fs::TransferJob::default();
+        job.id = 7;
+        job.file_num = 1;
+        job.set_file_is_waiting(true);
+        let mut reads = vec![job];
+        let mut writes = Vec::new();
+        let (tx, _rx) = unbounded_channel();
+        for (file_num, skip, offset_blk) in [(0, true, 0), (0, false, 4), (2, false, 0), (1, false, 0)] {
+            let msg = ipc::FS::SendConfirmForRead {
+                id: 7, file_num, skip, offset_blk, conn_id: 0,
+            };
+            handle_fs(msg, &mut writes, &mut reads, &tx, None, 0).await;
+            assert_eq!(reads[0].file_num(), 1);
+            assert!(!reads[0].file_skipped());
+            assert!(reads[0].job_error().is_none());
+            assert_eq!(reads[0].file_confirmed(), file_num == 1);
+        }
+    }
 
     #[test]
     #[cfg(not(any(target_os = "ios")))]

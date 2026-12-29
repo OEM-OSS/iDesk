@@ -1,6 +1,7 @@
 use super::{
     android, android_descriptor::DocumentDescriptor, file_transfer_send_confirm_request,
-    DataSource, DataStream, FileTransferBlock, FileTransferSendConfirmRequest, TransferJob,
+    DataSource, DataStream, DigestCheckResult, FileTransferBlock, FileTransferDigest,
+    FileTransferSendConfirmRequest, TransferJob, RESCAN,
 };
 use hbb_common::{anyhow::anyhow, bail, compress::decompress, ResultType};
 use serde_json::{json, Value};
@@ -14,6 +15,8 @@ use tokio::{
 pub(super) struct DocumentTransfer {
     reader: Option<DocumentDescriptor>,
     pending: Option<PendingWrite>,
+    announced: Option<(i32, u64)>,
+    upload_overwrite_offered: Option<i32>,
     confirmed_file: Option<i32>,
     pub error: Option<String>,
 }
@@ -24,6 +27,8 @@ struct PendingWrite {
     descriptor: DocumentDescriptor,
     token: Value,
     path: String,
+    file_num: i32,
+    written: u64,
 }
 
 impl TransferJob {
@@ -31,10 +36,41 @@ impl TransferJob {
         matches!(&self.data_source, DataSource::FilePath(path) if android::is_path(path))
     }
 
+    pub async fn document_digest(
+        &mut self,
+        can_resume: bool,
+        digest: &FileTransferDigest,
+    ) -> ResultType<DigestCheckResult> {
+        if digest.id != self.id {
+            bail!("Wrong id");
+        }
+        if self.document_transfer.pending.as_ref().is_some_and(|p| p.file_num == digest.file_num) {
+            bail!("Unexpected digest for an active file");
+        }
+        // Publish the previous document against its own announced length.
+        self.finish_document().await?;
+        let path = self.document_path(digest.file_num as usize)?;
+        let state = &mut self.document_transfer;
+        state.confirmed_file = None;
+        state.upload_overwrite_offered = None;
+        state.announced = Some((digest.file_num, digest.file_size));
+        let resume = can_resume && self.is_resume;
+        let request = digest.clone();
+        let result = spawn_blocking(move || {
+            super::is_write_need_confirmation(resume, &path, &request)
+        })
+        .await??;
+        if !self.is_remote && matches!(result, DigestCheckResult::NeedConfirm(_)) {
+            state.upload_overwrite_offered = Some(digest.file_num);
+        }
+        Ok(result)
+    }
+
     pub(super) fn confirm_document(&mut self, request: &FileTransferSendConfirmRequest) {
         if request.id != self.id {
             return;
         }
+        self.document_transfer.upload_overwrite_offered = None;
         let overwrite = matches!(
             request.union,
             Some(file_transfer_send_confirm_request::Union::OffsetBlk(0))
@@ -141,12 +177,18 @@ impl TransferJob {
             bail!("Document transfers must be restarted after interruption");
         }
         let path = self.document_path(block.file_num as usize)?;
-        if self.document_transfer.pending.as_ref().map(|p| &p.path) != Some(&path) {
+        if self.document_transfer.pending.as_ref().map(|p| (p.file_num, &p.path))
+            != Some((block.file_num, &path))
+        {
             self.finish_document().await?;
-            // Upload senders handle confirmation when overwrite detection is supported.
-            let overwrite = (!self.is_remote && self.enable_overwrite_detection)
-                || self.document_transfer.confirmed_file.take() == Some(block.file_num);
-            self.document_transfer.pending = Some(begin_write(path, overwrite).await?);
+            let confirmed = self.document_transfer.confirmed_file.take();
+            let offered = self.document_transfer.upload_overwrite_offered.take();
+            // As on disk, 1.5.5 may omit SendConfirm after an upload prompt.
+            // A download never gets implicit permission to replace a document.
+            let overwrite = confirmed == Some(block.file_num)
+                || (!self.is_remote && confirmed.is_none()
+                    && (!self.enable_overwrite_detection || offered == Some(block.file_num)));
+            self.document_transfer.pending = Some(begin_write(path, block.file_num, overwrite).await?);
             self.file_num = block.file_num;
         }
         let pending = self
@@ -160,6 +202,8 @@ impl TransferJob {
             std::borrow::Cow::Borrowed(block.data.as_ref())
         };
         pending.file.write_all(&data).await?;
+        pending.written = pending.written.checked_add(data.len() as u64)
+            .ok_or_else(|| anyhow!(RESCAN))?;
         self.finished_size += data.len() as u64;
         self.transferred += block.data.len() as u64;
         if block.data.is_empty() {
@@ -175,7 +219,11 @@ impl TransferJob {
         let Some(pending) = self.document_transfer.pending.take() else {
             return Ok(());
         };
-        let result = finish_write(pending).await;
+        // A delayed Skip can advance the job cursor while this descriptor is
+        // still open. Verify the file that actually owns the temporary data.
+        let expected = self.document_transfer.announced
+            .and_then(|(number, size)| (number == pending.file_num).then_some(size));
+        let result = finish_write(pending, expected).await;
         if let Err(error) = &result {
             self.document_transfer.error = Some(error.to_string());
         }
@@ -191,6 +239,7 @@ impl TransferJob {
             descriptor,
             path,
             token,
+            ..
         } = pending;
         drop(file);
         let result = descriptor.close("Document transfer canceled").await;
@@ -198,6 +247,8 @@ impl TransferJob {
     }
 
     pub(super) async fn seek_document(&mut self, offset: u64) -> ResultType<()> {
+        use std::os::unix::fs::MetadataExt;
+
         let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() else {
             bail!("Document receives must be restarted after interruption");
         };
@@ -210,14 +261,23 @@ impl TransferJob {
                 "Cannot resume a document with an unknown modification time; restart the transfer"
             );
         }
-        file.seek(std::io::SeekFrom::Start(offset)).await?;
+        if !self.file_is_waiting || offset > entry.size || entry.size > u64::from(u32::MAX) {
+            bail!(RESCAN);
+        }
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() || metadata.mtime().max(0) as u64 != entry.modified_time
+            || metadata.len() != entry.size
+            || file.seek(std::io::SeekFrom::Start(offset)).await? != offset
+        {
+            bail!(RESCAN);
+        }
         self.finished_size += offset;
         self.transferred += offset;
         Ok(())
     }
 }
 
-async fn begin_write(path: String, overwrite: bool) -> ResultType<PendingWrite> {
+async fn begin_write(path: String, file_num: i32, overwrite: bool) -> ResultType<PendingWrite> {
     spawn_blocking(move || {
         let token = android::request(json!({
             "op": "begin", "path": path, "overwrite": overwrite
@@ -229,32 +289,39 @@ async fn begin_write(path: String, overwrite: bool) -> ResultType<PendingWrite> 
             descriptor,
             token,
             path,
+            file_num,
+            written: 0,
         })
     })
     .await?
 }
 
-async fn finish_write(pending: PendingWrite) -> ResultType<()> {
+async fn finish_write(pending: PendingWrite, expected: Option<u64>) -> ResultType<()> {
     let PendingWrite {
         mut file,
         descriptor,
         path,
         token,
+        written,
+        ..
     } = pending;
-    let written: ResultType<()> = async {
+    let flushed: ResultType<()> = async {
         file.flush().await?;
+        if expected.is_some_and(|size| written != size) {
+            bail!(RESCAN);
+        }
         file.sync_all().await?;
         Ok(())
     }
     .await;
     drop(file);
-    let message = written
+    let message = flushed
         .as_ref()
         .err()
         .map(ToString::to_string)
         .unwrap_or_default();
     let closed = descriptor.close(&message).await;
-    let result = match (written, closed) {
+    let result = match (flushed, closed) {
         (Err(error), Err(close_error)) => Err(anyhow!(
             "{}; closing document failed: {}",
             error,

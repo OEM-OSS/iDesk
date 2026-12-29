@@ -1,4 +1,114 @@
 use super::*;
+use super::super::super::{DigestCheckResult, FileTransferDigest, RESCAN};
+
+fn document_receiver(path: &str, download: bool) -> TransferJob {
+    let files = ["notes.txt", "new.txt"].map(|name| FileEntry {
+        name: name.to_owned(),
+        ..Default::default()
+    });
+    TransferJob::new_write(
+        1, JobType::Generic, String::new(), DataSource::FilePath(path.into()),
+        0, false, download, true,
+    ).with_files(files.to_vec()).unwrap()
+}
+
+fn digest(number: i32, size: u64) -> FileTransferDigest {
+    FileTransferDigest { id: 1, file_num: number, file_size: size, ..Default::default() }
+}
+
+pub(super) async fn upload_offers_are_single_use_and_file_specific(path: &str, output: &Path) {
+    for confirm in [false, true] {
+        std::fs::write(output, b"original").unwrap();
+        let mut job = document_receiver(path, false);
+        assert!(matches!(
+            job.document_digest(false, &digest(0, 3)).await.unwrap(),
+            DigestCheckResult::NeedConfirm(_)
+        ));
+        // A 1.5.5 uploader may send the first block instead of SendConfirm.
+        if confirm {
+            confirm_overwrite(&mut job, 0).await;
+        }
+        job.write(block(0, b"new")).await.unwrap();
+        job.finish_upload_file().await.unwrap();
+        assert!(job.write(block(0, b"bad")).await.is_err());
+        assert_eq!(std::fs::read(output).unwrap(), b"new");
+    }
+
+    for case in ["download", "other-file", "skipped", "new-target", "different-confirmation"] {
+        std::fs::write(output, b"original").unwrap();
+        let mut job = document_receiver(path, case == "download");
+        let file_num = (case == "other-file" || case == "new-target") as i32;
+        let offered = (case == "new-target") as i32;
+        let result = job.document_digest(false, &digest(offered, 3)).await.unwrap();
+        assert_eq!(matches!(result, DigestCheckResult::NoSuchFile), case == "new-target");
+        if case == "skipped" {
+            let mut skip = FileTransferSendConfirmRequest { id: 1, ..Default::default() };
+            skip.set_skip(true);
+            job.confirm(&skip).await;
+        } else if case == "different-confirmation" {
+            confirm_overwrite(&mut job, 1).await;
+        }
+        assert!(job.write(block(file_num, b"bad")).await.is_err(), "{case}");
+        assert_eq!(std::fs::read(output).unwrap(), b"original");
+    }
+}
+
+pub(super) async fn only_publish_announced_bytes(path: &str, output: &Path) {
+    for case in ["short", "long", "eof", "next-digest", "late-skip"] {
+        let mut job = document_receiver(path, case == "eof");
+        let size = if case == "long" { 1 } else { 8 };
+        job.document_digest(false, &digest(0, size)).await.unwrap();
+        confirm_overwrite(&mut job, 0).await;
+        job.write(block(0, b"data")).await.unwrap();
+        if case == "late-skip" {
+            let mut skip = FileTransferSendConfirmRequest { id: 1, ..Default::default() };
+            skip.set_skip(true);
+            job.confirm(&skip).await;
+        }
+        let error = match case {
+            "eof" => job.write(block(0, b"")).await.unwrap_err(),
+            "next-digest" => job.document_digest(false, &digest(1, 0)).await.err().unwrap(),
+            _ => job.finish_upload_file().await.unwrap_err(),
+        };
+        assert_eq!(error.to_string(), RESCAN, "{case}");
+        assert!(!output.exists(), "{case}");
+        assert!(job.finish_upload_file().await.is_err());
+    }
+
+    let mut job = document_receiver(path, true);
+    let data = vec![b'x'; 4096];
+    job.document_digest(false, &digest(0, 4098)).await.unwrap();
+    confirm_overwrite(&mut job, 0).await;
+    job.write(block(0, b"ok")).await.unwrap();
+    let mut compressed = block(0, &hbb_common::compress::compress(&data));
+    compressed.compressed = true;
+    job.write(compressed).await.unwrap();
+    job.write(block(0, b"")).await.unwrap();
+    assert_eq!(std::fs::read(output).unwrap(), [b"ok".as_slice(), &data].concat());
+}
+
+pub(super) async fn resume_checks_the_open_document(path: &str, output: &Path) {
+    for case in ["valid", "past-end", "too-large", "changed"] {
+        std::fs::write(output, b"old contents").unwrap();
+        let mut job = sending(&format!("{path}/notes.txt"), true);
+        job.init_data_stream_for_cm().await.unwrap();
+        if case == "too-large" {
+            job.files[0].size = u64::from(u32::MAX) + 1;
+        } else if case == "changed" {
+            std::fs::write(output, b"changed").unwrap();
+        }
+        let mut request = FileTransferSendConfirmRequest { id: job.id(), ..Default::default() };
+        request.set_offset_blk(if case == "past-end" { 13 } else { 4 });
+        if case == "valid" {
+            assert!(job.confirm(&request).await);
+            assert_eq!(job.read().await.unwrap().unwrap().data.as_ref(), b"contents");
+        } else {
+            assert!(!job.confirm(&request).await, "{case}");
+            assert_eq!(job.job_error().as_deref(), Some(RESCAN));
+            assert!(job.read().await.is_err());
+        }
+    }
+}
 
 pub(super) fn open_source(output: &Path, request: &Value) -> ResultType<Value> {
     use std::{fs::File, io::Write, os::fd::IntoRawFd};
@@ -111,12 +221,13 @@ pub(super) async fn changed_source_without_timestamp_rejects_resume(path: &str, 
         ..Default::default()
     };
     confirmation.set_offset_blk(b"old ".len() as u32);
-    resumed.confirm(&confirmation).await;
+    assert!(!resumed.confirm(&confirmation).await);
     assert_eq!(
-        resumed.job_error().as_deref(),
+        resumed.document_transfer.error.as_deref(),
         Some("Cannot resume a document with an unknown modification time; restart the transfer")
     );
-    assert!(resumed.read().await.unwrap().is_none());
+    assert_eq!(resumed.job_error().as_deref(), Some(RESCAN));
+    assert!(resumed.read().await.is_err());
     assert!(resumed.job_completed());
 
     let mut fresh = sending(&path, true);

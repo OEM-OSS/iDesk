@@ -20,6 +20,7 @@ fn provider(output: &Path, request: &str) -> ResultType<String> {
         Some("home") => json!("/@idesk/tree/selected/Documents"),
         Some("allowed") => json!(true),
         Some("list") => json!([metadata]),
+        Some("stat") if request["path"].as_str().unwrap().ends_with("/new.txt") => Value::Null,
         Some("stat") if request["path"].as_str().unwrap().ends_with(".txt") => metadata,
         Some("stat") => json!({"name": "Documents", "directory": true, "size": 0, "modified": 0}),
         Some("begin") if request["path"].as_str().unwrap().contains("write-error") => {
@@ -158,9 +159,11 @@ async fn overwrite_requires_matching_confirmation(path: &str, output: &Path) {
 
 #[cfg(unix)]
 async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
-    for (overwrite_detection, exists) in [(false, false), (false, true), (true, true)] {
+    for (overwrite_detection, exists) in [(false, false), (false, true), (true, true), (true, false)] {
         if exists {
             std::fs::write(output, b"original").unwrap();
+        } else if output.exists() {
+            std::fs::remove_file(output).unwrap();
         }
         let mut job = TransferJob::new_write(
             1,
@@ -175,7 +178,8 @@ async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
         .with_files(vec![FileEntry::default()])
         .unwrap();
         let result = job.write(block(0, b"replacement")).await;
-        if exists && !overwrite_detection {
+        // Only legacy uploaders without detection may omit the prompt.
+        if exists && overwrite_detection {
             assert_eq!(
                 result.unwrap_err().to_string(),
                 "Document overwrite requires confirmation"
@@ -183,7 +187,7 @@ async fn host_upload_respects_overwrite_support(path: &str, output: &Path) {
             assert_eq!(std::fs::read(output).unwrap(), b"original");
         } else {
             result.unwrap();
-            job.finish_document().await.unwrap();
+            job.finish_upload_file().await.unwrap();
             assert_eq!(std::fs::read(output).unwrap(), b"replacement");
         }
     }
@@ -216,6 +220,9 @@ async fn selected_folder_transfers_directly_and_preserves_data_on_publish_failur
     assert!(remove_empty_tree(path).unwrap_err().to_string() == "Cannot delete a shared root");
     assert!(super::super::remove_file(path).is_err());
     host_upload_respects_overwrite_support(path, &output).await;
+    write_tests::upload_offers_are_single_use_and_file_specific(path, &output).await;
+    write_tests::only_publish_announced_bytes(path, &output).await;
+    write_tests::resume_checks_the_open_document(path, &output).await;
     overwrite_requires_matching_confirmation(path, &output).await;
     for (name, succeeds) in [("notes.txt", true), ("failed.txt", false)] {
         receive(&format!("{path}/{name}"), succeeds, &output).await;

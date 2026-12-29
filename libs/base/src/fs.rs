@@ -465,6 +465,9 @@ pub struct TransferJob {
     // Only client uploads have a peer publication acknowledgement.
     #[serde(skip)]
     upload_cursor: Option<i32>,
+    // Last file with a payload, not just EOF, a resume offset or a skip.
+    #[serde(skip)]
+    upload_payload: Option<i32>,
     #[serde(skip)]
     awaiting_upload_done: bool,
 }
@@ -800,7 +803,7 @@ impl TransferJob {
     }
 
     pub async fn finish_upload_file(&mut self) -> ResultType<()> {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             return self.finish_document().await;
         }
@@ -1065,6 +1068,9 @@ impl TransferJob {
             self.file_confirmed = false;
             self.file_is_waiting = false;
         } else {
+            if self.upload_cursor.is_some() {
+                self.upload_payload = Some(self.file_num);
+            }
             self.finished_size += offset as u64;
             if matches!(self.data_source, DataSource::FilePath(_)) && !is_compressed_file(name) {
                 let tmp = compress(&buf);
@@ -1191,6 +1197,7 @@ impl TransferJob {
         if self.is_document() {
             if let Err(error) = self.seek_document(offset).await {
                 self.fail_document_read(error.to_string());
+                return Err(error);
             }
             return Ok(());
         }
@@ -1217,7 +1224,7 @@ impl TransferJob {
 
     pub async fn confirm(&mut self, r: &FileTransferSendConfirmRequest) -> bool {
         #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() && self.is_remote {
+        if self.is_document() {
             self.confirm_document(r);
         }
         if self.is_file_receiver() {
@@ -1299,31 +1306,40 @@ impl TransferJob {
         self
     }
 
-    // Only an inbound response to our current digest proves that the
-    // receiver finished publishing the previous file. Local UI approval,
-    // EOF and sending Done are not acknowledgements.
+    // Older receivers can answer B's digest while A is still staged. Only
+    // after B's data and EOF precede a reply to C can we forget A. Keep B
+    // itself for replay, even across any number of skipped or empty files.
+    // A failed send stops the read loop before it can offer the next digest.
     pub fn acknowledge_upload_digest(&mut self, file_num: i32) -> bool {
         if self.upload_cursor.is_some() {
             if !self.file_is_waiting || self.file_confirmed || file_num != self.file_num {
                 return false;
             }
-            self.upload_cursor = Some(file_num);
+            if let Some(sent) = self.upload_payload {
+                if sent < file_num {
+                    self.upload_cursor = Some(sent);
+                }
+            }
         }
         true
     }
 
-    pub async fn confirm_upload_response(&mut self, response: &FileTransferSendConfirmRequest) {
+    /// Ignore stale responses, but stop the transfer if an accepted seek fails.
+    pub async fn confirm_upload_response(&mut self, response: &FileTransferSendConfirmRequest) -> bool {
         if response.id != self.id || response.union.is_none()
             || !self.acknowledge_upload_digest(response.file_num)
         {
-            return;
+            return true;
         }
-        self.confirm(response).await;
+        if !self.confirm(response).await {
+            return false;
+        }
         // The peer found our replay already published. A local user skip still
         // follows confirm() directly and retains its normal status.
         if self.is_resume && self.upload_cursor.is_some() && response.skip() {
             self.file_skipped = false;
         }
+        true
     }
 
     pub fn awaiting_upload_done(&self) -> bool {
@@ -1501,6 +1517,35 @@ pub fn get_job(id: i32, jobs: &mut [TransferJob]) -> Option<&mut TransferJob> {
 #[inline]
 pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> {
     jobs.iter().find(|x| x.id() == id)
+}
+
+/// A Done belongs to at most one direction. Uploads have priority even if
+/// a stale peer response arrives while another job is using the same ID.
+pub enum TransferDone {
+    Ignore,
+    Notify,
+    Receive(TransferJob),
+}
+
+pub fn take_transfer_done(
+    id: i32,
+    file_num: i32,
+    reads: &mut Vec<TransferJob>,
+    writes: &mut Vec<TransferJob>,
+) -> TransferDone {
+    if let Some(upload) = get_job_immutable(id, reads) {
+        if !upload.accepts_upload_done(file_num) {
+            return TransferDone::Ignore;
+        }
+        let _ = remove_job(id, reads);
+        return TransferDone::Notify;
+    }
+
+    // Other operations (e.g. remove file) also use Done without a write job.
+    match remove_job(id, writes) {
+        Some(job) => TransferDone::Receive(job),
+        None => TransferDone::Notify,
+    }
 }
 
 async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream) -> ResultType<()> {

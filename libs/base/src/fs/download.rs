@@ -71,6 +71,9 @@ fn validate_component(name: &str) -> ResultType<()> {
 
 pub(super) fn validated_target(base: &PathBuf, name: &str) -> ResultType<PathBuf> {
     if let Some(parent) = base.parent() {
+        if base.as_os_str().to_string_lossy().ends_with(std::path::is_separator) {
+            bail!("download destination ends with a separator");
+        }
         let leaf = base
             .file_name()
             .and_then(|name| name.to_str())
@@ -80,8 +83,8 @@ pub(super) fn validated_target(base: &PathBuf, name: &str) -> ResultType<PathBuf
     } else if !base.is_absolute() || name.is_empty() {
         bail!("download destination has no file name");
     }
-    for component in name.split(|c| c == '/' || (cfg!(windows) && c == '\\')) {
-        if !component.is_empty() {
+    if !name.is_empty() {
+        for component in name.split(std::path::is_separator) {
             validate_component(component)?;
         }
     }
@@ -97,7 +100,7 @@ pub(super) fn validated_target(base: &PathBuf, name: &str) -> ResultType<PathBuf
     for suffix in ["download", "digest"] {
         validate_no_symlink_components(&parent.to_path_buf(), &format!("{leaf}.{suffix}"))?;
     }
-    Ok(target)
+    Ok(parent.join(leaf))
 }
 
 // Keep handles alive until publication/cancellation, including on platforms
@@ -105,13 +108,15 @@ pub(super) fn validated_target(base: &PathBuf, name: &str) -> ResultType<PathBuf
 #[derive(Debug)]
 struct OwnedFile {
     path: PathBuf,
-    file: File,
+    file: Option<File>,
+    id: (u64, u64),
 }
 
 #[derive(Debug)]
 struct StagingPair {
     data: OwnedFile,
     digest: OwnedFile,
+    alternate: bool,
 }
 
 fn identity(file: &File) -> ResultType<(u64, u64)> {
@@ -147,27 +152,61 @@ fn identity(file: &File) -> ResultType<(u64, u64)> {
 }
 
 impl OwnedFile {
+    fn open(options: &OpenOptions, path: PathBuf) -> ResultType<Self> {
+        Self::new(options.open(&path)?, path)
+    }
+
+    fn new(file: File, path: PathBuf) -> ResultType<Self> {
+        let id = identity(&file)?;
+        Ok(Self { path, file: Some(file), id })
+    }
+
+    fn file(&self) -> ResultType<&File> {
+        self.file.as_ref().ok_or_else(|| anyhow!("staging file already closed"))
+    }
+
+    fn write_digest(&self, digest: &super::FileDigest) -> ResultType<()> {
+        self.file()?.write_all(&serde_json::to_vec(digest)?)?;
+        Ok(())
+    }
+
+    fn close_writer(&mut self) {
+        // Unix retains flock through publication or deletion. Windows must
+        // release the writer even on the error paths (including FAT and SMB).
+        #[cfg(windows)]
+        drop(self.file.take());
+    }
+
     fn verify(&self) -> ResultType<()> {
         if !self.path.symlink_metadata()?.is_file()
-            || identity(&self.file)? != identity(&File::open(&self.path)?)?
+            || self.id != identity(&File::open(&self.path)?)?
         {
             bail!("staging file changed during transfer");
         }
         Ok(())
     }
 
-    fn remove(&self) -> ResultType<()> {
+    fn remove(&mut self) -> ResultType<()> {
+        #[cfg(windows)]
+        if self.file.is_some() {
+            self.verify()?;
+        }
+        self.close_writer();
         self.verify()?;
         std::fs::remove_file(&self.path)?;
         Ok(())
     }
 }
 
-fn sidecars(target: &Path) -> (PathBuf, PathBuf) {
-    (
-        PathBuf::from(format!("{}.download", target.display())),
-        PathBuf::from(format!("{}.digest", target.display())),
-    )
+fn sidecars(target: &Path) -> ResultType<(PathBuf, PathBuf)> {
+    let parent = target.parent().ok_or_else(|| anyhow!("missing staging directory"))?;
+    let leaf = target.file_name().ok_or_else(|| anyhow!("missing staging file name"))?;
+    let sibling = |suffix: &str| {
+        let mut name = leaf.to_os_string();
+        name.push(suffix);
+        parent.join(name)
+    };
+    Ok((sibling(".download"), sibling(".digest")))
 }
 
 fn read_digest(file: &File) -> ResultType<super::FileDigest> {
@@ -178,7 +217,7 @@ fn read_digest(file: &File) -> ResultType<super::FileDigest> {
 }
 
 pub(super) fn resume_size(target: &Path, digest: &FileTransferDigest) -> ResultType<Option<u64>> {
-    let (data, metadata) = sidecars(target);
+    let (data, metadata) = sidecars(target)?;
     if !data.try_exists()? || !metadata.try_exists()?
         || !data.symlink_metadata()?.is_file() || !metadata.symlink_metadata()?.is_file()
     {
@@ -202,12 +241,14 @@ impl StagingPair {
         overwrite: bool,
     ) -> ResultType<Self> {
         let resume = offset > 0;
-        let (mut staging, mut digest) = sidecars(&target);
-        if !resume && overwrite && (target.try_exists()? || staging.try_exists()? || digest.try_exists()?) {
+        let (mut staging, mut digest) = sidecars(&target)?;
+        let alternate = !resume && overwrite
+            && (target.try_exists()? || staging.try_exists()? || digest.try_exists()?);
+        if alternate {
             // Approval covers the destination only. Leave any interrupted
             // transfer (or ordinary file with a reserved suffix) intact.
-            let alternate = target.with_file_name(format!(".idesk-{}", hbb_common::uuid::Uuid::new_v4()));
-            (staging, digest) = sidecars(&alternate);
+            let unique = target.with_file_name(format!(".idesk-{}", hbb_common::uuid::Uuid::new_v4()));
+            (staging, digest) = sidecars(&unique)?;
         }
         let mut options = OpenOptions::new();
         options.write(true).create_new(!resume);
@@ -222,11 +263,11 @@ impl StagingPair {
             use std::os::unix::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut data = OwnedFile { file: options.open(&staging)?, path: staging };
+        let mut data = OwnedFile::open(&options, staging)?;
         #[cfg(unix)]
         {
             use std::os::unix::io::AsRawFd;
-            if unsafe { libc::flock(data.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            if unsafe { libc::flock(data.file()?.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
                 let err = std::io::Error::last_os_error();
                 if !resume {
                     let _ = data.remove();
@@ -234,43 +275,55 @@ impl StagingPair {
                 return Err(err.into());
             }
         }
-        expected.staging_id = Some(identity(&data.file)?);
+        expected.staging_id = Some(data.id);
         let metadata = if resume {
             let file = File::open(&digest)?;
             let saved = read_digest(&file)?;
             if saved.staging_id != expected.staging_id
                 || saved.size != expected.size || saved.modified != expected.modified
-                || offset > saved.size || offset != data.file.metadata()?.len()
+                || offset > saved.size || offset != data.file()?.metadata()?.len()
                 || target.try_exists()?
             {
                 bail!("transfer changed since resume confirmation");
             }
-            data.file.seek(SeekFrom::Start(offset))?;
-            OwnedFile { path: digest, file }
+            data.file()?.seek(SeekFrom::Start(offset))?;
+            OwnedFile::new(file, digest)?
         } else {
-            let mut metadata = match options.open(&digest) {
-                Ok(file) => OwnedFile { path: digest, file },
+            match OwnedFile::open(&options, digest) {
+                Ok(metadata) => metadata,
                 Err(err) => {
                     let _ = data.remove();
-                    return Err(err.into());
+                    return Err(err);
                 }
-            };
-            if let Err(err) = metadata.file.write_all(&serde_json::to_vec(&expected)?) {
-                let _ = metadata.remove();
-                let _ = data.remove();
-                return Err(err.into());
             }
-            metadata
         };
-        let pair = Self { data, digest: metadata };
+        let mut pair = Self { data, digest: metadata, alternate };
+        if !resume {
+            if let Err(err) = pair.digest.write_digest(&expected) {
+                pair.discard();
+                return Err(err);
+            }
+        }
         pair.verify()?;
         Ok(pair)
     }
 
-    #[cfg(windows)]
-    fn close(self) -> (PathBuf, PathBuf) {
-        // Drop both writers before rename/delete, including on FAT and SMB.
-        (self.data.path, self.digest.path)
+    fn close_writers(&mut self) {
+        self.data.close_writer();
+        self.digest.close_writer();
+    }
+
+    fn discard(&mut self) {
+        #[cfg(windows)]
+        if self.verify().is_err() {
+            return;
+        }
+        self.close_writers();
+        // A replaced half invalidates the pair. Check both identities, then
+        // recheck each exact path immediately before removing it.
+        if self.verify().is_ok() && self.data.remove().is_ok() {
+            let _ = self.digest.remove();
+        }
     }
 
     fn verify(&self) -> ResultType<()> {
@@ -280,26 +333,44 @@ impl StagingPair {
 }
 
 impl DownloadState {
+    pub(super) fn open(
+        target: PathBuf,
+        expected: super::FileDigest,
+        offset: u64,
+        overwrite: bool,
+    ) -> ResultType<Self> {
+        StagingPair::open(target, expected, offset, overwrite).map(Self::holding)
+    }
+
+    // Keep ownership across task cancellation, handle cloning and publication
+    // errors, even before or after the pair belongs to the running job.
+    fn holding(pair: StagingPair) -> Self {
+        let mut state = Self::default();
+        state.active = Some(pair);
+        state
+    }
+
+    fn active_pair(&mut self) -> ResultType<&mut StagingPair> {
+        self.active.as_mut().ok_or_else(|| anyhow!("Missing staging files"))
+    }
+
     #[cfg(test)]
     pub(super) fn has_active_pair(&self) -> bool {
         self.active.is_some()
     }
 
     pub(super) fn cancel(&mut self) {
-        let Some(pair) = self.active.take() else { return };
-        if pair.verify().is_err() {
-            return;
+        if let Some(mut pair) = self.active.take() {
+            pair.discard();
         }
-        #[cfg(windows)]
-        {
-            let (data, digest) = pair.close();
-            if std::fs::remove_file(data).is_ok() {
-                let _ = std::fs::remove_file(digest);
-            }
-        }
-        #[cfg(unix)]
-        if pair.data.remove().is_ok() {
-            let _ = pair.digest.remove();
+    }
+}
+
+impl Drop for DownloadState {
+    fn drop(&mut self) {
+        // Only the ordinary, deterministic pair can be resumed.
+        if self.active.as_ref().is_some_and(|pair| pair.alternate) {
+            self.cancel();
         }
     }
 }
@@ -333,8 +404,6 @@ impl TransferJob {
         }
         let target = self.download_target(digest.file_num)?;
         let state = self.download.as_mut().ok_or_else(|| anyhow!("Missing file receiver"))?;
-        let replay = !self.is_remote && self.is_resume && state.announced.is_none()
-            && digest.file_num == self.file_num;
         state.announced = Some((digest.file_num, digest.file_size));
         state.offered_resume = None;
         state.upload_overwrite_offered = None;
@@ -343,9 +412,9 @@ impl TransferJob {
         let resume = can_resume && self.is_resume && digest.file_size <= u64::from(u32::MAX)
             && !target.try_exists()?;
         let mut result = is_write_need_confirmation(resume, &get_string(&target), digest)?;
+        let (staging, metadata) = sidecars(&target)?;
         if matches!(result, DigestCheckResult::NoSuchFile)
-            && (Path::new(&format!("{}.download", target.display())).try_exists()?
-                || Path::new(&format!("{}.digest", target.display())).try_exists()?)
+            && (staging.try_exists()? || metadata.try_exists()?)
         {
             result = DigestCheckResult::NeedConfirm(FileTransferDigest {
                 id: digest.id,
@@ -354,10 +423,7 @@ impl TransferJob {
             });
         }
         if let DigestCheckResult::NeedConfirm(info) = &result {
-            if replay && info.is_identical && info.transferred_size == 0 {
-                // The sender can conservatively replay the last published file.
-                return Ok(DigestCheckResult::IsSame);
-            }
+            // Equal size and second-resolution mtime do not prove equal content.
             if !self.is_remote {
                 state.upload_overwrite_offered = Some(digest.file_num);
             }
@@ -394,7 +460,7 @@ impl TransferJob {
     async fn start_download_file(&mut self, file_num: i32) -> ResultType<()> {
         self.finish_download()?;
         let target = self.download_target(file_num)?;
-        let (staging, digest) = sidecars(&target);
+        let (staging, digest) = sidecars(&target)?;
         let mut confirmation = self.download_confirmation_offset(file_num);
         let state = self.download.as_mut().ok_or_else(|| anyhow!("Missing file receiver"))?;
         if confirmation.is_none() {
@@ -424,11 +490,11 @@ impl TransferJob {
             modified: self.digest.modified,
             staging_id: None,
         };
-        let pair = tokio::task::spawn_blocking(move || {
-            StagingPair::open(target, expected, offset, confirmation == Some(0))
+        let mut pending = tokio::task::spawn_blocking(move || {
+            DownloadState::open(target, expected, offset, confirmation == Some(0))
         }).await??;
-        let file = fs::File::from_std(pair.data.file.try_clone()?);
-        state.active = Some(pair);
+        let file = fs::File::from_std(pending.active_pair()?.data.file()?.try_clone()?);
+        state.active = pending.active.take();
         self.file_num = file_num;
         self.data_stream = Some(DataStream::FileStream(file));
         self.transferred += offset;
@@ -469,12 +535,12 @@ impl TransferJob {
         }
         pair.verify()?;
         if let Some((number, size)) = state.announced {
-            if number == self.file_num && pair.data.file.metadata()?.len() != size {
+            if number == self.file_num && pair.data.file()?.metadata()?.len() != size {
                 bail!(super::RESCAN);
             }
         }
         if !self.is_remote {
-            pair.data.file.sync_all()?;
+            pair.data.file()?.sync_all()?;
         }
         Ok(target)
     }
@@ -484,33 +550,26 @@ impl TransferJob {
         if self.data_stream.is_none() {
             return Ok(());
         }
-        // Validate and sync while we still own both files. On failure leave
-        // the interrupted pair on disk, with no live handles for cancel to use.
+        // Validate and sync before releasing the stream. A failed publication
+        // retains a resumable pair, but discards a private overwrite pair.
         let verified = self.verify_download(state);
-        let stream = self.data_stream.take();
+        drop(self.data_stream.take());
         let state = self.download.as_mut().unwrap();
         let pair = state.active.take().ok_or_else(|| anyhow!("Missing staging files"))?;
+        let mut pending = DownloadState::holding(pair);
         state.confirmation = None;
         state.offered_resume = None;
         let target = verified?;
+        let pair = pending.active_pair()?;
+        pair.close_writers();
         #[cfg(windows)]
-        let (staging, digest) = {
-            drop(stream);
-            pair.close()
-        };
-        #[cfg(unix)]
-        let staging = &pair.data.path;
-        std::fs::rename(staging, &target)
+        pair.verify()?;
+        std::fs::rename(&pair.data.path, &target)
             .map_err(|err| anyhow!("Failed to save {}: {}", target.display(), err))?;
-        #[cfg(windows)]
-        std::fs::remove_file(digest)?;
-        #[cfg(unix)]
-        {
-            // Retain flock until publication and metadata cleanup are complete.
-            pair.digest.remove()?;
-            drop(stream);
-            drop(pair);
-        }
+        // No data sidecar remains after a successful rename.
+        let mut published = pending.active.take().unwrap();
+        published.digest.remove()?;
+        drop(published);
         let modified = self.files[self.file_num as usize].modified_time;
         set_published_mtime(&target, modified);
         Ok(())
