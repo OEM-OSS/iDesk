@@ -3228,6 +3228,8 @@ pub fn session_get_common(
         } else if key == "port_forwards" {
             // Match add/remove even if the main window has since switched servers.
             serde_json::to_string(&s.load_config().port_forwards).ok()?
+        } else if matches!(key.as_str(), "book_selector" | "address_book_relay" | "peer_scope") {
+            s.lc.read().unwrap().side_session_option(&key)?
         } else if key == "login_method" {
             s.lc.read().unwrap().get_login_method().to_owned()
         } else {

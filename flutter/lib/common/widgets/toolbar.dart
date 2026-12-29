@@ -572,11 +572,24 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
       bool isViewCamera = false,
       bool isTcpTunneling = false,
       bool isTerminal = false}) {
-    final connToken = bind.sessionGetConnToken(sessionId: ffi.sessionId);
+    String? option(String key) => bind.sessionGetCommonSync(
+        sessionId: ffi.sessionId, key: key, param: '');
+    final peerScope = option('peer_scope');
+    final selector = option('book_selector');
+    final relay = option('address_book_relay');
+    if (peerScope == null || peerScope.isEmpty || selector == null ||
+        (relay != 'true' && relay != 'false')) {
+      showToast(translate('Server settings changed. Please reconnect.'));
+      return;
+    }
+    final shared = selector.isNotEmpty;
+    final connToken = shared ? null : bind.sessionGetConnToken(sessionId: ffi.sessionId);
     connect(context, id,
-        loginMethod: bind.sessionGetCommonSync(
-                sessionId: ffi.sessionId, key: 'login_method', param: '') ??
-            '',
+        requestedPeerScope: peerScope,
+        password: shared ? selector : null,
+        isSharedPassword: shared,
+        addressBookRelay: relay == 'true',
+        loginMethod: option('login_method') ?? '',
         isFileTransfer: isFileTransfer,
         isViewCamera: isViewCamera,
         isTerminal: isTerminal,

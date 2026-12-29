@@ -206,7 +206,7 @@ impl<T: InvokeUiSession> Remote<T> {
         )
         .await
         {
-            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server), grant)) => {
+            Ok(((mut peer, direct, pk, kcp, stream_type), (feedback, rendezvous_server), pending)) => {
                 self.handler
                     .connection_round_state
                     .lock()
@@ -221,7 +221,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 match trust {
                     Ok(trust) => {
                         self.trusted_device = trust;
-                        self.trusted_device.book_grant = grant;
+                        self.trusted_device.book_pending = pending;
                         self.handler.lc.write().unwrap().enable_trusted_devices = false;
                     }
                     Err(error) => {
@@ -450,6 +450,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 self.handler.on_establish_connection_error(err.to_string());
             }
         }
+        self.trusted_device.terminal_login.clear();
         self.handle_disconnected(round);
         #[cfg(target_os = "android")]
         for job in &mut self.write_jobs {
@@ -784,7 +785,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 return false;
             }
             Data::Login((os_username, os_password, password, remember)) => {
-                self.handler
+                if !self.handler
                     .handle_login_from_ui(
                         os_username,
                         os_password,
@@ -793,7 +794,9 @@ impl<T: InvokeUiSession> Remote<T> {
                         &mut self.trusted_device,
                         peer,
                     )
-                    .await;
+                    .await {
+                    return false;
+                }
             }
             #[cfg(all(target_os = "windows", not(feature = "flutter")))]
             Data::ToggleClipboardFile => {

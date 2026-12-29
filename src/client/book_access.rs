@@ -15,6 +15,7 @@ use std::{
     time::{Duration, Instant},
 };
 use url::{Host, Url};
+use zeroize::Zeroizing;
 
 const DENIED: &str = "Address book access expired or denied. Please reopen the entry.";
 const MAX_RESPONSE: usize = 2048;
@@ -28,6 +29,14 @@ pub(super) enum Launch {
 }
 
 impl Launch {
+    pub(super) fn selector(&self) -> Option<String> {
+        match self {
+            Self::Manual => Some("idesk-book-manual".into()),
+            Self::Managed(guid) => Some(format!("{PREFIX}{guid}")),
+            Self::Invalid => None,
+        }
+    }
+
     pub(super) fn parse(field: String) -> Self {
         if field == "idesk-book-manual" {
             return Self::Manual;
@@ -44,11 +53,42 @@ impl Launch {
 
 // No Debug, Clone or serialization. A parallel port forward owns a different
 // grant even when it uses the same window and LoginConfigHandler.
-pub(crate) struct Grant {
-    reference: String,
+pub(crate) struct Pending {
     id: String,
     guid: String,
+}
+
+struct Grant {
+    reference: Zeroizing<String>,
     until: Instant,
+}
+
+impl Grant {
+    fn check(&self) -> ResultType<()> {
+        if Instant::now() >= self.until {
+            bail!(DENIED);
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TerminalLogin(Option<(Zeroizing<String>, Zeroizing<String>)>);
+
+impl TerminalLogin {
+    pub(crate) fn for_attempt(&mut self, user: String, password: String) -> (String, String) {
+        // The retry dialog only sends the device password. A new OS identity
+        // replaces the entire tuple and must never inherit the old password.
+        if !user.is_empty() || !password.is_empty() {
+            self.0 = Some((Zeroizing::new(user), Zeroizing::new(password)));
+        }
+        self.0.as_ref().map(|(u, p)| (u.as_str().to_owned(), p.as_str().to_owned()))
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.0 = None;
+    }
 }
 
 fn endpoint(api: &str, path: &str) -> Option<Url> {
@@ -205,33 +245,34 @@ async fn post(
     Ok(serde_json::from_slice(&bytes)?)
 }
 
-pub(super) async fn authorize(lc: Arc<RwLock<LoginConfigHandler>>) -> ResultType<Option<Grant>> {
-    let (guid, id) = {
-        let login = lc.read().unwrap();
-        match &login.book {
-            None => return Ok(None),
-            Some(Launch::Manual) => {
-                if !login.owns_current_server() || !PeerScope::is_server_id(&login.id) {
-                    bail!(DENIED);
-                }
-                return Ok(None);
-            }
-            Some(Launch::Invalid) => bail!(DENIED),
-            Some(Launch::Managed(guid)) => (guid.clone(), login.id.clone()),
+// Validate the local owner and selector before dialing. No expiring ticket
+// exists until the secured stream supplies a challenge and the UI is ready.
+pub(super) fn prepare(login: &LoginConfigHandler) -> ResultType<Option<Pending>> {
+    match &login.book {
+        None => Ok(None),
+        Some(Launch::Manual) if login.owns_current_server() && PeerScope::is_server_id(&login.id) => Ok(None),
+        Some(Launch::Managed(_)) => {
+            let (_, guid) = binding(login).ok_or_else(|| anyhow!(DENIED))?;
+            Ok(Some(Pending { guid: guid.to_owned(), id: login.id.clone() }))
         }
-    };
+        _ => bail!(DENIED),
+    }
+}
+
+async fn authorize(lc: &Arc<RwLock<LoginConfigHandler>>, pending: &Pending) -> ResultType<Grant> {
+    let Pending { id, guid } = pending;
     let start = Instant::now();
-    let response = post(&lc, &id, &guid, "connect", json!({"guid": guid, "id": id}))
+    let response = post(lc, id, guid, "connect", json!({"guid": guid, "id": id}))
         .await.map_err(|_| anyhow!(DENIED))?;
     let ttl = response["expires_in"].as_u64().filter(|v| (1..=60).contains(v))
         .ok_or_else(|| anyhow!(DENIED))?;
     let reference = response["grant"].as_str()
         .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()))
         .ok_or_else(|| anyhow!(DENIED))?;
-    Ok(Some(Grant {
-        reference: reference.to_owned(), id, guid,
+    Ok(Grant {
+        reference: Zeroizing::new(reference.to_owned()),
         until: start + Duration::from_secs(ttl),
-    }))
+    })
 }
 
 fn proof(body: &Value, allow: bool) -> Option<Vec<u8>> {
@@ -253,22 +294,22 @@ pub(super) async fn consume(
     if matches!(lc.read().unwrap().book, Some(Launch::Manual)) {
         return Ok(Vec::new());
     }
-    let grant = trust.book_grant.take().ok_or_else(|| anyhow!(DENIED))?;
-    if Instant::now() >= grant.until || ![&challenge.salt, &challenge.challenge].iter().all(|s| {
+    let pending = trust.book_pending.take().ok_or_else(|| anyhow!(DENIED))?;
+    if ![&challenge.salt, &challenge.challenge].iter().all(|s| {
         !s.is_empty() && s.len() <= 128 && s.bytes().all(|c| c.is_ascii_graphic())
     }) {
         bail!(DENIED);
     }
+    let grant = authorize(lc, &pending).await?;
+    grant.check()?;
     let body = json!({
-        "id": grant.id, "grant": grant.reference, "salt": challenge.salt,
+        "id": pending.id, "grant": grant.reference.as_str(), "salt": challenge.salt,
         "challenge": challenge.challenge, "use_credential": allow,
     });
-    let answer = post(lc, &grant.id, &grant.guid, "credential", body)
+    let answer = post(lc, &pending.id, &pending.guid, "credential", body)
         .await.map_err(|_| anyhow!(DENIED))?;
     let response = proof(&answer, allow).ok_or_else(|| anyhow!(DENIED))?;
-    if Instant::now() >= grant.until {
-        bail!(DENIED);
-    }
+    grant.check()?;
     trust.book_authorized = true;
     Ok(response)
 }
@@ -308,17 +349,16 @@ pub(super) async fn ui_password(
     typed: &str,
     trust: &mut crate::trusted_devices::client::Session,
 ) -> ResultType<Vec<u8>> {
-    let (hash, approval, terminal_admin) = {
+    let (hash, approval) = {
         let login = lc.read().unwrap();
-        (login.hash.clone(), login.skips_saved_password(), login.is_terminal_admin)
+        (login.hash.clone(), login.skips_saved_password())
     };
     if hash.salt.is_empty() || hash.challenge.is_empty() {
         bail!(DENIED);
     }
-    if trust.book_grant.is_some() {
-        if !terminal_admin {
-            bail!(DENIED);
-        }
+    if trust.book_pending.is_some() {
+        // A mapping may receive Data::Login before its own challenge. It must
+        // consume its own authorization even when the password was typed.
         let password = consume(lc, &hash, trust, !approval && typed.is_empty()).await?;
         if !password.is_empty() {
             return Ok(password);
@@ -357,17 +397,27 @@ mod tests {
         login.book = Some(Launch::Managed(guid.clone()));
         let lc = Arc::new(RwLock::new(login));
         let mut trust = crate::trusted_devices::client::Session::default();
-        trust.book_grant = Some(Grant {
-            reference: "a".repeat(64), id: "123456".to_owned(), guid, until: Instant::now(),
-        });
+        let expired = Grant { reference: Zeroizing::new("a".repeat(64)), until: Instant::now() };
+        assert!(expired.check().is_err());
+        trust.book_pending = Some(Pending { id: "123456".to_owned(), guid });
         let mut hash = Hash::default();
         hash.salt = "one".to_owned();
         hash.challenge = "two".to_owned();
         for _ in 0..2 {
             assert!(consume(&lc, &hash, &mut trust, true).await.is_err());
-            assert!(trust.book_grant.is_none());
+            assert!(trust.book_pending.is_none());
             assert!(!trust.book_authorized);
         }
+    }
+
+    #[test]
+    fn terminal_retry_keeps_only_the_current_login_until_completion() {
+        let mut os = TerminalLogin::default();
+        let first = os.for_attempt("admin".into(), "first".into());
+        assert_eq!(os.for_attempt(String::new(), String::new()), first);
+        assert_eq!(os.for_attempt("next".into(), String::new()), ("next".into(), String::new()));
+        os.clear();
+        assert_eq!(os.for_attempt(String::new(), String::new()), (String::new(), String::new()));
     }
 
     #[test]

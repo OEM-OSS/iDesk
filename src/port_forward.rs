@@ -162,11 +162,11 @@ async fn connect_and_login(
     } else {
         ConnType::PORT_FORWARD
     };
-    let ((mut stream, direct, pk, kcp, _stream_type), (feedback, rendezvous_server), grant) =
+    let ((mut stream, direct, pk, kcp, _stream_type), (feedback, rendezvous_server), pending) =
         Client::start(id, key, token, conn_type, interface.clone()).await?;
     let mut trust = crate::trusted_devices::client::Session::new(
         &interface.get_lch().read().unwrap(), stream.is_secured(), pk.as_deref())?;
-    trust.book_grant = grant;
+    trust.book_pending = pending;
     interface.update_direct(Some(direct));
     if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
         if !confirm_insecure_connection(&interface, ui_receiver).await {
@@ -228,7 +228,11 @@ async fn connect_and_login(
             d = ui_receiver.recv() => {
                 match d {
                     Some(Data::Login(login)) => match &challenge {
-                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, false, &mut trust, &mut stream).await,
+                        Some(hash) => {
+                            if !login_from_ui(&interface, hash, login, remote_host, remote_port, false, &mut trust, &mut stream).await {
+                                return Ok(None);
+                            }
+                        }
                         None => pending_login = Some(login),
                     },
                     // The Close is the listener's, which never sees it once the login has
@@ -303,10 +307,7 @@ async fn hash_arrived(
     stream: &mut Stream,
 ) -> bool {
     match pending_login {
-        Some(login) => {
-            login_from_ui(interface, &hash, login, remote_host, remote_port, mux, trust, stream).await;
-            true
-        }
+        Some(login) => login_from_ui(interface, &hash, login, remote_host, remote_port, mux, trust, stream).await,
         None => login_with_hash(interface, password, hash, remote_host, remote_port, mux, trust, stream).await,
     }
 }
@@ -322,7 +323,7 @@ async fn login_from_ui(
     mux: bool,
     trust: &mut crate::trusted_devices::client::Session,
     stream: &mut Stream,
-) {
+) -> bool {
     let lc = interface.get_lch();
     let turn = lc.read().unwrap().port_forward_login_turn.clone();
     let _turn = turn.lock().await;
@@ -335,7 +336,7 @@ async fn login_from_ui(
     let (os_username, os_password, password, remember) = login;
     interface
         .handle_login_from_ui(os_username, os_password, password, remember, trust, stream)
-        .await;
+        .await
 }
 
 /// The first accept of a multiplexed mapping. It logs in asking for the
@@ -416,11 +417,11 @@ async fn connect_and_login_mux(
     } else {
         ConnType::PORT_FORWARD
     };
-    let ((mut stream, direct, pk, kcp, _stream_type), (feedback, rendezvous_server), grant) =
+    let ((mut stream, direct, pk, kcp, _stream_type), (feedback, rendezvous_server), pending) =
         Client::start(id, key, token, conn_type, interface.clone()).await?;
     let mut trust = crate::trusted_devices::client::Session::new(
         &interface.get_lch().read().unwrap(), stream.is_secured(), pk.as_deref())?;
-    trust.book_grant = grant;
+    trust.book_pending = pending;
     interface.update_direct(Some(direct));
     if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
         if !confirm_insecure_connection(&interface, ui_receiver).await {
@@ -485,7 +486,11 @@ async fn connect_and_login_mux(
             d = ui_receiver.recv() => {
                 match d {
                     Some(Data::Login(login)) => match &challenge {
-                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, true, &mut trust, &mut stream).await,
+                        Some(hash) => {
+                            if !login_from_ui(&interface, hash, login, remote_host, remote_port, true, &mut trust, &mut stream).await {
+                                return Ok(None);
+                            }
+                        }
                         None => pending_login = Some(login),
                     },
                     // The Close is the listener's, which never sees it once the login has
@@ -658,7 +663,7 @@ mod login_tests {
             remember: bool,
             trust: &mut crate::trusted_devices::client::Session,
             peer: &mut Stream,
-        ) {
+        ) -> bool {
             crate::client::handle_login_from_ui(
                 self.lc.clone(),
                 os_username,
@@ -668,7 +673,7 @@ mod login_tests {
                 trust,
                 peer,
             )
-            .await.unwrap();
+            .await.is_ok()
         }
         async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {}
         fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
@@ -764,10 +769,31 @@ mod login_tests {
             assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, false, &mut Default::default(), &mut a).await);
             login_at(&mut a_peer).await;
             let typed = (String::new(), String::new(), "pw".to_owned(), false);
-            login_from_ui(&ui, &hash("b"), typed, "b", 2, false, &mut Default::default(), &mut b).await;
+            assert!(login_from_ui(&ui, &hash("b"), typed, "b", 2, false, &mut Default::default(), &mut b).await);
             let lr = login_at(&mut b_peer).await;
             assert_eq!(lr.password, digest("b"));
             assert_eq!(target(&lr), ("b".to_owned(), 2));
+        });
+    }
+
+    #[test]
+    fn a_queued_login_reports_failure_without_waiting_for_another_message() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            for mux in [false, true] {
+                let ui = window();
+                let (mut a, mut peer) = loopback().await;
+                let typed = || (String::new(), String::new(), "pw".to_owned(), false);
+                assert!(hash_arrived(&ui, "", hash("queued"), Some(typed()), "own", 9, mux,
+                    &mut Default::default(), &mut a).await);
+                let request = login_at(&mut peer).await;
+                assert_eq!(request.password, digest("queued"));
+                assert_eq!(target(&request), ("own".into(), 9));
+                ui.lc.write().unwrap().initialize("123456".into(), ConnType::PORT_FORWARD,
+                    None, false, None, Some("invalid".into()), None, "");
+                assert!(!hash_arrived(&ui, "", hash("rejected"), Some(typed()), "own", 9, mux,
+                    &mut Default::default(), &mut a).await);
+            }
         });
     }
 

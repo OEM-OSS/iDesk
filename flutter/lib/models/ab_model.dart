@@ -1244,18 +1244,22 @@ class LegacyAb extends BaseAb {
 
   @override
   Future<bool> pullAbImpl({quiet = false}) async {
+    final sync = _PeerSync();
     bool ret = false;
     final revision = _hashRevision;
     final tagRevision = _tagRevision;
     final api = "${await bind.mainGetApiServer()}/api/ab";
     int? statusCode;
     try {
-      var authHeaders = getHttpHeaders();
+      if (!sync.active) return false;
+      final authHeaders = sync.headers;
       authHeaders['Content-Type'] = "application/json";
       authHeaders['Accept-Encoding'] = "gzip";
       final resp = await http.get(Uri.parse(api), headers: authHeaders);
-      if (revision != _hashRevision || tagRevision != _tagRevision) return true;
+      if (!sync.active) return false;
       statusCode = resp.statusCode;
+      if (statusCode != 200) throw 'HTTP $statusCode';
+      if (revision != _hashRevision || tagRevision != _tagRevision) return true;
       if (resp.body.toLowerCase() == "null") {
         // normal reply, empty ab return null
         tags.clear();
@@ -1281,15 +1285,13 @@ class LegacyAb extends BaseAb {
         }
       }
     } catch (err) {
-      if (!quiet) {
+      if (sync.active && !quiet) {
         pullError.value =
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+      if (sync.active && statusCode == 401) {
+        await gFFI.userModel.reset(resetOther: true);
       }
     }
     return ret;
@@ -1748,10 +1750,8 @@ class Ab extends BaseAb {
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (sync.active && pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+      if (sync.active && statusCode == 401) {
+        await gFFI.userModel.reset(resetOther: true);
       }
     }
     return false;
@@ -1796,10 +1796,8 @@ class Ab extends BaseAb {
             '${translate('pull_ab_failed_tip')}: ${translate(err.toString())}';
       }
     } finally {
-      if (sync.active && pullError.isNotEmpty) {
-        if (statusCode == 401) {
-          gFFI.userModel.reset(resetOther: true);
-        }
+      if (sync.active && statusCode == 401) {
+        await gFFI.userModel.reset(resetOther: true);
       }
     }
     return false;

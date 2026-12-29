@@ -230,6 +230,26 @@ mod tests {
     }
 
     #[test]
+    fn sibling_windows_receive_a_selector_and_original_scope_but_never_a_saved_password() {
+        let selector = format!("idesk-book-v1:{}", uuid::Uuid::new_v4());
+        for marker in [selector, "idesk-book-manual".into()] {
+            let mut login = client::LoginConfigHandler::default();
+            login.initialize("123456".into(), ConnType::DEFAULT_CONN, None, false, None,
+                Some(marker.clone()), None, "");
+            login.address_book_relay = true;
+            login.password = vec![7; 32];
+            assert_eq!(login.side_session_option("book_selector"), Some(marker));
+            assert_eq!(login.side_session_option("address_book_relay").as_deref(), Some("true"));
+            assert_eq!(login.side_session_option("peer_scope"),
+                Some(format!("{}:{}", login.peer_epoch, login.config.scope.as_str())));
+            assert!(login.side_session_option("password").is_none() && login.get_conn_token().is_none());
+            login.peer_epoch = login.peer_epoch.wrapping_add(1);
+            assert!(login.side_session_option("peer_scope").is_none());
+            assert!(login.side_session_option("book_selector").is_none());
+        }
+    }
+
+    #[test]
     fn shared_sign_in_neither_replaces_nor_forgets_personal_credentials() {
         for original in [vec![], vec![3; 32]] {
             let id = format!("book-{}", uuid::Uuid::new_v4());

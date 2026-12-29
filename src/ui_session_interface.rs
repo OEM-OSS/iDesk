@@ -1923,7 +1923,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         remember: bool,
         trust: &mut crate::trusted_devices::client::Session,
         peer: &mut Stream,
-    ) {
+    ) -> bool {
         if let Err(error) = handle_login_from_ui(
             self.lc.clone(),
             os_username,
@@ -1935,7 +1935,9 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         )
         .await {
             self.on_error(&error.to_string());
+            return false;
         }
+        true
     }
 
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {

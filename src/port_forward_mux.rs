@@ -1260,7 +1260,8 @@ mod tests {
                 _remember: bool,
                 _trust: &mut crate::trusted_devices::client::Session,
                 _peer: &mut Stream,
-            ) {
+            ) -> bool {
+                false
             }
             async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
                 if !t.from_client {

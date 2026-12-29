@@ -386,10 +386,10 @@ impl Client {
             &'static str,
         ),
         (i32, String),
-        Option<book_access::Grant>,
+        Option<book_access::Pending>,
     )> {
         debug_assert!(peer == interface.get_id());
-        let grant = book_access::authorize(interface.get_lch()).await?;
+        let pending = book_access::prepare(&interface.get_lch().read().unwrap())?;
         interface.update_direct(None);
         interface.update_received(false);
         match Self::_start(peer, key, token, conn_type, interface.clone()).await {
@@ -411,10 +411,10 @@ impl Client {
                         interface.get_lch().write().unwrap().set_direct_failure(n);
                     }
                 }
-                if grant.is_some() && (!transport.0.is_secured() || transport.2.is_none()) {
+                if pending.is_some() && (!transport.0.is_secured() || transport.2.is_none()) {
                     bail!("Shared login requires a verified remote device");
                 }
-                Ok((transport, feedback, grant))
+                Ok((transport, feedback, pending))
             }
         }
     }
@@ -3113,6 +3113,7 @@ pub struct LoginConfigHandler {
     pub policy_relay: bool,
     // An explicit relay choice still to persist on the first successful login.
     pub peer_relay: bool,
+    pub(crate) address_book_relay: bool,
     pub direct: Option<bool>,
     pub received: bool,
     switch_uuid: Option<String>,
@@ -3250,6 +3251,7 @@ impl LoginConfigHandler {
         // Three scopes: what was decided about this PEER, what this CLIENT is set up as (proxy),
         // and what its TRANSPORT forces (ws). Only the first may be written back to the peer's
         // config — persisting the others would make a local setup a permanent peer property.
+        self.address_book_relay = false;
         self.peer_relay = force_relay;
         self.policy_relay = self.peer_relay
             || config::option2bool("force-always-relay", &self.get_option("force-always-relay"))
@@ -3322,6 +3324,23 @@ impl LoginConfigHandler {
         }
     }
 
+    // Only selectors and routing flags may be handed to a sibling window.
+    // Capture the issuing epoch so that a later account cannot adopt it.
+    pub(crate) fn side_session_option(&self, key: &str) -> Option<String> {
+        if !self.owns_current_server() {
+            return None;
+        }
+        match key {
+            "book_selector" => match &self.book {
+                Some(launch) => launch.selector(),
+                None => Some(String::new()),
+            },
+            "address_book_relay" => Some(self.address_book_relay.to_string()),
+            "peer_scope" => Some(format!("{}:{}", self.peer_epoch, self.config.scope.as_str())),
+            _ => None,
+        }
+    }
+
     pub(crate) fn uses_book(&self) -> bool {
         self.book.is_some()
     }
@@ -3346,6 +3365,7 @@ impl LoginConfigHandler {
             return false;
         }
         self.retired = true;
+        self.address_book_relay = false;
         self.password.clear();
         self.book = None;
         self.password_source = Default::default();
@@ -5287,6 +5307,11 @@ pub async fn handle_login_from_ui(
     }
     if lc.read().unwrap().uses_book() {
         let response = book_access::ui_password(&lc, &password, trust).await?;
+        let (os_username, os_password) = if lc.read().unwrap().is_terminal_admin {
+            trust.terminal_login.for_attempt(os_username, os_password)
+        } else {
+            (os_username, os_password)
+        };
         return send_login(lc, os_username, os_password, response, trust, peer).await;
     }
     lc.write().unwrap().refresh_password_revision();
@@ -5389,7 +5414,7 @@ pub trait Interface: Send + Clone + 'static + Sized {
         remember: bool,
         trust: &mut crate::trusted_devices::client::Session,
         peer: &mut Stream,
-    );
+    ) -> bool;
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream);
 
     fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>>;
