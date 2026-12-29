@@ -4842,6 +4842,35 @@ fn printer_name_at(buffer: &[u8], offset: usize) -> Option<String> {
     None
 }
 
+fn printer_names_from_buffer(
+    buffer: &[u8],
+    needed_bytes: DWORD,
+    returned_count: DWORD,
+) -> ResultType<Vec<String>> {
+    let entry_size = mem::size_of::<PRINTER_INFO_1W>();
+    if needed_bytes as usize > buffer.len() {
+        bail!("Invalid printer buffer size");
+    }
+    if returned_count as usize > needed_bytes as usize / entry_size {
+        bail!("Invalid printer count");
+    }
+    // pcbNeeded bounds the entry count, but EnumPrintersW may pack the
+    // strings at the end of cbBuf when the second call needs fewer bytes.
+    let base = buffer.as_ptr() as usize;
+    let mut names = Vec::new();
+    for entry in buffer.chunks_exact(entry_size).take(returned_count as usize) {
+        // A complete record need not be aligned in the byte buffer. Never
+        // dereference the returned pointer, only use a checked byte offset.
+        let info = unsafe { std::ptr::read_unaligned(entry.as_ptr().cast::<PRINTER_INFO_1W>()) };
+        if let Some(name) = (info.pName as usize).checked_sub(base)
+            .and_then(|offset| printer_name_at(buffer, offset))
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 pub fn get_printer_names() -> ResultType<Vec<String>> {
     let mut needed_bytes = 0;
     let mut returned_count = 0;
@@ -4879,23 +4908,7 @@ pub fn get_printer_names() -> ResultType<Vec<String>> {
             return Err(anyhow!("Failed to enumerate printers"));
         }
 
-        let buffer = buffer.get(..needed_bytes as usize)
-            .ok_or_else(|| anyhow!("Invalid printer buffer size"))?;
-        let entry_size = mem::size_of::<PRINTER_INFO_1W>();
-        if returned_count as usize > buffer.len() / entry_size {
-            bail!("Invalid printer count");
-        }
-        let base = buffer.as_ptr() as usize;
-        let mut names = Vec::new();
-        for entry in buffer.chunks_exact(entry_size).take(returned_count as usize) {
-            let info = std::ptr::read_unaligned(entry.as_ptr() as *const PRINTER_INFO_1W);
-            if let Some(name) = (info.pName as usize).checked_sub(base)
-                .and_then(|offset| printer_name_at(buffer, offset))
-            {
-                names.push(name);
-            }
-        }
-        Ok(names)
+        printer_names_from_buffer(&buffer, needed_bytes, returned_count)
     }
 }
 
@@ -5266,6 +5279,26 @@ mod tests {
             ), FALSE);
             assert_eq!(kind, TokenPrimary);
         }
+    }
+
+    #[test]
+    fn printer_names_can_be_packed_beyond_the_second_size_report() {
+        let entry = mem::size_of::<PRINTER_INFO_1W>();
+        let mut buffer = vec![0u8; 2 * entry + 4];
+        let tail = buffer.len() - 4;
+        buffer[tail..].copy_from_slice(&[65, 0, 0, 0]);
+        unsafe {
+            let base = buffer.as_mut_ptr();
+            let record = base.cast::<PRINTER_INFO_1W>();
+            std::ptr::addr_of_mut!((*record).pName).write_unaligned(base.add(tail).cast());
+        }
+        let needed = (entry + 4) as DWORD;
+        assert_eq!(printer_names_from_buffer(&buffer, needed, 1).unwrap(), vec!["A".to_owned()]);
+        assert_eq!(printer_names_from_buffer(&buffer, buffer.len() as DWORD, 1).unwrap(), vec!["A".to_owned()]);
+        assert!(printer_names_from_buffer(&buffer, buffer.len() as DWORD + 1, 1).is_err());
+        assert!(printer_names_from_buffer(&buffer, needed, 2).is_err());
+        assert!(printer_names_from_buffer(&buffer, entry as DWORD - 1, 1).is_err());
+        assert!(printer_names_from_buffer(&buffer, 0, 0).unwrap().is_empty());
     }
 
     #[test]
