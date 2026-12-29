@@ -71,6 +71,10 @@ use std::{
     },
 };
 
+fn checked_resume_offset(bytes: u64) -> Option<u32> {
+    u32::try_from(bytes).ok()
+}
+
 pub struct Remote<T: InvokeUiSession> {
     handler: Session<T>,
     audio_sender: MediaSender,
@@ -1480,6 +1484,15 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
+    async fn reject_large_resume(&mut self, id: i32, peer: &mut Stream) {
+        self.cancel_transfer_job(id, peer).await;
+        self.handle_job_status(
+            id,
+            -1,
+            Some("Cannot resume at 4 GiB or above. Restart the transfer.".to_owned()),
+        );
+    }
+
     async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
         let mut msg_out = Message::new();
         let mut file_action = FileAction::new();
@@ -2079,7 +2092,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                             if digest.is_identical && job.is_resume {
                                                 if digest.transferred_size > 0 {
                                                     overwrite_strategy = Some(true);
-                                                    offset = digest.transferred_size as _;
+                                                    let Some(checked) = checked_resume_offset(digest.transferred_size) else {
+                                                        let id = job.id();
+                                                        self.reject_large_resume(id, peer).await;
+                                                        return true;
+                                                    };
+                                                    offset = checked;
                                                 }
                                             }
                                             if let Some(overwrite) = overwrite_strategy {
@@ -2163,7 +2181,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                                             && digest.transferred_size > 0
                                                         {
                                                             overwrite_strategy = Some(true);
-                                                            offset = digest.transferred_size as _;
+                                                            let Some(checked) = checked_resume_offset(digest.transferred_size) else {
+                                                                let id = job.id();
+                                                                self.reject_large_resume(id, peer).await;
+                                                                return true;
+                                                            };
+                                                            offset = checked;
                                                         }
                                                         if let Some(overwrite) = overwrite_strategy
                                                         {
@@ -3337,6 +3360,15 @@ mod tests {
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn resume_offsets_never_wrap_at_the_wire_limit() {
+    assert_eq!(checked_resume_offset(0), Some(0));
+    assert_eq!(checked_resume_offset(u64::from(u32::MAX)), Some(u32::MAX));
+    assert_eq!(checked_resume_offset(1 << 32), None);
+    assert_eq!(checked_resume_offset(u64::MAX), None);
 }
 
 #[cfg(test)]
