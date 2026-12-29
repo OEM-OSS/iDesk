@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <iostream>
 #include <string>
+#include <string_view>
 
 #include "win32_desktop.h"
 #include "flutter_window.h"
@@ -21,6 +22,18 @@ typedef int (*FUNC_IDESK_IS_DISABLE_INSTALLATION)();
 const std::vector<std::string> parameters_white_list = {"--install", "--cm"};
 
 const wchar_t* getWindowClassName();
+
+namespace {
+constexpr size_t TrimmedArgumentLength(std::string_view argument) {
+  const auto last = argument.find_last_not_of(" \n\r\t");
+  return last == std::string_view::npos ? 0 : last + 1;
+}
+
+static_assert(TrimmedArgumentLength("") == 0);
+static_assert(TrimmedArgumentLength(" \r\n\t") == 0);
+static_assert(TrimmedArgumentLength("--cm") == 4);
+static_assert(TrimmedArgumentLength("--install \t") == 9);
+}  // namespace
 
 int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
                       _In_ wchar_t *command_line, _In_ int show_command)
@@ -66,7 +79,7 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
       GetCommandLineArguments();
   // Remove possible trailing whitespace from command line arguments
   for (auto& argument : command_line_arguments) {
-    argument.erase(argument.find_last_not_of(" \n\r\t"));
+    argument.resize(TrimmedArgumentLength(argument));
   }
 
   int args_len = 0;

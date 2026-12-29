@@ -16,11 +16,12 @@ use lazy_static::lazy_static;
 use serde::Deserialize;
 use std::ops::Not;
 use std::os::raw::c_void;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+static JVM: OnceLock<JavaVM> = OnceLock::new();
+
 lazy_static! {
-    static ref JVM: RwLock<Option<JavaVM>> = RwLock::new(None);
     static ref MAIN_SERVICE_CTX: RwLock<Option<GlobalRef>> = RwLock::new(None); // MainService -> video service / audio service / info
     static ref APPLICATION_CONTEXT: RwLock<Option<GlobalRef>> = RwLock::new(None);
     static ref VIDEO_RAW: Mutex<FrameRaw> = Mutex::new(FrameRaw::new("video", MAX_VIDEO_FRAME_TIMEOUT));
@@ -230,13 +231,10 @@ pub extern "system" fn Java_ffi_FFI_setClipboardManager(
 ) {
     log::debug!("ClipboardManager init from java");
     if let Ok(jvm) = env.get_java_vm() {
-        let mut jvm_lock = JVM.write().unwrap();
-        if jvm_lock.is_none() {
-            *jvm_lock = Some(jvm);
-        }
-        drop(jvm_lock);
+        let _ = JVM.set(jvm);
         if let Ok(manager) = env.new_global_ref(clipboard_manager) {
-            *CLIPBOARD_MANAGER.write().unwrap() = Some(manager);
+            let old = CLIPBOARD_MANAGER.write().unwrap().replace(manager);
+            drop(old);
         }
     }
 }
@@ -349,7 +347,7 @@ fn callback_clears_java_exceptions_before_propagating_the_result() -> JniResult<
 */
 pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
-        JVM.read().unwrap().as_ref(),
+        JVM.get(),
         main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
@@ -373,7 +371,7 @@ pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) ->
 
 pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
-        JVM.read().unwrap().as_ref(),
+        JVM.get(),
         main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
@@ -394,17 +392,31 @@ pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
     }
 }
 
+// The Java callback may replace the manager synchronously.
+fn callback_target<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
+    slot.read().unwrap().clone()
+}
+
+#[test]
+fn clipboard_callback_keeps_a_snapshot_without_locking_replacement() {
+    let slot = RwLock::new(Some(String::from("first")));
+    let target = callback_target(&slot);
+    *slot.try_write().unwrap() = Some(String::from("second"));
+    assert_eq!(target.as_deref(), Some("first"));
+    assert_eq!(callback_target(&slot).as_deref(), Some("second"));
+}
+
 fn _call_clipboard_manager<S, T>(name: S, sig: T, args: &[JValue]) -> JniResult<()>
 where
     S: Into<JNIString>,
     T: Into<JNIString> + AsRef<str>,
 {
     if let (Some(jvm), Some(cm)) = (
-        JVM.read().unwrap().as_ref(),
-        CLIPBOARD_MANAGER.read().unwrap().as_ref(),
+        JVM.get(),
+        callback_target(&CLIPBOARD_MANAGER),
     ) {
         let mut env = jvm.attach_current_thread()?;
-        let result = env.call_method(cm, name, sig, args).map(|_| ());
+        let result = env.call_method(&cm, name, sig, args).map(|_| ());
         finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
@@ -413,14 +425,14 @@ where
 
 pub fn call_clipboard_manager_update_clipboard(data: &[u8]) -> JniResult<()> {
     if let (Some(jvm), Some(cm)) = (
-        JVM.read().unwrap().as_ref(),
-        CLIPBOARD_MANAGER.read().unwrap().as_ref(),
+        JVM.get(),
+        callback_target(&CLIPBOARD_MANAGER),
     ) {
         let mut env = jvm.attach_current_thread()?;
         let result = env.with_local_frame(2, |env| -> JniResult<()> {
             let data = env.byte_array_from_slice(data)?;
             env.call_method(
-                cm,
+                &cm,
                 "rustUpdateClipboard",
                 "([B)V",
                 &[JValue::Object(&JObject::from(data))],
@@ -443,7 +455,7 @@ pub fn call_clipboard_manager_enable_client_clipboard(enable: bool) -> JniResult
 
 pub fn call_main_service_get_by_name(name: &str) -> JniResult<String> {
     if let (Some(jvm), Some(ctx)) = (
-        JVM.read().unwrap().as_ref(),
+        JVM.get(),
         main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
@@ -474,7 +486,7 @@ pub fn call_main_service_set_by_name(
     arg2: Option<&str>,
 ) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
-        JVM.read().unwrap().as_ref(),
+        JVM.get(),
         main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
@@ -561,7 +573,7 @@ pub extern "system" fn Java_ffi_FFI_onAppStart(mut env: JNIEnv, _class: JClass, 
             let java_vm = jvm.get_java_vm_pointer() as *mut c_void;
             let context_jobject = context.as_obj().as_raw() as *mut c_void;
             *APPLICATION_CONTEXT.write().unwrap() = Some(context);
-            *JVM.write().unwrap() = Some(jvm);
+            let _ = JVM.set(jvm);
             init_ndk_context(java_vm, context_jobject);
             if let Err(error) = base::fs::android::initialize(call_document_storage) {
                 log::error!("Unable to initialize document storage: {}", error);
@@ -580,8 +592,7 @@ fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {
         .unwrap()
         .clone()
         .ok_or(anyhow!("Android application context is unavailable"))?;
-    let jvm = JVM.read().unwrap();
-    let jvm = jvm.as_ref().ok_or(anyhow!("Android VM is unavailable"))?;
+    let jvm = JVM.get().ok_or(anyhow!("Android VM is unavailable"))?;
     let mut env = jvm.attach_current_thread_as_daemon()?;
     let result = env.with_local_frame(LOCAL_REFS, |env| -> JniResult<String> {
         let request = env.new_string(request)?;
@@ -597,8 +608,5 @@ fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {
         let value = env.get_string(&value)?;
         Ok(value.into())
     });
-    if result.is_err() && env.exception_check()? {
-        env.exception_clear()?;
-    }
-    Ok(result?)
+    Ok(finish_callback!(env, result)?)
 }
