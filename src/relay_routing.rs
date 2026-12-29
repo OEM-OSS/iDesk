@@ -27,6 +27,10 @@ static CACHE: Mutex<Option<Snapshot>> = Mutex::new(None);
 lazy_static::lazy_static! {
     static ref CHANGED: tokio::sync::Notify = tokio::sync::Notify::new();
 }
+#[cfg(target_os = "android")]
+lazy_static::lazy_static! {
+    static ref DISCOVERY_GATE: tokio::sync::Mutex<Option<(Scope, Instant)>> = tokio::sync::Mutex::new(None);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Scope {
@@ -79,16 +83,20 @@ impl Candidate {
 
     fn valid(&self) -> bool {
         let Ok(uuid) = Uuid::parse_str(&self.uid) else { return false };
-        if uuid.is_nil() || uuid.to_string() != self.uid || self.port == 0 || self.host.len() > 253 {
+        !uuid.is_nil() && uuid.to_string() == self.uid && self.port != 0 && Self::valid_host(&self.host)
+    }
+
+    fn valid_host(host: &str) -> bool {
+        if host.len() > 253 {
             return false;
         }
-        if let Ok(ip) = self.host.parse() {
+        if let Ok(ip) = host.parse() {
             return permitted(ip);
         }
-        let host = self.host.to_ascii_lowercase();
+        let host = host.to_ascii_lowercase();
         host.split('.').all(|s| !s.is_empty() && s.len() <= 63
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-            && self.host.bytes().any(|b| b.is_ascii_alphabetic())
+            && host.bytes().any(|b| b.is_ascii_alphabetic())
             && host != "localhost" && !host.ends_with(".localhost")
             && host != "local" && !host.ends_with(".local")
     }
@@ -282,6 +290,67 @@ async fn discovery(scope: &Scope, old: Option<&Snapshot>) -> Option<(Pool, Optio
     Some((pool.filter(scope.ws)?, etag))
 }
 
+// An unsolicited request can only trigger discovery against our configured HTTPS
+// API. Never resolve, probe or send the requested endpoint to discover membership.
+#[cfg(any(target_os = "android", test))]
+fn request_target_valid(address: &str) -> bool {
+    if address.is_empty() || address.len() > 261 {
+        return false;
+    }
+    let endpoint = crate::check_port(address, RELAY_PORT);
+    if let Ok(socket) = endpoint.parse::<SocketAddr>() {
+        return socket.port() != 0 && permitted(socket.ip());
+    }
+    let Some((host, port)) = endpoint.rsplit_once(':') else { return false };
+    port.parse::<u16>().map_or(false, |p| p != 0) && Candidate::valid_host(host)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) async fn refresh_missing(server: &str, epoch: u64, address: &str) {
+    let Some(scope) = current() else { return };
+    if scope.epoch != epoch
+        || !scope.server.eq_ignore_ascii_case(&crate::check_port(server, RENDEZVOUS_PORT))
+        || !request_target_valid(address)
+    {
+        return;
+    }
+    fill_missing(
+        &DISCOVERY_GATE, &CACHE, &scope, || current().as_ref() == Some(&scope),
+        discovery(&scope, None),
+    ).await;
+}
+
+#[cfg(any(target_os = "android", test))]
+async fn fill_missing(
+    gate: &tokio::sync::Mutex<Option<(Scope, Instant)>>,
+    cache: &Mutex<Option<Snapshot>>,
+    scope: &Scope,
+    is_current: impl Fn() -> bool,
+    fetch: impl std::future::Future<Output = Option<(Pool, Option<String>)>>,
+) {
+    const COOLDOWN: Duration = Duration::from_secs(30);
+    let fresh = || cache.lock().unwrap().as_ref()
+        .is_some_and(|s| &s.scope == scope && s.at.elapsed() < TTL);
+    if fresh() {
+        return;
+    }
+    // A waiter sees the leader's published membership, including an empty pool.
+    // Record the attempt before I/O so cancellation and failed GETs also back off.
+    let mut last = gate.lock().await;
+    if !is_current() || fresh()
+        || last.as_ref().is_some_and(|(s, at)| s == scope && at.elapsed() < COOLDOWN)
+    {
+        return;
+    }
+    *last = Some((scope.clone(), Instant::now()));
+    let Some((pool, etag)) = fetch.await else { return };
+    if is_current() {
+        *cache.lock().unwrap() = Some(Snapshot {
+            scope: scope.clone(), pool, etag, at: Instant::now(), samples: Vec::new(),
+        });
+    }
+}
+
 // Resolve once, reject mixed safe/unsafe answers, then connect to those exact
 // socket addresses. No relay packet is sent and no pending pair is created.
 fn probing_allowed(foreground: bool, proxy: bool) -> bool {
@@ -315,6 +384,15 @@ async fn measure(node: Candidate, ws: bool) -> Sample {
 }
 
 async fn refresh(scope: &Scope) -> Option<bool> {
+    // Serialize metadata only. Background callers must never wait for RTTs.
+    #[cfg(target_os = "android")]
+    let gate = {
+        let guard = DISCOVERY_GATE.lock().await;
+        if !FOREGROUND.load(Ordering::Acquire) || current().as_ref() != Some(scope) {
+            return None;
+        }
+        guard
+    };
     let old = CACHE.lock().unwrap().clone();
     let old = old.as_ref().filter(|s| &s.scope == scope);
     let (pool, etag) = discovery(scope, old).await?;
@@ -332,6 +410,8 @@ async fn refresh(scope: &Scope) -> Option<bool> {
     *CACHE.lock().unwrap() = Some(Snapshot {
         scope: scope.clone(), pool, etag, at: now, samples,
     });
+    #[cfg(target_os = "android")]
+    drop(gate);
     while can_probe() {
         let Some(sample) = probes.next().await else { break };
         if !can_probe() || current().as_ref() != Some(scope) {
@@ -380,7 +460,11 @@ async fn background() {
             // Network measurements change with the uplink. Membership is still
             // authorized by the same service until its TTL expires.
             if scope != previous {
-                *CACHE.lock().unwrap() = None;
+                // The first foreground transition may follow an unattended GET.
+                let mut cache = CACHE.lock().unwrap();
+                if cache.as_ref().map(|s| &s.scope) != scope.as_ref() {
+                    *cache = None;
+                }
             } else if let Some(snapshot) = CACHE.lock().unwrap().as_mut() {
                 snapshot.samples.clear();
             }
@@ -543,6 +627,75 @@ mod tests {
             host: format!("relay-{}.example", n), port: 21117,
             native_enabled: true, native_ws_enabled: n % 2 == 0,
         }
+    }
+
+    fn test_scope(epoch: u64) -> Scope {
+        Scope {
+            epoch, api: "https://id.example".into(), server: "id.example:21116".into(), ws: false,
+        }
+    }
+
+    #[test]
+    fn unattended_discovery_only_considers_plausible_relay_targets() {
+        for address in ["relay.example", "relay.example:31117", "[2001:db8::1]:21117"] {
+            assert!(request_target_valid(address));
+        }
+        for address in ["", "127.0.0.1", "[::1]:21117", "relay.local", "x:0", "x:65536", "x/y"] {
+            assert!(!request_target_valid(address));
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_unattended_requests_share_metadata_without_rtt_samples() {
+        let scope = test_scope(1);
+        let gate = tokio::sync::Mutex::new(None);
+        let cache = Mutex::new(None);
+        let calls = std::cell::Cell::new(0);
+        let request = || fill_missing(&gate, &cache, &scope, || true, async {
+            calls.set(calls.get() + 1);
+            tokio::task::yield_now().await;
+            Some((Pool { pool_version: 4, nodes: vec![node(1)] }, None))
+        });
+        tokio::join!(request(), request());
+        assert_eq!(calls.get(), 1);
+        // Even if a request names a different relay after cooldown, fresh
+        // membership is authoritative until expiry.
+        *gate.lock().await = None;
+        request().await;
+        assert_eq!(calls.get(), 1);
+        let state = cache.lock().unwrap();
+        let state = state.as_ref().unwrap();
+        assert_eq!(state.pool.nodes[0].uid, node(1).uid);
+        assert!(state.samples.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_membership_backs_off_on_failure_and_rejects_late_metadata() {
+        let scope = test_scope(1);
+        let old = Instant::now() - TTL;
+        let cache = Mutex::new(Some(Snapshot {
+            scope: scope.clone(), at: old, etag: None, samples: vec![],
+            pool: Pool { pool_version: 3, nodes: vec![node(2)] },
+        }));
+        let gate = tokio::sync::Mutex::new(None);
+        let empty = || Some((Pool { pool_version: 4, nodes: vec![] }, None));
+        fill_missing(&gate, &cache, &scope, || true, async { None }).await;
+        assert!(gate.lock().await.is_some());
+        fill_missing(&gate, &cache, &scope, || true, async { panic!("cooldown") }).await;
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().at, old);
+        *gate.lock().await = Some((scope.clone(), Instant::now() - Duration::from_secs(30)));
+        let active = std::cell::Cell::new(true);
+        fill_missing(&gate, &cache, &scope, || active.get(), async {
+            active.set(false);
+            empty()
+        }).await;
+        assert!(!active.get());
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().at, old);
+        let next = test_scope(2);
+        fill_missing(&gate, &cache, &next, || true, async { empty() }).await;
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().scope, next);
+        *gate.lock().await = None;
+        fill_missing(&gate, &cache, &next, || true, async { panic!("fresh empty pool") }).await;
     }
 
     #[test]

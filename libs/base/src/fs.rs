@@ -210,7 +210,7 @@ fn read_dir_recursive(
     } else if prefix.as_os_str().is_empty() && path.is_file() {
         let meta = std::fs::metadata(path)?;
         let size = meta.len();
-        let modified_time = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs();
+        let modified_time = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         files.push(FileEntry {
             entry_type: FileType::File.into(),
             size,
@@ -462,6 +462,11 @@ pub struct TransferJob {
     resume_verified: bool,
     #[serde(skip)]
     resume_failed: bool,
+    // Only client uploads have a peer publication acknowledgement.
+    #[serde(skip)]
+    upload_cursor: Option<i32>,
+    #[serde(skip)]
+    awaiting_upload_done: bool,
 }
 
 // The index has meaning only within this ordered, complete snapshot.
@@ -788,7 +793,7 @@ impl TransferJob {
         }
     }
 
-    pub fn modify_time(&self) {
+    pub fn modify_time(&mut self) {
         if let Err(err) = self.finish_download() {
             log::error!("Failed to finish file transfer {}: {}", self.id, err);
         }
@@ -802,11 +807,10 @@ impl TransferJob {
         self.finish_download()
     }
 
-    pub fn remove_download_file(&self) {
-        if self.data_stream.is_some() {
-            if let Some(state) = &self.download {
-                state.cancel();
-            }
+    pub fn remove_download_file(&mut self) {
+        if let Some(state) = self.download.as_mut() {
+            drop(self.data_stream.take());
+            state.cancel();
         }
     }
 
@@ -946,7 +950,8 @@ impl TransferJob {
         };
         let last_modified = meta
             .modified()?
-            .duration_since(SystemTime::UNIX_EPOCH)?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
             .as_secs();
         Ok((last_modified, meta.len()))
     }
@@ -1287,12 +1292,63 @@ impl TransferJob {
         Ok(())
     }
 
+    pub fn track_upload(mut self) -> Self {
+        if self.r#type == JobType::Generic {
+            self.upload_cursor = Some(self.file_num);
+        }
+        self
+    }
+
+    // Only an inbound response to our current digest proves that the
+    // receiver finished publishing the previous file. Local UI approval,
+    // EOF and sending Done are not acknowledgements.
+    pub fn acknowledge_upload_digest(&mut self, file_num: i32) -> bool {
+        if self.upload_cursor.is_some() {
+            if !self.file_is_waiting || self.file_confirmed || file_num != self.file_num {
+                return false;
+            }
+            self.upload_cursor = Some(file_num);
+        }
+        true
+    }
+
+    pub async fn confirm_upload_response(&mut self, response: &FileTransferSendConfirmRequest) {
+        if response.id != self.id || response.union.is_none()
+            || !self.acknowledge_upload_digest(response.file_num)
+        {
+            return;
+        }
+        self.confirm(response).await;
+        // The peer found our replay already published. A local user skip still
+        // follows confirm() directly and retains its normal status.
+        if self.is_resume && self.upload_cursor.is_some() && response.skip() {
+            self.file_skipped = false;
+        }
+    }
+
+    pub fn awaiting_upload_done(&self) -> bool {
+        self.awaiting_upload_done
+    }
+
+    fn mark_done_sent(&mut self) {
+        self.awaiting_upload_done = self.upload_cursor.is_some();
+    }
+
+    pub fn accepts_upload_done(&self, file_num: i32) -> bool {
+        self.awaiting_upload_done && self.file_num == file_num
+    }
+
     pub async fn resume_upload(&mut self) -> ResultType<()> {
         let source = self.data_source.to_meta();
         let hidden = self.show_hidden;
         let files = tokio::task::spawn_blocking(move || get_recursive_files(&source, hidden))
             .await.map_err(|err| anyhow!("{RESCAN} {err}"))??;
         self.verify_manifest(&files)?;
+        // Older saved jobs may already point past the unacknowledged last file.
+        if self.upload_cursor.is_some() && self.file_num > 0 && self.file_num as usize == files.len() {
+            self.file_num -= 1;
+            self.upload_cursor = Some(self.file_num);
+        }
         self.total_size = files.iter().try_fold(0_u64, |sum, x| sum.checked_add(x.size))
             .ok_or_else(|| anyhow!("Transfer size overflow"))?;
         self.files = files;
@@ -1318,7 +1374,7 @@ impl TransferJob {
             id: self.id,
             remote: self.remote.to_string(),
             to: self.data_source.to_meta(),
-            file_num: self.file_num,
+            file_num: self.upload_cursor.unwrap_or(self.file_num),
             show_hidden: self.show_hidden,
             is_remote: self.is_remote,
         }
@@ -1450,7 +1506,7 @@ pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> 
 async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream) -> ResultType<()> {
     let mut failed = Vec::new();
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || job.awaiting_upload_done() {
             continue;
         }
         if let Err(err) = job.init_data_stream(stream).await {
@@ -1476,7 +1532,7 @@ pub async fn handle_read_jobs(
     let mut job_log = Default::default();
     let mut finished = Vec::new();
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || job.awaiting_upload_done() {
             continue;
         }
         match job.read().await {
@@ -1494,15 +1550,21 @@ pub async fn handle_read_jobs(
             Ok(None) => {
                 if job.job_completed() {
                     job_log = serialize_transfer_job(job, true, false, "");
-                    finished.push(job.id());
                     match job.job_error() {
                         Some(err) => {
+                            finished.push(job.id());
                             job_log = serialize_transfer_job(job, false, false, &err);
                             stream
                                 .send(&new_error(job.id(), err, job.file_num()))
                                 .await?
                         }
-                        None => stream.send(&new_done(job.id(), job.file_num())).await?,
+                        None => {
+                            stream.send(&new_done(job.id(), job.file_num())).await?;
+                            job.mark_done_sent();
+                            if !job.awaiting_upload_done() {
+                                finished.push(job.id());
+                            }
+                        }
                     }
                 } else {
                     // waiting confirmation.

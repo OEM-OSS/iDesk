@@ -271,8 +271,8 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        ownedChannel?.setMethodCallHandler(null)
         if (flutterMethodChannel === ownedChannel) {
-            ownedChannel?.setMethodCallHandler(null)
             flutterMethodChannel = null
         }
         ownedChannel = null

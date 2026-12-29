@@ -1111,9 +1111,7 @@ async fn handle_fs(
             write_jobs.push(job);
         }
         ipc::FS::CancelWrite { id } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
-                #[cfg(target_os = "android")]
-                let mut job = job;
+            if let Some(mut job) = fs::remove_job(id, write_jobs) {
                 #[cfg(target_os = "android")]
                 if let Err(error) = job.cancel_document().await {
                     send_raw(fs::new_error(id, error, job.file_num()), tx);

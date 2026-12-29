@@ -6,7 +6,7 @@ use crate::message_proto::{
     file_transfer_send_confirm_request, FileEntry, FileTransferBlock, FileTransferDigest,
     FileTransferSendConfirmRequest, FileType,
 };
-use hbb_common::{anyhow::anyhow, bail, compress::decompress, ResultType};
+use hbb_common::{anyhow::anyhow, bail, compress::decompress, log, ResultType};
 use std::{
     borrow::Cow,
     fs::{File, OpenOptions},
@@ -19,6 +19,7 @@ use tokio::{fs, io::AsyncWriteExt};
 pub(super) struct DownloadState {
     confirmation: Option<(i32, u32)>,
     offered_resume: Option<(i32, u64)>,
+    upload_overwrite_offered: Option<i32>,
     announced: Option<(i32, u64)>,
     active: Option<StagingPair>,
 }
@@ -58,7 +59,8 @@ fn validate_component(name: &str) -> ResultType<()> {
         bail!("invalid download file name: {name}");
     }
     #[cfg(windows)]
-    if name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
+    if name.bytes().any(|byte| byte < 32)
+        || name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
         || name.ends_with('.')
         || name.ends_with(' ')
     {
@@ -68,19 +70,21 @@ fn validate_component(name: &str) -> ResultType<()> {
 }
 
 pub(super) fn validated_target(base: &PathBuf, name: &str) -> ResultType<PathBuf> {
-    let parent = base
-        .parent()
-        .ok_or_else(|| anyhow!("download destination has no parent"))?;
-    let leaf = base
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or_else(|| anyhow!("invalid download destination"))?;
-    validate_component(leaf)?;
-    #[cfg(windows)]
-    for component in name.split(['/', '\\']).filter(|part| !part.is_empty()) {
-        validate_component(component)?;
+    if let Some(parent) = base.parent() {
+        let leaf = base
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| anyhow!("invalid download destination"))?;
+        validate_component(leaf)?;
+        validate_no_symlink_components(&parent.to_path_buf(), leaf)?;
+    } else if !base.is_absolute() || name.is_empty() {
+        bail!("download destination has no file name");
     }
-    validate_no_symlink_components(&parent.to_path_buf(), leaf)?;
+    for component in name.split(|c| c == '/' || (cfg!(windows) && c == '\\')) {
+        if !component.is_empty() {
+            validate_component(component)?;
+        }
+    }
     let target = join_validated_path(base, name)?;
     let parent = target
         .parent()
@@ -89,6 +93,7 @@ pub(super) fn validated_target(base: &PathBuf, name: &str) -> ResultType<PathBuf
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or_else(|| anyhow!("invalid download file name"))?;
+    validate_component(leaf)?;
     for suffix in ["download", "digest"] {
         validate_no_symlink_components(&parent.to_path_buf(), &format!("{leaf}.{suffix}"))?;
     }
@@ -198,7 +203,7 @@ impl StagingPair {
     ) -> ResultType<Self> {
         let resume = offset > 0;
         let (mut staging, mut digest) = sidecars(&target);
-        if !resume && overwrite && (staging.try_exists()? || digest.try_exists()?) {
+        if !resume && overwrite && (target.try_exists()? || staging.try_exists()? || digest.try_exists()?) {
             // Approval covers the destination only. Leave any interrupted
             // transfer (or ordinary file with a reserved suffix) intact.
             let alternate = target.with_file_name(format!(".idesk-{}", hbb_common::uuid::Uuid::new_v4()));
@@ -262,6 +267,12 @@ impl StagingPair {
         Ok(pair)
     }
 
+    #[cfg(windows)]
+    fn close(self) -> (PathBuf, PathBuf) {
+        // Drop both writers before rename/delete, including on FAT and SMB.
+        (self.data.path, self.digest.path)
+    }
+
     fn verify(&self) -> ResultType<()> {
         self.data.verify()?;
         self.digest.verify()
@@ -269,11 +280,26 @@ impl StagingPair {
 }
 
 impl DownloadState {
-    pub(super) fn cancel(&self) {
-        if let Some(pair) = &self.active {
-            if pair.verify().is_ok() && pair.data.remove().is_ok() {
-                let _ = pair.digest.remove();
+    #[cfg(test)]
+    pub(super) fn has_active_pair(&self) -> bool {
+        self.active.is_some()
+    }
+
+    pub(super) fn cancel(&mut self) {
+        let Some(pair) = self.active.take() else { return };
+        if pair.verify().is_err() {
+            return;
+        }
+        #[cfg(windows)]
+        {
+            let (data, digest) = pair.close();
+            if std::fs::remove_file(data).is_ok() {
+                let _ = std::fs::remove_file(digest);
             }
+        }
+        #[cfg(unix)]
+        if pair.data.remove().is_ok() {
+            let _ = pair.digest.remove();
         }
     }
 }
@@ -303,31 +329,41 @@ impl TransferJob {
             if self.file_num == digest.file_num {
                 bail!("Unexpected digest for an active file");
             }
-            let result = self.finish_download();
-            self.data_stream.take();
-            result?;
+            self.finish_download()?;
         }
         let target = self.download_target(digest.file_num)?;
         let state = self.download.as_mut().ok_or_else(|| anyhow!("Missing file receiver"))?;
+        let replay = !self.is_remote && self.is_resume && state.announced.is_none()
+            && digest.file_num == self.file_num;
         state.announced = Some((digest.file_num, digest.file_size));
         state.offered_resume = None;
+        state.upload_overwrite_offered = None;
         state.confirmation = None;
-        let resume = can_resume && self.is_resume && !target.try_exists()?;
-        let result = is_write_need_confirmation(resume, &get_string(&target), digest)?;
-        if let DigestCheckResult::NeedConfirm(info) = &result {
-            if resume && info.is_identical && info.transferred_size > 0 {
-                state.offered_resume = Some((digest.file_num, info.transferred_size));
-            }
-        }
+        // The wire offset is u32. Never offer a truncated restart point.
+        let resume = can_resume && self.is_resume && digest.file_size <= u64::from(u32::MAX)
+            && !target.try_exists()?;
+        let mut result = is_write_need_confirmation(resume, &get_string(&target), digest)?;
         if matches!(result, DigestCheckResult::NoSuchFile)
             && (Path::new(&format!("{}.download", target.display())).try_exists()?
                 || Path::new(&format!("{}.digest", target.display())).try_exists()?)
         {
-            return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
+            result = DigestCheckResult::NeedConfirm(FileTransferDigest {
                 id: digest.id,
                 file_num: digest.file_num,
                 ..Default::default()
-            }));
+            });
+        }
+        if let DigestCheckResult::NeedConfirm(info) = &result {
+            if replay && info.is_identical && info.transferred_size == 0 {
+                // The sender can conservatively replay the last published file.
+                return Ok(DigestCheckResult::IsSame);
+            }
+            if !self.is_remote {
+                state.upload_overwrite_offered = Some(digest.file_num);
+            }
+            if resume && info.is_identical && info.transferred_size > 0 {
+                state.offered_resume = Some((digest.file_num, info.transferred_size));
+            }
         }
         Ok(result)
     }
@@ -339,6 +375,7 @@ impl TransferJob {
         let Some(download) = self.download.as_mut() else {
             return;
         };
+        download.upload_overwrite_offered = None;
         download.confirmation = self.files.get(request.file_num as usize).and_then(|_| {
             let offset = match request.union {
                 Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) => offset,
@@ -355,19 +392,26 @@ impl TransferJob {
     }
 
     async fn start_download_file(&mut self, file_num: i32) -> ResultType<()> {
-        let result = self.finish_download();
-        self.data_stream.take();
-        result?;
+        self.finish_download()?;
         let target = self.download_target(file_num)?;
         let (staging, digest) = sidecars(&target);
-        let confirmation = self.download_confirmation_offset(file_num);
-        if confirmation.is_none() && (fs::try_exists(&target).await?
-            || fs::try_exists(&staging).await? || fs::try_exists(&digest).await?)
-        {
-            bail!("Failed to save {}: overwrite requires confirmation", target.display());
-        }
+        let mut confirmation = self.download_confirmation_offset(file_num);
         let state = self.download.as_mut().ok_or_else(|| anyhow!("Missing file receiver"))?;
-        state.active.take();
+        if confirmation.is_none() {
+            // RustDesk 1.5.5 can start uploading immediately after the prompt.
+            // Only the offered file (or a legacy upload without detection) qualifies.
+            if !self.is_remote && state.confirmation.is_none()
+                && (!self.enable_overwrite_detection || state.upload_overwrite_offered == Some(file_num))
+            {
+                confirmation = Some(0);
+                state.confirmation = Some((file_num, 0));
+            } else if fs::try_exists(&target).await?
+                || fs::try_exists(&staging).await? || fs::try_exists(&digest).await?
+            {
+                bail!("Failed to save {}: overwrite requires confirmation", target.display());
+            }
+        }
+        state.upload_overwrite_offered = None;
         let offset = u64::from(confirmation.unwrap_or(0));
         if offset > 0 && state.offered_resume.take() != Some((file_num, offset)) {
             bail!("resume offset was not offered for this transfer");
@@ -417,13 +461,7 @@ impl TransferJob {
         Ok(())
     }
 
-    pub fn finish_download(&self) -> ResultType<()> {
-        let Some(state) = &self.download else {
-            return Ok(());
-        };
-        if self.data_stream.is_none() {
-            return Ok(());
-        }
+    fn verify_download(&self, state: &DownloadState) -> ResultType<PathBuf> {
         let pair = state.active.as_ref().ok_or_else(|| anyhow!("Missing staging files"))?;
         let target = self.download_target(self.file_num)?;
         if target.try_exists()? && self.download_confirmation_offset(self.file_num) != Some(0) {
@@ -438,17 +476,52 @@ impl TransferJob {
         if !self.is_remote {
             pair.data.file.sync_all()?;
         }
-        std::fs::rename(&pair.data.path, &target)
+        Ok(target)
+    }
+
+    pub fn finish_download(&mut self) -> ResultType<()> {
+        let Some(state) = &self.download else { return Ok(()) };
+        if self.data_stream.is_none() {
+            return Ok(());
+        }
+        // Validate and sync while we still own both files. On failure leave
+        // the interrupted pair on disk, with no live handles for cancel to use.
+        let verified = self.verify_download(state);
+        let stream = self.data_stream.take();
+        let state = self.download.as_mut().unwrap();
+        let pair = state.active.take().ok_or_else(|| anyhow!("Missing staging files"))?;
+        state.confirmation = None;
+        state.offered_resume = None;
+        let target = verified?;
+        #[cfg(windows)]
+        let (staging, digest) = {
+            drop(stream);
+            pair.close()
+        };
+        #[cfg(unix)]
+        let staging = &pair.data.path;
+        std::fs::rename(staging, &target)
             .map_err(|err| anyhow!("Failed to save {}: {}", target.display(), err))?;
-        pair.digest.remove()?;
-        let entry = self
-            .files
-            .get(self.file_num as usize)
-            .ok_or_else(|| anyhow!("Wrong file number"))?;
-        filetime::set_file_mtime(
-            &target,
-            filetime::FileTime::from_unix_time(entry.modified_time as _, 0),
-        )?;
+        #[cfg(windows)]
+        std::fs::remove_file(digest)?;
+        #[cfg(unix)]
+        {
+            // Retain flock until publication and metadata cleanup are complete.
+            pair.digest.remove()?;
+            drop(stream);
+            drop(pair);
+        }
+        let modified = self.files[self.file_num as usize].modified_time;
+        set_published_mtime(&target, modified);
         Ok(())
+    }
+}
+
+pub(super) fn set_published_mtime(target: &Path, modified: u64) {
+    if let Err(err) = filetime::set_file_mtime(
+        target,
+        filetime::FileTime::from_unix_time(modified as _, 0),
+    ) {
+        log::warn!("Published {} but could not set modification time: {}", target.display(), err);
     }
 }

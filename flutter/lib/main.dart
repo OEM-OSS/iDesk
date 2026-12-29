@@ -601,8 +601,11 @@ _registerEventHandler() {
       if (bind.mainGetLocalOption(key: 'access_token').isEmpty) {
         await gFFI.userModel.clearLocalModels(clearDisk: false);
       }
-      showToast(translate('local_logout_failed'),
-          timeout: const Duration(seconds: 8));
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        showToast(translate('local_logout_failed'),
+            timeout: const Duration(seconds: 8));
+      });
+      WidgetsBinding.instance.ensureVisualUpdate();
     });
     platformFFI.registerEventHandler(
         'account_invalidated', 'account_invalidated', (_) async {

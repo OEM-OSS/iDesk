@@ -252,7 +252,7 @@ async fn download_does_not_publish_or_remove_unreceived_staging_files() {
     let staging = dir.0.join("file.txt.download");
     std::fs::write(&target, b"original").unwrap();
     std::fs::write(&staging, b"another transfer").unwrap();
-    let job = dir.job();
+    let mut job = dir.job();
     job.modify_time();
     job.remove_download_file();
     assert_eq!(std::fs::read(&target).unwrap(), b"original");
@@ -504,5 +504,249 @@ async fn early_done_cannot_publish_a_partial_file_over_a_confirmed_target() {
         assert!(job.finish_upload_file().await.is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"keep");
         job.remove_download_file();
+    }
+}
+
+fn sender(source: PathBuf, detection: bool) -> TransferJob {
+    TransferJob::new_read(
+        1, JobType::Generic, "remote".into(), DataSource::FilePath(source),
+        0, false, false, detection,
+    ).unwrap().track_upload()
+}
+
+#[tokio::test]
+async fn upload_overwrite_round_trip_preserves_residual_sidecars_with_and_without_send_confirm() {
+    for (detection, send_confirm, target_exists) in [
+        (true, true, true), (true, false, true), (true, false, false), (false, false, true),
+    ] {
+        let dir = DownloadDir::new();
+        let source = dir.0.join("source");
+        std::fs::write(&source, b"received").unwrap();
+        let target = dir.0.join("file.txt");
+        if target_exists {
+            std::fs::write(&target, b"old").unwrap();
+        }
+        let data = dir.0.join("file.txt.download");
+        let metadata = dir.0.join("file.txt.digest");
+        std::fs::write(&data, b"other data").unwrap();
+        std::fs::write(&metadata, b"other metadata").unwrap();
+        let mut read = sender(source, detection);
+        let mut write = upload(&dir);
+        write.enable_overwrite_detection = detection;
+        let offer = read.init_data_stream_for_cm().await.unwrap();
+        assert_eq!(offer.is_some(), detection);
+        if let Some((last_modified, file_size)) = offer {
+            let digest = FileTransferDigest { id: 1, last_modified, file_size, ..Default::default() };
+            assert!(matches!(
+                write.download_digest(false, &digest).unwrap(), DigestCheckResult::NeedConfirm(_)
+            ));
+            write.set_digest(file_size, last_modified);
+            assert!(read.acknowledge_upload_digest(0));
+            let request = approval(0, 0);
+            assert!(read.confirm(&request).await);
+            // Unmodified 1.5.5 applies the local choice but omits this message.
+            if send_confirm {
+                let msg = new_send_confirm(request);
+                let Some(message::Union::FileAction(action)) = msg.union else { panic!() };
+                let Some(file_action::Union::SendConfirm(req)) = action.union else { panic!() };
+                assert!(write.confirm(&req).await);
+            }
+        }
+        while let Some(block) = read.read().await.unwrap() {
+            let eof = block.data.is_empty();
+            write.write(block).await.unwrap();
+            if eof { break; }
+        }
+        assert!(std::fs::read_dir(&dir.0).unwrap().flatten()
+            .any(|file| file.file_name().to_string_lossy().starts_with(".idesk-")));
+        write.finish_upload_file().await.unwrap();
+        assert!(write.data_stream.is_none());
+        assert!(!write.download.as_ref().unwrap().has_active_pair());
+        assert_eq!(std::fs::read(target).unwrap(), b"received");
+        assert_eq!(std::fs::read(data).unwrap(), b"other data");
+        assert_eq!(std::fs::read(metadata).unwrap(), b"other metadata");
+    }
+}
+
+#[tokio::test]
+async fn implicit_overwrite_never_authorizes_downloads_other_files_or_unoffered_offsets() {
+    let dir = DownloadDir::new();
+    let target = dir.0.join("file.txt");
+    std::fs::write(&target, b"original").unwrap();
+    let digest = FileTransferDigest { id: 1, file_size: 8, ..Default::default() };
+    for detection in [true, false] {
+        let mut receiver = dir.job();
+        receiver.enable_overwrite_detection = detection;
+        receiver.download_digest(false, &digest).unwrap();
+        assert!(receiver.write(block()).await.is_err());
+    }
+    let mut receiver = upload(&dir);
+    receiver.download_digest(false, &digest).unwrap();
+    receiver.confirm(&approval(0, 1)).await;
+    assert!(receiver.write(block()).await.is_err());
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+
+    let mut receiver = TransferJob::new_write(
+        1, JobType::Generic, String::new(), DataSource::FilePath(dir.0.clone()), 0, false, false, true,
+    ).with_files(["a", "b"].iter().map(|name| FileEntry {
+        name: (*name).into(), ..Default::default()
+    }).collect()).unwrap();
+    for name in ["a", "b"] {
+        std::fs::write(dir.0.join(name), b"original").unwrap();
+    }
+    receiver.download_digest(false, &digest).unwrap();
+    assert!(receiver.write(FileTransferBlock { file_num: 1, ..block() }).await.is_err());
+    assert_eq!(std::fs::read(dir.0.join("b")).unwrap(), b"original");
+}
+
+#[tokio::test]
+async fn oversized_resume_is_not_offered_even_if_the_partial_offset_fits() {
+    let dir = DownloadDir::new();
+    let file_size = u64::from(u32::MAX) + 1;
+    let mut partial = upload(&dir);
+    partial.set_digest(file_size, 3);
+    partial.write(block()).await.unwrap();
+    drop(partial);
+    let mut receiver = upload(&dir);
+    receiver.is_resume = true;
+    let digest = FileTransferDigest { id: 1, file_size, last_modified: 3, ..Default::default() };
+    assert!(matches!(
+        receiver.download_digest(true, &digest).unwrap(),
+        DigestCheckResult::NeedConfirm(info) if !info.is_identical && info.transferred_size == 0
+    ));
+    receiver.confirm(&approval(0, 8)).await;
+    assert!(receiver.write(block()).await.is_err());
+    assert_eq!(std::fs::read(dir.0.join("file.txt.download")).unwrap(), b"received");
+}
+
+#[test]
+fn mtime_failure_after_publication_is_nonfatal() {
+    let dir = DownloadDir::new();
+    // A missing path forces the same set_file_mtime error path as a read-only provider.
+    download::set_published_mtime(&dir.0.join("missing"), 42);
+}
+
+#[tokio::test]
+async fn upload_cursor_waits_for_the_next_response_and_the_final_acknowledgement() {
+    let source = DownloadDir::new();
+    let dest = DownloadDir::new();
+    for name in ["a", "b"] {
+        std::fs::write(source.0.join(name), name.as_bytes()).unwrap();
+    }
+    let mut read = sender(source.0.clone(), true);
+    let mut write = TransferJob::new_write(
+        1, JobType::Generic, String::new(), DataSource::FilePath(dest.0.clone()), 0, false, false, true,
+    ).with_files(read.files.clone()).unwrap();
+    for n in 0..2 {
+        let (last_modified, file_size) = read.init_data_stream_for_cm().await.unwrap().unwrap();
+        let digest = FileTransferDigest { id: 1, file_num: n, last_modified, file_size, ..Default::default() };
+        assert_eq!(read.gen_meta().file_num, (n - 1).max(0)); // no response yet
+        assert!(!read.acknowledge_upload_digest(n + 1));
+        assert!(matches!(write.download_digest(true, &digest).unwrap(), DigestCheckResult::NoSuchFile));
+        assert!(write.data_stream.is_none());
+        assert!(!write.download.as_ref().unwrap().has_active_pair());
+        write.set_digest(file_size, last_modified);
+        assert!(read.acknowledge_upload_digest(n));
+        assert!(read.confirm(&approval(n, 0)).await);
+        write.write(read.read().await.unwrap().unwrap()).await.unwrap();
+        assert_eq!(read.gen_meta().file_num, n); // last data block, before EOF
+        let eof = read.read().await.unwrap().unwrap();
+        assert!(eof.data.is_empty());
+        assert_eq!(read.file_num, n + 1);
+        assert_eq!(read.gen_meta().file_num, n); // EOF sent but not delivered
+        write.write(eof).await.unwrap();
+        assert_eq!(read.gen_meta().file_num, n); // no next digest or Done yet
+    }
+    assert!(!read.accepts_upload_done(2));
+    read.mark_done_sent();
+    assert!(read.awaiting_upload_done());
+    assert!(!read.accepts_upload_done(1));
+    assert_eq!(read.gen_meta().file_num, 1);
+    let saved = serde_json::to_string(&read.gen_meta()).unwrap();
+    write.finish_upload_file().await.unwrap();
+    assert!(read.accepts_upload_done(2));
+    for name in ["a", "b"] {
+        assert_eq!(std::fs::read(dest.0.join(name)).unwrap(), name.as_bytes());
+    }
+    // Simulate a lost Done response. Recheck the published file on reconnection.
+    let mut replay = sender(source.0.clone(), true);
+    replay.file_num = 1;
+    replay.stage_resume(&[saved]).unwrap();
+    let mut replay = replay.track_upload();
+    replay.resume_upload().await.unwrap();
+    let (last_modified, file_size) = replay.init_data_stream_for_cm().await.unwrap().unwrap();
+    let mut resumed = TransferJob::new_write(
+        1, JobType::Generic, String::new(), DataSource::FilePath(dest.0.clone()), 1, false, false, true,
+    ).with_files(read.files.clone()).unwrap();
+    resumed.is_resume = true;
+    assert!(matches!(resumed.download_digest(true, &FileTransferDigest {
+        id: 1, file_num: 1, last_modified, file_size, ..Default::default()
+    }).unwrap(), DigestCheckResult::IsSame));
+}
+
+#[tokio::test]
+async fn already_published_single_file_completes_without_reporting_a_user_skip() {
+    let dir = DownloadDir::new();
+    let path = dir.0.join("file");
+    std::fs::write(&path, b"x").unwrap();
+    for from_peer in [true, false] {
+        let mut read = sender(path.clone(), true);
+        read.is_resume = true;
+        read.init_data_stream_for_cm().await.unwrap();
+        let mut skip = approval(0, 0);
+        skip.set_skip(true);
+        if from_peer {
+            read.confirm_upload_response(&skip).await;
+            assert!(read.job_error().is_none());
+        } else {
+            read.confirm(&skip).await;
+            assert!(read.job_skipped());
+        }
+        assert!(read.job_completed());
+        assert_eq!(read.file_num, 1);
+        assert_eq!(read.gen_meta().file_num, 0);
+    }
+}
+
+#[tokio::test]
+async fn skipped_file_and_legacy_upload_do_not_advance_without_a_peer_response() {
+    let dir = DownloadDir::new();
+    for name in ["a", "b"] {
+        std::fs::write(dir.0.join(name), b"x").unwrap();
+    }
+    let mut read = sender(dir.0.clone(), true);
+    read.init_data_stream_for_cm().await.unwrap();
+    let mut skip = approval(0, 0);
+    skip.set_skip(true);
+    assert!(read.acknowledge_upload_digest(0));
+    read.confirm(&skip).await;
+    assert_eq!(read.gen_meta().file_num, 0);
+    read.init_data_stream_for_cm().await.unwrap();
+    assert!(read.acknowledge_upload_digest(1));
+    assert_eq!(read.gen_meta().file_num, 1);
+    let mut legacy = sender(dir.0.clone(), false);
+    for _ in 0..2 {
+        legacy.init_data_stream_for_cm().await.unwrap();
+        assert!(!legacy.read().await.unwrap().unwrap().data.is_empty());
+        assert!(legacy.read().await.unwrap().unwrap().data.is_empty());
+    }
+    assert_eq!(legacy.gen_meta().file_num, 0);
+}
+
+#[cfg(any(windows, unix))]
+#[test]
+fn disk_root_accepts_only_a_valid_relative_target() {
+    #[cfg(windows)]
+    let root = PathBuf::from(r"D:\");
+    #[cfg(unix)]
+    let root = PathBuf::from("/");
+    let name = format!("idesk-{}-root/sub/file.txt", std::process::id());
+    assert_eq!(download::validated_target(&root, &name).unwrap(), root.join(&name));
+    for bad in ["", ".", "../file", "/file", "dir/../file", "a/\0b"] {
+        assert!(download::validated_target(&root, bad).is_err());
+    }
+    #[cfg(windows)]
+    for bad in [r"C:\file", r"dir\..\file", "dir:stream/file", "dir./file", "a/b*"] {
+        assert!(download::validated_target(&root, bad).is_err());
     }
 }
