@@ -2330,6 +2330,19 @@ struct AudioBuffer(
     Arc<std::sync::atomic::AtomicUsize>,
 );
 
+#[cfg(all(test, not(target_os = "linux")))]
+#[test]
+fn shrink_window_has_only_one_winner() {
+    let last = std::sync::atomic::AtomicI64::new(0);
+    assert!(!AudioBuffer::claim_shrink(&last, 10));
+    assert!(!AudioBuffer::claim_shrink(&last, 12_009));
+    std::thread::scope(|scope| {
+        let a = scope.spawn(|| AudioBuffer::claim_shrink(&last, 12_010));
+        let b = scope.spawn(|| AudioBuffer::claim_shrink(&last, 12_010));
+        assert_ne!(a.join().unwrap(), b.join().unwrap());
+    });
+}
+
 #[cfg(not(target_os = "linux"))]
 impl Default for AudioBuffer {
     fn default() -> Self {
@@ -2356,6 +2369,15 @@ impl AudioBuffer {
         }
     }
 
+    fn claim_shrink(last: &std::sync::atomic::AtomicI64, now: i64) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let previous = last.load(Relaxed);
+        if previous != 0 && now.saturating_sub(previous) < 12_000 {
+            return false;
+        }
+        last.compare_exchange(previous, now, Relaxed, Relaxed).is_ok() && previous != 0
+    }
+
     fn try_shrink(&mut self, having: usize) {
         extern crate chrono;
         use chrono::prelude::*;
@@ -2366,20 +2388,13 @@ impl AudioBuffer {
         }
         self.2[i] += 1;
 
-        #[allow(non_upper_case_globals)]
-        static mut tms: i64 = 0;
-        let dt = Local::now().timestamp_millis();
-        unsafe {
-            if tms == 0 {
-                tms = dt;
-                return;
-            } else if dt < tms + 12000 {
-                return;
-            }
-            tms = dt;
+        use std::sync::atomic::AtomicI64;
+        static LAST: AtomicI64 = AtomicI64::new(0);
+        if !Self::claim_shrink(&LAST, Local::now().timestamp_millis()) {
+            return;
         }
 
-        // the safer water mark to drop
+        // Count empty buckets at the low end and find the most frequent one.
         let mut zero = 0;
         // the water mark taking most of time
         let mut max = 0;
@@ -3217,6 +3232,14 @@ impl LoginConfigHandler {
         self.password_revision = config.password_revision;
         self.id = id;
         self.conn_type = conn_type;
+        // Reused or rejected windows may never reach initialization. Keep admin
+        // intent local to the requesting terminal, even if launches overlap.
+        let (admin, login_method) = match login_method {
+            "terminal-admin" => (true, ""),
+            "terminal-admin-request-approval" => (true, "request-approval"),
+            method => (false, method),
+        };
+        self.is_terminal_admin = conn_type == ConnType::TERMINAL && admin;
         self.login_method = Default::default();
         if !login_method.is_empty() && !self.set_login_method(login_method) {
             log::warn!("Failed to initialize login method: {}", login_method);
@@ -3285,10 +3308,6 @@ impl LoginConfigHandler {
         self.record_state = false;
         self.record_permission = true;
 
-        // `std::env::remove_var("IS_TERMINAL_ADMIN");` is called in `session_add_sync()` - `flutter_ffi.rs`.
-        let is_terminal_admin = conn_type == ConnType::TERMINAL
-            && std::env::var("IS_TERMINAL_ADMIN").map_or(false, |v| v == "Y");
-        self.is_terminal_admin = is_terminal_admin;
     }
 
     #[cfg(feature = "flutter")]
@@ -3339,6 +3358,13 @@ impl LoginConfigHandler {
             "peer_scope" => Some(format!("{}:{}", self.peer_epoch, self.config.scope.as_str())),
             _ => None,
         }
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn may_add_recent_document(&self) -> bool {
+        !self.uses_book()
+            && !self.config.scope.as_str().starts_with("acct-")
+            && self.owns_current_server()
     }
 
     pub(crate) fn uses_book(&self) -> bool {

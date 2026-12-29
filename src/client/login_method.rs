@@ -58,6 +58,21 @@ mod tests {
     }
 
     #[test]
+    fn terminal_admin_is_request_local_and_preserves_approval() {
+        let mut login = client::LoginConfigHandler::default();
+        for (ty, method, admin, approval) in [
+            (ConnType::TERMINAL, "terminal-admin", true, false),
+            (ConnType::TERMINAL, "", false, false),
+            (ConnType::TERMINAL, "terminal-admin-request-approval", true, true),
+            (ConnType::DEFAULT_CONN, "terminal-admin", false, false),
+        ] {
+            login.initialize("123456".into(), ty, None, false, None, None, None, method);
+            assert_eq!(login.is_terminal_admin, admin);
+            assert_eq!(login.skips_saved_password(), approval);
+        }
+    }
+
+    #[test]
     fn session_creation_initializes_login_method() {
         let remote_id = hbb_common::config::LocalConfig::get_remote_id();
         for method in ["", "request-approval"] {
@@ -238,6 +253,7 @@ mod tests {
                 Some(marker.clone()), None, "");
             login.address_book_relay = true;
             login.password = vec![7; 32];
+            assert!(!login.may_add_recent_document());
             assert_eq!(login.side_session_option("book_selector"), Some(marker));
             assert_eq!(login.side_session_option("address_book_relay").as_deref(), Some("true"));
             assert_eq!(login.side_session_option("peer_scope"),

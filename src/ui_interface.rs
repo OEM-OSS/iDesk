@@ -1310,6 +1310,7 @@ pub(crate) fn reconcile_account() {
 
 // Never call this while holding a login, OIDC, IPC or local settings lock.
 pub(crate) fn notify_login_change(before: u64) {
+    std::env::remove_var("IS_TERMINAL_ADMIN");
     if before == Config::peer_epoch() {
         return;
     }

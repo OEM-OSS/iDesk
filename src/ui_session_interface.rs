@@ -1881,7 +1881,8 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             let id = self.get_id();
             // A recent item is a marker, never a path or a place to store connection keys.
             // Append the extension so dotted IDs and IPv4 addresses keep their last component.
-            if id.chars().next().is_some_and(char::is_alphanumeric)
+            if self.lc.read().unwrap().may_add_recent_document()
+                && id.chars().next().is_some_and(char::is_alphanumeric)
                 && id.chars().all(|c| c.is_alphanumeric() || "-_.@".contains(c))
             {
                 let ext = crate::get_app_name().to_lowercase();

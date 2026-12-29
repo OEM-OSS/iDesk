@@ -50,6 +50,7 @@ class RemotePage extends StatefulWidget {
     this.forceRelay,
     this.addressBookRelay = false,
     this.isSharedPassword,
+    this.connToken,
   }) : super(key: key) {
     initSharedStates(id);
   }
@@ -67,6 +68,7 @@ class RemotePage extends StatefulWidget {
   final bool? forceRelay;
   final bool addressBookRelay;
   final bool? isSharedPassword;
+  final String? connToken;
   final SimpleWrapper<State<RemotePage>?> _lastState = SimpleWrapper(null);
   final DesktopTabController? tabController;
 
@@ -193,6 +195,7 @@ class _RemotePageState extends State<RemotePage>
       loginMethod: widget.loginMethod,
       peerScope: widget.peerScope,
       isSharedPassword: widget.isSharedPassword,
+      connToken: widget.connToken,
       switchUuid: widget.switchUuid,
       forceRelay: widget.forceRelay,
       addressBookRelay: widget.addressBookRelay,

@@ -2265,8 +2265,12 @@ const _uriConnectionTypes = {
   '--terminal-admin': UriLinkType.terminal,
 };
 
-setEnvTerminalAdmin() {
-  bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: 'Y');
+// Keep this request local even if its window is already open or access changes.
+String terminalLoginMethod(String method, bool admin) {
+  if (!admin) return method;
+  return method == 'request-approval'
+      ? 'terminal-admin-request-approval'
+      : 'terminal-admin';
 }
 
 // A Windows file association supplies a full path. A warm start supplies the
@@ -2421,10 +2425,9 @@ bool handleUriLink({List<String>? cmdArgs, Uri? uri, String? uriString}) {
         });
         break;
       case UriLinkType.terminal:
-        if (terminalAdmin) setEnvTerminalAdmin();
         Future.delayed(Duration.zero, () {
           iDeskWinManager.newTerminal(id!,
-              loginMethod: loginMethod,
+              loginMethod: terminalLoginMethod(loginMethod, terminalAdmin),
               peerScope: peerScope,
               password: password, forceRelay: forceRelay);
         });
@@ -2574,9 +2577,8 @@ List<String>? urlLinkToCmdArgs(Uri uri) {
           loginMethod: loginMethod,
           isTerminal: true, forceRelay: forceRelay, password: password);
     } else if (command == '--terminal-admin') {
-      setEnvTerminalAdmin();
       connect(Get.context!, id,
-          loginMethod: loginMethod,
+          loginMethod: terminalLoginMethod(loginMethod, true),
           isTerminal: true, forceRelay: forceRelay, password: password);
     } else {
       // Default to remote desktop for '--connect', '--play', or direct connection
@@ -2653,6 +2655,7 @@ connectMainDesktop(String id,
         loginMethod: loginMethod,
         peerScope: peerScope,
         password: password,
+        connToken: connToken,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
         addressBookRelay: addressBookRelay);
@@ -2720,6 +2723,7 @@ connect(BuildContext context, String id,
         isTcpTunneling: isTcpTunneling,
         isRDP: isRDP,
         password: password,
+        connToken: connToken,
         isSharedPassword: isSharedPassword,
         forceRelay: forceRelay,
         addressBookRelay: addressBookRelay,

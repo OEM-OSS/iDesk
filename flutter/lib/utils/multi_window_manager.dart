@@ -92,10 +92,6 @@ class IDeskMultiWindowManager {
   final List<int> _terminalWindows = List.empty(growable: true);
 
   MultiWindowCallResult _showConflict(String id, WindowType type, String reason) {
-    if (type == WindowType.Terminal) {
-      // A rejected request never reaches session_add_sync's cleanup.
-      bind.mainSetEnv(key: 'IS_TERMINAL_ADMIN', value: null);
-    }
     windowOnTop(null);
     gFFI.dialogManager.dismissByTag(kPeerSessionConflict);
     gFFI.dialogManager.show<void>(
@@ -342,6 +338,7 @@ class IDeskMultiWindowManager {
   Future<MultiWindowCallResult> newRemoteDesktop(
     String remoteId, {
     String? password,
+    String? connToken,
     String loginMethod = '',
     required String peerScope,
     bool? isSharedPassword,
@@ -355,6 +352,7 @@ class IDeskMultiWindowManager {
       remoteId,
       _remoteDesktopWindows,
       password: password,
+      connToken: connToken,
       loginMethod: loginMethod,
       peerScope: peerScope,
       forceRelay: forceRelay,
