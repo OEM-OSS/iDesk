@@ -873,6 +873,12 @@ impl<T: InvokeUiSession> Remote<T> {
                 allow_err!(peer.send(&msg).await);
             }
             Data::SendFiles((id, r#type, path, to, file_num, include_hidden, is_remote)) => {
+                if r#type == fs::JobType::Generic && file_num != 0 {
+                    self.handle_job_status(id, -1, Some(
+                        "Resume requires a saved file list. Please rescan the directory.".into(),
+                    ));
+                    return true;
+                }
                 log::info!("send files, is remote {}", is_remote);
                 let od = can_enable_overwrite_detection(self.handler.lc.read().unwrap().version);
                 if is_remote {
@@ -1001,7 +1007,11 @@ impl<T: InvokeUiSession> Remote<T> {
                         is_remote,
                         od,
                     );
-                    job.is_last_job = true;
+                    let saved = self.handler.load_config().transfer;
+                    if let Err(err) = job.stage_resume(&saved.write_jobs) {
+                        self.handle_job_status(id, -1, Some(err.to_string()));
+                        return true;
+                    }
                     self.write_jobs.push(job);
                 } else {
                     #[cfg(target_os = "android")]
@@ -1059,7 +1069,11 @@ impl<T: InvokeUiSession> Remote<T> {
                                 !is_remote,
                                 true,
                             );
-                            job.is_last_job = true;
+                            let saved = self.handler.load_config().transfer;
+                            if let Err(err) = job.stage_resume(&saved.read_jobs) {
+                                self.handle_job_status(id, -1, Some(err.to_string()));
+                                return true;
+                            }
                             self.read_jobs.push(job);
                             self.timer = crate::idesk_interval(time::interval(MILLI1));
                         }
@@ -1069,6 +1083,9 @@ impl<T: InvokeUiSession> Remote<T> {
             Data::ResumeJob((id, is_remote)) => {
                 if is_remote {
                     if let Some(job) = get_job(id, &mut self.write_jobs) {
+                        if !job.is_last_job {
+                            return true;
+                        }
                         job.is_last_job = false;
                         job.is_resume = true;
                         allow_err!(
@@ -1086,9 +1103,14 @@ impl<T: InvokeUiSession> Remote<T> {
                     if let Some(job) = get_job(id, &mut self.read_jobs) {
                         match &job.data_source {
                             fs::DataSource::FilePath(_p) => {
-                                job.is_last_job = false;
-                                job.is_resume = true;
-                                job.set_finished_size_on_resume();
+                                if !job.is_last_job {
+                                    return true;
+                                }
+                                if let Err(err) = job.resume_upload().await {
+                                    fs::remove_job(id, &mut self.read_jobs);
+                                    self.handle_job_status(id, -1, Some(err.to_string()));
+                                    return true;
+                                }
                                 #[cfg(not(windows))]
                                 let files = job.files().clone();
                                 #[cfg(windows)]
@@ -1491,7 +1513,6 @@ impl<T: InvokeUiSession> Remote<T> {
             let json_str = serde_json::to_string(&job.gen_meta()).unwrap_or_default();
             transfer_metas.write_jobs.push(json_str);
         }
-        log::info!("meta: {:?}", transfer_metas);
         if config.transfer != transfer_metas {
             config.transfer = transfer_metas;
             self.handler.save_config(config);
@@ -2008,7 +2029,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             // the error handling until after the borrow scope ends.
                             let mut set_files_err = None;
                             if let Some(job) = fs::get_job(fd.id, &mut self.write_jobs) {
-                                log::info!("job set_files: {:?}", entries);
+                                log::debug!("job {} received {} entries", fd.id, entries.len());
                                 if let Err(err) = job.set_files(entries) {
                                     set_files_err = Some(err.to_string());
                                 } else {

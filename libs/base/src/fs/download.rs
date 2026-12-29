@@ -9,19 +9,17 @@ use crate::message_proto::{
 use hbb_common::{anyhow::anyhow, bail, compress::decompress, ResultType};
 use std::{
     borrow::Cow,
-    io::ErrorKind,
+    fs::{File, OpenOptions},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
-use tokio::{
-    fs::{self, OpenOptions},
-    io::{AsyncSeekExt, AsyncWriteExt},
-};
-
-const SINGLE_LINK_COUNT: u64 = 1;
+use tokio::{fs, io::AsyncWriteExt};
 
 #[derive(Default, Debug)]
 pub(super) struct DownloadState {
-    pub(super) confirmation: Option<(i32, u32)>,
+    confirmation: Option<(i32, u32)>,
+    offered_resume: Option<(i32, u64)>,
+    active: Option<StagingPair>,
 }
 
 pub fn validate_listing(entries: &[FileEntry], peer_windows: bool) -> ResultType<()> {
@@ -96,59 +94,191 @@ pub(super) fn validated_target(base: &PathBuf, name: &str) -> ResultType<PathBuf
     Ok(target)
 }
 
-fn remove_if_exists(path: &Path) -> ResultType<()> {
-    match std::fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+// Keep handles alive until publication/cancellation, including on platforms
+// where the path can be replaced while a transfer is in progress.
+#[derive(Debug)]
+struct OwnedFile {
+    path: PathBuf,
+    file: File,
 }
 
-async fn remove_if_exists_async(path: &Path) -> ResultType<()> {
-    match fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err.into()),
-    }
+#[derive(Debug)]
+struct StagingPair {
+    data: OwnedFile,
+    digest: OwnedFile,
 }
 
-async fn validate_resume_file(file: &tokio::fs::File) -> ResultType<()> {
-    let metadata = file.metadata().await?;
-    if !metadata.is_file() {
-        bail!("download resume staging path is not a regular file");
+fn identity(file: &File) -> ResultType<(u64, u64)> {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("staging path is not a regular file");
     }
     #[cfg(unix)]
-    let links = std::os::unix::fs::MetadataExt::nlink(&metadata);
-    #[cfg(windows)]
-    let links = {
-        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
-        use winapi::{
-            shared::minwindef::FALSE,
-            um::fileapi::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION},
-        };
-        let file = file.try_clone().await?;
-        tokio::task::spawn_blocking(move || -> ResultType<u64> {
-            let mut information = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            if unsafe {
-                GetFileInformationByHandle(file.as_raw_handle() as _, information.as_mut_ptr())
-            } == FALSE
-            {
-                return Err(std::io::Error::last_os_error().into());
-            }
-            Ok(u64::from(
-                unsafe { information.assume_init() }.nNumberOfLinks,
-            ))
-        })
-        .await??
-    };
-    if links != SINGLE_LINK_COUNT {
-        bail!("hard-linked download resume staging file is not allowed");
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.nlink() != 1 {
+            bail!("hard-linked staging path");
+        }
+        Ok((meta.dev(), meta.ino()))
     }
-    Ok(())
+    #[cfg(windows)]
+    {
+        use std::{mem::MaybeUninit, os::windows::io::AsRawHandle};
+        use winapi::um::fileapi::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+        let mut info = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+        if unsafe { GetFileInformationByHandle(file.as_raw_handle() as _, info.as_mut_ptr()) } == 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let info = unsafe { info.assume_init() };
+        if info.nNumberOfLinks != 1 {
+            bail!("hard-linked staging path");
+        }
+        Ok((
+            u64::from(info.dwVolumeSerialNumber),
+            u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow),
+        ))
+    }
+}
+
+impl OwnedFile {
+    fn verify(&self) -> ResultType<()> {
+        if !self.path.symlink_metadata()?.is_file()
+            || identity(&self.file)? != identity(&File::open(&self.path)?)?
+        {
+            bail!("staging file changed during transfer");
+        }
+        Ok(())
+    }
+
+    fn remove(&self) -> ResultType<()> {
+        self.verify()?;
+        std::fs::remove_file(&self.path)?;
+        Ok(())
+    }
+}
+
+fn sidecars(target: &Path) -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from(format!("{}.download", target.display())),
+        PathBuf::from(format!("{}.digest", target.display())),
+    )
+}
+
+fn read_digest(file: &File) -> ResultType<super::FileDigest> {
+    if file.metadata()?.len() > 1024 {
+        bail!("invalid transfer metadata");
+    }
+    Ok(serde_json::from_reader(file.take(1025))?)
+}
+
+pub(super) fn resume_size(target: &Path, digest: &FileTransferDigest) -> ResultType<Option<u64>> {
+    let (data, metadata) = sidecars(target);
+    if !data.try_exists()? || !metadata.try_exists()?
+        || !data.symlink_metadata()?.is_file() || !metadata.symlink_metadata()?.is_file()
+    {
+        return Ok(None);
+    }
+    let Ok(saved) = read_digest(&File::open(metadata)?) else {
+        return Ok(None);
+    };
+    let file = File::open(data)?;
+    let len = file.metadata()?.len();
+    Ok((len > 0 && len <= digest.file_size
+        && saved.modified == digest.last_modified && saved.size == digest.file_size
+        && saved.staging_id == Some(identity(&file)?)).then_some(len))
+}
+
+impl StagingPair {
+    fn open(
+        target: PathBuf,
+        mut expected: super::FileDigest,
+        offset: u64,
+        overwrite: bool,
+    ) -> ResultType<Self> {
+        let resume = offset > 0;
+        let (mut staging, mut digest) = sidecars(&target);
+        if !resume && overwrite && (staging.try_exists()? || digest.try_exists()?) {
+            // Approval covers the destination only. Leave any interrupted
+            // transfer (or ordinary file with a reserved suffix) intact.
+            let alternate = target.with_file_name(format!(".idesk-{}", hbb_common::uuid::Uuid::new_v4()));
+            (staging, digest) = sidecars(&alternate);
+        }
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(!resume);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use winapi::um::winnt::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+            options.share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut data = OwnedFile { file: options.open(&staging)?, path: staging };
+        #[cfg(unix)]
+        {
+            use std::os::unix::io::AsRawFd;
+            if unsafe { libc::flock(data.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                let err = std::io::Error::last_os_error();
+                if !resume {
+                    let _ = data.remove();
+                }
+                return Err(err.into());
+            }
+        }
+        expected.staging_id = Some(identity(&data.file)?);
+        let metadata = if resume {
+            let file = File::open(&digest)?;
+            let saved = read_digest(&file)?;
+            if saved.staging_id != expected.staging_id
+                || saved.size != expected.size || saved.modified != expected.modified
+                || offset > saved.size || offset != data.file.metadata()?.len()
+                || target.try_exists()?
+            {
+                bail!("transfer changed since resume confirmation");
+            }
+            data.file.seek(SeekFrom::Start(offset))?;
+            OwnedFile { path: digest, file }
+        } else {
+            let mut metadata = match options.open(&digest) {
+                Ok(file) => OwnedFile { path: digest, file },
+                Err(err) => {
+                    let _ = data.remove();
+                    return Err(err.into());
+                }
+            };
+            if let Err(err) = metadata.file.write_all(&serde_json::to_vec(&expected)?) {
+                let _ = metadata.remove();
+                let _ = data.remove();
+                return Err(err.into());
+            }
+            metadata
+        };
+        let pair = Self { data, digest: metadata };
+        pair.verify()?;
+        Ok(pair)
+    }
+
+    fn verify(&self) -> ResultType<()> {
+        self.data.verify()?;
+        self.digest.verify()
+    }
+}
+
+impl DownloadState {
+    pub(super) fn cancel(&self) {
+        if let Some(pair) = &self.active {
+            if pair.verify().is_ok() && pair.data.remove().is_ok() {
+                let _ = pair.digest.remove();
+            }
+        }
+    }
 }
 
 impl TransferJob {
-    pub(super) fn is_download(&self) -> bool {
+    pub(super) fn is_file_receiver(&self) -> bool {
         self.download.is_some()
     }
 
@@ -174,8 +304,16 @@ impl TransferJob {
             result?;
         }
         let target = self.download_target(digest.file_num)?;
+        let state = self.download.as_mut().ok_or_else(|| anyhow!("Missing file receiver"))?;
+        state.offered_resume = None;
+        state.confirmation = None;
         let resume = can_resume && self.is_resume && !target.try_exists()?;
         let result = is_write_need_confirmation(resume, &get_string(&target), digest)?;
+        if let DigestCheckResult::NeedConfirm(info) = &result {
+            if resume && info.is_identical && info.transferred_size > 0 {
+                state.offered_resume = Some((digest.file_num, info.transferred_size));
+            }
+        }
         if matches!(result, DigestCheckResult::NoSuchFile)
             && (Path::new(&format!("{}.download", target.display())).try_exists()?
                 || Path::new(&format!("{}.digest", target.display())).try_exists()?)
@@ -216,66 +354,36 @@ impl TransferJob {
         self.data_stream.take();
         result?;
         let target = self.download_target(file_num)?;
-        let staging = PathBuf::from(format!("{}.download", target.display()));
-        let digest = PathBuf::from(format!("{}.digest", target.display()));
+        let (staging, digest) = sidecars(&target);
         let confirmation = self.download_confirmation_offset(file_num);
-        if (fs::try_exists(&target).await?
-            || fs::try_exists(&staging).await?
-            || fs::try_exists(&digest).await?)
-            && confirmation.is_none()
+        if confirmation.is_none() && (fs::try_exists(&target).await?
+            || fs::try_exists(&staging).await? || fs::try_exists(&digest).await?)
         {
-            bail!("download overwrite requires confirmation");
+            bail!("Failed to save {}: overwrite requires confirmation", target.display());
         }
-        if let Some(offset) = confirmation.filter(|offset| *offset > 0) {
-            return self.resume_download(file_num, offset).await;
+        let state = self.download.as_mut().ok_or_else(|| anyhow!("Missing file receiver"))?;
+        state.active.take();
+        let offset = u64::from(confirmation.unwrap_or(0));
+        if offset > 0 && state.offered_resume.take() != Some((file_num, offset)) {
+            bail!("resume offset was not offered for this transfer");
         }
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).await?;
         }
-        remove_if_exists_async(&staging).await?;
-        let file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&staging)
-            .await?;
+        let expected = super::FileDigest {
+            size: self.digest.size,
+            modified: self.digest.modified,
+            staging_id: None,
+        };
+        let pair = tokio::task::spawn_blocking(move || {
+            StagingPair::open(target, expected, offset, confirmation == Some(0))
+        }).await??;
+        let file = fs::File::from_std(pair.data.file.try_clone()?);
+        state.active = Some(pair);
         self.file_num = file_num;
         self.data_stream = Some(DataStream::FileStream(file));
-        remove_if_exists_async(&digest).await?;
-        let mut metadata = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&digest)
-            .await?;
-        metadata
-            .write_all(serde_json::to_string(&self.digest)?.as_bytes())
-            .await?;
-        metadata.flush().await?;
-        Ok(())
-    }
-
-    async fn resume_download(&mut self, file_num: i32, offset: u32) -> ResultType<()> {
-        let target = self.download_target(file_num)?;
-        if fs::try_exists(&target).await? {
-            bail!("download overwrite requires confirmation");
-        }
-        let digest = fs::metadata(format!("{}.digest", target.display())).await?;
-        if !digest.is_file() {
-            bail!("download resume metadata is not a regular file");
-        }
-        let mut file = OpenOptions::new()
-            .write(true)
-            .open(format!("{}.download", target.display()))
-            .await?;
-        validate_resume_file(&file).await?;
-        if file.metadata().await?.len() != u64::from(offset) {
-            bail!("download resume offset does not match staging file size");
-        }
-        file.seek(std::io::SeekFrom::Start(u64::from(offset)))
-            .await?;
-        self.file_num = file_num;
-        self.data_stream = Some(DataStream::FileStream(file));
-        self.transferred += u64::from(offset);
-        self.finished_size += u64::from(offset);
+        self.transferred += offset;
+        self.finished_size += offset;
         Ok(())
     }
 
@@ -305,19 +413,24 @@ impl TransferJob {
     }
 
     pub fn finish_download(&self) -> ResultType<()> {
-        if !self.is_download() {
-            self.modify_time();
+        let Some(state) = &self.download else {
             return Ok(());
-        }
+        };
         if self.data_stream.is_none() {
             return Ok(());
         }
+        let pair = state.active.as_ref().ok_or_else(|| anyhow!("Missing staging files"))?;
         let target = self.download_target(self.file_num)?;
         if target.try_exists()? && self.download_confirmation_offset(self.file_num) != Some(0) {
-            bail!("download overwrite requires confirmation");
+            bail!("Failed to save {}: overwrite requires confirmation", target.display());
         }
-        std::fs::rename(format!("{}.download", target.display()), &target)?;
-        remove_if_exists(&PathBuf::from(format!("{}.digest", target.display())))?;
+        pair.verify()?;
+        if !self.is_remote {
+            pair.data.file.sync_all()?;
+        }
+        std::fs::rename(&pair.data.path, &target)
+            .map_err(|err| anyhow!("Failed to save {}: {}", target.display(), err))?;
+        pair.digest.remove()?;
         let entry = self
             .files
             .get(self.file_num as usize)

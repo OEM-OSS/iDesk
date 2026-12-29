@@ -10,7 +10,7 @@ use base::config::keys::*;
 use base::fs::serialize_transfer_job;
 use base::{
     config::keys::{OPTION_ENABLE_PERM_CHANGE_IN_ACCEPT_WINDOW, OPTION_FILE_TRANSFER_MAX_FILES},
-    fs::{self, get_string, is_write_need_confirmation, new_send_confirm, DigestCheckResult},
+    fs::{self, new_send_confirm, DigestCheckResult},
     message_proto::*,
 };
 #[cfg(target_os = "windows")]
@@ -1215,22 +1215,25 @@ async fn handle_fs(
                     file_size,
                     ..Default::default()
                 };
-                if let Some(file) = job.files().get(file_num as usize) {
-                    if let fs::DataSource::FilePath(p) = &job.data_source {
-                        let path = get_string(&fs::TransferJob::join(p, &file.name));
+                job.is_resume = is_resume;
+                if job.files().get(file_num as usize).is_some() {
+                    if let fs::DataSource::FilePath(_base) = &job.data_source {
                         #[cfg(target_os = "android")]
-                        let digest_result = if fs::android::is_path(path.as_ref()) {
+                        let digest_result = if job.is_document() {
+                            let path = fs::get_string(&fs::TransferJob::join(
+                                _base, &job.files()[file_num as usize].name,
+                            ));
                             spawn_blocking(move || {
-                                is_write_need_confirmation(is_resume, &path, &digest)
+                                fs::is_write_need_confirmation(is_resume, &path, &digest)
                             })
                             .await
                             .map_err(hbb_common::anyhow::Error::from)
                             .and_then(|result| result)
                         } else {
-                            is_write_need_confirmation(is_resume, &path, &digest)
+                            job.download_digest(is_resume, &digest)
                         };
                         #[cfg(not(target_os = "android"))]
-                        let digest_result = is_write_need_confirmation(is_resume, &path, &digest);
+                        let digest_result = job.download_digest(is_resume, &digest);
                         match digest_result {
                             Ok(digest_result) => {
                                 job.set_digest(file_size, last_modified);
@@ -1256,6 +1259,20 @@ async fn handle_fs(
                                 }
                             }
                             Err(err) => {
+                                // An earlier file may have failed to publish. A later
+                                // WriteDone must not turn that error into success.
+                                if let Some(log) = tx_log {
+                                    let _ = log.send(serialize_transfer_job(
+                                        job, false, false, &err.to_string(),
+                                    ));
+                                }
+                                let _failed = fs::remove_job(id, write_jobs);
+                                #[cfg(target_os = "android")]
+                                if let Some(mut failed) = _failed {
+                                    if let Err(error) = failed.cancel_document().await {
+                                        log::warn!("Failed to clean up document transfer {}: {}", id, error);
+                                    }
+                                }
                                 send_raw(fs::new_error(id, err, file_num), &tx);
                             }
                         }

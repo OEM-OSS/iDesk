@@ -11,7 +11,7 @@ use std::{
 use serde_derive::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufStream as TokioBufStream},
 };
 
@@ -51,6 +51,11 @@ pub fn update_next_job_id(id: i32) {
 }
 
 pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> {
+    list_dir(path, include_hidden, false)
+}
+
+// Browsing can skip an unreadable entry. A transfer needs the complete list.
+fn list_dir(path: &Path, include_hidden: bool, strict: bool) -> ResultType<FileDirectory> {
     #[cfg(any(target_os = "android", test))]
     if android::is_path(path) {
         return android::read_dir(&get_string(path), include_hidden);
@@ -77,23 +82,29 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
         }
         return Ok(dir);
     }
-    for entry in path.read_dir()?.flatten() {
-        let p = entry.path();
+    for entry in path.read_dir()? {
+        let p = match entry {
+            Ok(entry) => entry.path(),
+            Err(err) if strict => return Err(err.into()),
+            Err(_) => continue,
+        };
         let name = p
             .file_name()
             .map(|p| p.to_str().unwrap_or(""))
             .unwrap_or("")
             .to_owned();
         if name.is_empty() {
+            if strict {
+                bail!("unrepresentable file name");
+            }
             continue;
         }
         let mut is_hidden = false;
-        let meta;
-        if let Ok(tmp) = std::fs::symlink_metadata(&p) {
-            meta = tmp;
-        } else {
-            continue;
-        }
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(meta) => meta,
+            Err(err) if strict => return Err(err.into()),
+            Err(_) => continue,
+        };
         // docs.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
         #[cfg(windows)]
         if meta.file_attributes() & 0x2 != 0 {
@@ -107,7 +118,7 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
             continue;
         }
         let (entry_type, size) = {
-            if p.is_dir() {
+            if meta.is_dir() || (meta.file_type().is_symlink() && p.is_dir()) {
                 if meta.file_type().is_symlink() {
                     (FileType::DirLink.into(), 0)
                 } else {
@@ -119,14 +130,11 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
                 (FileType::File.into(), meta.len())
             }
         };
-        let modified_time = meta
-            .modified()
-            .map(|x| {
-                x.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                    .map(|x| x.as_secs())
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
+        let modified_time = match meta.modified() {
+            Ok(time) => time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            Err(err) if strict && meta.is_file() => return Err(err.into()),
+            Err(_) => 0,
+        };
         dir.entries.push(FileEntry {
             name: get_file_name(&p),
             entry_type,
@@ -180,7 +188,7 @@ fn read_dir_recursive(
     if path.is_dir() {
         // to-do: symbol link handling, cp the link rather than the content
         // to-do: file mode, for unix
-        let fd = read_dir(path, include_hidden)?;
+        let fd = list_dir(path, include_hidden, true)?;
         for entry in fd.entries.iter() {
             match entry.entry_type.enum_value() {
                 Ok(FileType::File) => {
@@ -189,35 +197,20 @@ fn read_dir_recursive(
                     files.push(entry);
                 }
                 Ok(FileType::Dir) => {
-                    if let Ok(mut tmp) = read_dir_recursive(
+                    files.extend(read_dir_recursive(
                         &path.join(&entry.name),
                         &prefix.join(&entry.name),
                         include_hidden,
-                    ) {
-                        for entry in tmp.drain(0..) {
-                            files.push(entry);
-                        }
-                    }
+                    )?);
                 }
                 _ => {}
             }
         }
         Ok(files)
-    } else if path.is_file() {
-        let (size, modified_time) = if let Ok(meta) = std::fs::metadata(path) {
-            (
-                meta.len(),
-                meta.modified()
-                    .map(|x| {
-                        x.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                            .map(|x| x.as_secs())
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0),
-            )
-        } else {
-            (0, 0)
-        };
+    } else if prefix.as_os_str().is_empty() && path.is_file() {
+        let meta = std::fs::metadata(path)?;
+        let size = meta.len();
+        let modified_time = meta.modified()?.duration_since(UNIX_EPOCH)?.as_secs();
         files.push(FileEntry {
             entry_type: FileType::File.into(),
             size,
@@ -230,12 +223,19 @@ fn read_dir_recursive(
     }
 }
 
+const RESCAN: &str = "Cannot verify file list. Please rescan the directory and restart the transfer.";
+
 pub fn get_recursive_files(path: &str, include_hidden: bool) -> ResultType<Vec<FileEntry>> {
-    #[cfg(any(target_os = "android", test))]
-    if android::is_path(Path::new(path)) {
-        return android::recursive_files(path, include_hidden);
-    }
-    read_dir_recursive(&get_path(path), &get_path(""), include_hidden)
+    let scan = || {
+        #[cfg(any(target_os = "android", test))]
+        if android::is_path(Path::new(path)) {
+            return android::recursive_files(path, include_hidden);
+        }
+        read_dir_recursive(&get_path(path), &get_path(""), include_hidden)
+    };
+    let mut files = scan().map_err(|err| anyhow!("{RESCAN} {err}"))?;
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
 }
 
 fn read_empty_dirs_recursive(
@@ -247,22 +247,18 @@ fn read_empty_dirs_recursive(
     if path.is_dir() {
         // to-do: symbol link handling, cp the link rather than the content
         // to-do: file mode, for unix
-        let fd = read_dir(path, include_hidden)?;
+        let fd = list_dir(path, include_hidden, true)?;
         if fd.entries.is_empty() {
             dirs.push(fd);
         } else {
             for entry in fd.entries.iter() {
                 match entry.entry_type.enum_value() {
                     Ok(FileType::Dir) => {
-                        if let Ok(mut tmp) = read_empty_dirs_recursive(
+                        dirs.extend(read_empty_dirs_recursive(
                             &path.join(&entry.name),
                             &prefix.join(&entry.name),
                             include_hidden,
-                        ) {
-                            for entry in tmp.drain(0..) {
-                                dirs.push(entry);
-                            }
-                        }
+                        )?);
                     }
                     _ => {}
                 }
@@ -422,6 +418,8 @@ impl DataStream {
 pub struct FileDigest {
     pub size: u64,
     pub modified: u64,
+    #[serde(default)]
+    staging_id: Option<(u64, u64)>,
 }
 
 #[derive(Default, Serialize, Debug)]
@@ -458,10 +456,19 @@ pub struct TransferJob {
     digest: FileDigest,
     #[serde(skip)]
     download: Option<download::DownloadState>,
+    #[serde(skip)]
+    saved_manifest: Option<TransferManifest>,
+    #[serde(skip)]
+    resume_verified: bool,
 }
+
+// The index has meaning only within this ordered, complete snapshot.
+type TransferManifest = Vec<(String, u64, u64)>;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct TransferJobMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest: Option<TransferManifest>,
     #[serde(default)]
     pub id: i32,
     #[serde(default)]
@@ -622,9 +629,11 @@ impl TransferJob {
         enable_overwrite_detection: bool,
     ) -> Self {
         log::info!("new write {}", data_source);
-        let is_download = is_remote && r#type == JobType::Generic;
+        // A generic file receiver owns staging files regardless of transfer direction.
+        let is_file_receiver = r#type == JobType::Generic
+            && matches!(&data_source, DataSource::FilePath(_));
         #[cfg(any(target_os = "android", all(test, unix)))]
-        let is_download = is_download
+        let is_file_receiver = is_file_receiver
             && !matches!(&data_source, DataSource::FilePath(path) if android::is_path(path));
         Self {
             id,
@@ -637,7 +646,7 @@ impl TransferJob {
             files: Vec::new(),
             total_size: 0,
             enable_overwrite_detection,
-            download: is_download.then(Default::default),
+            download: is_file_receiver.then(Default::default),
             ..Default::default()
         }
     }
@@ -662,7 +671,8 @@ impl TransferJob {
             DataSource::FilePath(p) => {
                 let p = p.to_str().ok_or(anyhow!("Invalid path"))?;
                 let files = get_recursive_files(p, show_hidden)?;
-                let total_size = files.iter().map(|x| x.size).sum();
+                let total_size = files.iter().try_fold(0_u64, |sum, x| sum.checked_add(x.size))
+                    .ok_or_else(|| anyhow!("Transfer size overflow"))?;
                 (files, total_size)
             }
             DataSource::MemoryCursor(c) => (Vec::new(), c.get_ref().len() as u64),
@@ -699,7 +709,7 @@ impl TransferJob {
 
     #[inline]
     pub fn set_files(&mut self, files: Vec<FileEntry>) -> ResultType<()> {
-        if self.is_download() && !self.files.is_empty() {
+        if self.is_file_receiver() && !self.files.is_empty() {
             bail!("cannot replace an accepted download file list");
         }
         #[cfg(any(target_os = "android", all(test, unix)))]
@@ -710,13 +720,18 @@ impl TransferJob {
         {
             bail!("cannot replace an accepted download file list");
         }
+        if self.is_remote && self.is_resume {
+            self.verify_manifest(&files)?;
+        }
         validate_transfer_file_names(&files)?;
         if let DataSource::FilePath(base) = &self.data_source {
             for file in &files {
                 validate_no_symlink_components(base, &file.name)?;
             }
         }
-        self.total_size = files.iter().map(|x| x.size).sum();
+        self.total_size = files.iter().try_fold(0_u64, |sum, x| sum.checked_add(x.size))
+            .ok_or_else(|| anyhow!("Transfer size overflow"))?;
+        self.resume_verified = self.is_resume;
         self.files = files;
         Ok(())
     }
@@ -754,7 +769,7 @@ impl TransferJob {
 
     fn resolve_entry_path(&self, base: &PathBuf, name: &str) -> Option<PathBuf> {
         if self.r#type == JobType::Generic {
-            let result = if self.is_download() {
+            let result = if self.is_file_receiver() {
                 download::validated_target(base, name)
             } else {
                 join_validated_path(base, name)
@@ -772,44 +787,9 @@ impl TransferJob {
     }
 
     pub fn modify_time(&self) {
-        let result = if self.is_download() {
-            self.finish_download()
-        } else {
-            self.publish_upload()
-        };
-        if let Err(err) = result {
+        if let Err(err) = self.finish_download() {
             log::error!("Failed to finish file transfer {}: {}", self.id, err);
         }
-    }
-
-    /// Only publish an upload this job actually opened. A skipped file can have
-    /// an unrelated .download left over from a previous transfer.
-    fn publish_upload(&self) -> ResultType<()> {
-        if self.r#type == JobType::Printer || self.data_stream.is_none() {
-            return Ok(());
-        }
-        #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() {
-            return Ok(());
-        }
-        let DataSource::FilePath(base) = &self.data_source else {
-            return Ok(());
-        };
-        let entry = self.files.get(self.file_num as usize)
-            .ok_or_else(|| anyhow!("Wrong file number"))?;
-        let path = self.resolve_entry_path(base, &entry.name)
-            .ok_or_else(|| anyhow!("Invalid upload path"))?;
-        let staging = format!("{}.download", get_string(&path));
-        std::fs::rename(staging, &path)
-            .map_err(|err| anyhow!("Failed to save {}: {}", get_string(&path), err))?;
-        // Keep the digest with the temporary file when publication fails.
-        std::fs::remove_file(format!("{}.digest", get_string(&path))).ok();
-        filetime::set_file_mtime(
-            &path,
-            filetime::FileTime::from_unix_time(entry.modified_time as _, 0),
-        )
-        .ok();
-        Ok(())
     }
 
     pub async fn finish_upload_file(&mut self) -> ResultType<()> {
@@ -817,37 +797,13 @@ impl TransferJob {
         if self.is_document() {
             return self.finish_document().await;
         }
-        if self.is_download() {
-            return self.finish_download();
-        }
-        if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
-            file.flush().await?;
-        }
-        self.publish_upload()
+        self.finish_download()
     }
 
     pub fn remove_download_file(&self) {
-        #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() {
-            return;
-        }
-        if self.is_download() && self.data_stream.is_none() {
-            return;
-        }
-        if self.r#type == JobType::Printer {
-            return;
-        }
-        if let DataSource::FilePath(p) = &self.data_source {
-            let file_num = self.file_num as usize;
-            if file_num < self.files.len() {
-                let entry = &self.files[file_num];
-                let Some(path) = self.resolve_entry_path(p, &entry.name) else {
-                    return;
-                };
-                let download_path = format!("{}.download", get_string(&path));
-                let digest_path = format!("{}.digest", get_string(&path));
-                std::fs::remove_file(download_path).ok();
-                std::fs::remove_file(digest_path).ok();
+        if self.data_stream.is_some() {
+            if let Some(state) = &self.download {
+                state.cancel();
             }
         }
     }
@@ -866,7 +822,7 @@ impl TransferJob {
     }
 
     pub async fn write(&mut self, block: FileTransferBlock) -> ResultType<()> {
-        if self.is_download() {
+        if self.is_file_receiver() {
             return self.write_download(block).await;
         }
         if block.id != self.id {
@@ -883,39 +839,11 @@ impl TransferJob {
                     bail!("Wrong file number");
                 }
                 if file_num != self.file_num as usize || self.data_stream.is_none() {
-                    if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
-                        file.flush().await?;
-                        file.sync_all().await?;
-                        self.publish_upload()?;
+                    if self.r#type != JobType::Printer {
+                        bail!("Missing file receiver state");
                     }
                     self.file_num = block.file_num;
-                    let entry = &self.files[file_num];
-                    let (path, digest_path) = if self.r#type == JobType::Printer {
-                        (p.to_string_lossy().to_string(), None)
-                    } else {
-                        let path = join_validated_path(p, &entry.name)?;
-                        // NOTE: We intentionally keep path-based validation + regular file open here.
-                        // This still has a known TOCTOU window for symlink races, but avoids a large
-                        // cross-platform rewrite for now.
-                        // Revisit with descriptor/handle-based no-follow open in future hardening.
-                        if let Some(pp) = path.parent() {
-                            std::fs::create_dir_all(pp).ok();
-                        }
-                        let file_path = get_string(&path);
-                        (
-                            format!("{}.download", &file_path),
-                            Some(format!("{}.digest", &file_path)),
-                        )
-                    };
-                    if let Some(dp) = digest_path.as_ref() {
-                        if Path::new(dp).exists() {
-                            std::fs::remove_file(dp)?;
-                        }
-                    }
-                    self.data_stream = Some(DataStream::FileStream(File::create(&path).await?));
-                    if let Some(dp) = digest_path.as_ref() {
-                        std::fs::write(dp, json!(self.digest).to_string()).ok();
-                    }
+                    self.data_stream = Some(DataStream::FileStream(File::create(p).await?));
                 }
             }
             DataSource::MemoryCursor(c) => {
@@ -1222,6 +1150,9 @@ impl TransferJob {
 
     /// Get job error message, useful for getting status when job had finished
     pub fn job_error(&self) -> Option<String> {
+        if self.is_resume && self.is_remote && !self.resume_verified {
+            return Some(RESCAN.to_owned());
+        }
         #[cfg(any(target_os = "android", all(test, unix)))]
         if let Some(error) = &self.document_transfer.error {
             return Some(error.clone());
@@ -1258,42 +1189,13 @@ impl TransferJob {
             let Some(path) = self.resolve_entry_path(p, &entry.name) else {
                 return;
             };
-            let file_path = get_string(&path);
-            let download_path = format!("{}.download", &file_path);
-            let digest_path = format!("{}.digest", &file_path);
-
-            let mut f = if Path::new(&download_path).exists() && Path::new(&digest_path).exists() {
-                // If both download and digest files exist, seek (writer) to the offset
-                // NOTE: same as write path: best-effort symlink validation happened earlier,
-                // but this reopen remains TOCTOU-prone by design for now.
-                match OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(&download_path)
-                    .await
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        log::warn!("Failed to open file {}: {}", download_path, e);
-                        return;
-                    }
+            // This is the sending side. Never open a sibling staging file for writing.
+            let mut f = match File::open(&path).await {
+                Ok(file) => file,
+                Err(err) => {
+                    log::warn!("Failed to open source {}: {}", path.display(), err);
+                    return;
                 }
-            } else if Path::new(&file_path).exists() {
-                // If `file_path` exists, seek (reader) to the offset
-                match File::open(&file_path).await {
-                    Ok(f) => f,
-                    Err(e) => {
-                        log::warn!("Failed to open file {}: {}", file_path, e);
-                        return;
-                    }
-                }
-            } else {
-                log::warn!(
-                    "File {} not found, cannot seek to offset {}",
-                    file_path,
-                    offset
-                );
-                return;
             };
             if f.seek(std::io::SeekFrom::Start(offset)).await.is_ok() {
                 self.data_stream = Some(DataStream::FileStream(f));
@@ -1308,7 +1210,7 @@ impl TransferJob {
         if self.is_document() && self.is_remote {
             self.confirm_document(r);
         }
-        if self.is_download() {
+        if self.is_file_receiver() {
             self.confirm_download(r);
             // Open receiver resume streams in write() so validation errors reach the caller.
             if matches!(r.union, Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) if offset > 0) {
@@ -1345,9 +1247,70 @@ impl TransferJob {
         true
     }
 
+    // Flutter and Sciter can both reassign job IDs. Match the original
+    // endpoints and direction, and fail closed on ambiguous saved state.
+    pub fn stage_resume(&mut self, saved: &[String]) -> ResultType<()> {
+        let local = self.data_source.to_meta();
+        let mut matches = saved.iter()
+            .filter_map(|s| serde_json::from_str::<TransferJobMeta>(s).ok())
+            .filter(|m| m.remote == self.remote && m.to == local
+                && m.is_remote == self.is_remote && m.show_hidden == self.show_hidden
+                && m.file_num == self.file_num);
+        let meta = matches.next().ok_or_else(|| anyhow!(RESCAN))?;
+        if self.file_num < 0 || matches.next().is_some() {
+            bail!(RESCAN);
+        }
+        self.saved_manifest = meta.manifest;
+        self.is_last_job = true;
+        Ok(())
+    }
+
+    fn verify_manifest(&self, files: &[FileEntry]) -> ResultType<()> {
+        let Some(saved) = &self.saved_manifest else {
+            // Old single-file jobs have no directory cursor to skip.
+            if self.file_num == 0 && files.len() == 1 && files[0].name.is_empty() {
+                return Ok(());
+            }
+            bail!(RESCAN);
+        };
+        if self.file_num as usize > files.len() || saved.len() != files.len()
+            || !saved.iter().zip(files).all(|((path, size, mtime), file)| {
+                path == &file.name && *size == file.size && *mtime == file.modified_time
+            })
+        {
+            bail!(RESCAN);
+        }
+        Ok(())
+    }
+
+    pub async fn resume_upload(&mut self) -> ResultType<()> {
+        let source = self.data_source.to_meta();
+        let hidden = self.show_hidden;
+        let files = tokio::task::spawn_blocking(move || get_recursive_files(&source, hidden))
+            .await.map_err(|err| anyhow!("{RESCAN} {err}"))??;
+        self.verify_manifest(&files)?;
+        self.total_size = files.iter().try_fold(0_u64, |sum, x| sum.checked_add(x.size))
+            .ok_or_else(|| anyhow!("Transfer size overflow"))?;
+        self.files = files;
+        self.is_last_job = false;
+        self.is_resume = true;
+        self.resume_verified = true;
+        self.set_finished_size_on_resume();
+        Ok(())
+    }
+
     #[inline]
     pub fn gen_meta(&self) -> TransferJobMeta {
         TransferJobMeta {
+            manifest: if self.is_last_job || (self.is_resume && !self.resume_verified) {
+                self.saved_manifest.clone()
+            } else if self.files.is_empty() {
+                None
+            } else {
+                Some(self.files.iter().map(|file| {
+                    (file.name.clone(), file.size, file.modified_time)
+                }).collect())
+            },
             id: self.id,
             remote: self.remote.to_string(),
             to: self.data_source.to_meta(),
@@ -1658,34 +1621,17 @@ pub fn is_write_need_confirmation(
         };
     }
     let path = Path::new(file_path);
-    let digest_file = format!("{}.digest", file_path);
-    let download_file = format!("{}.download", file_path);
-    if is_resume && Path::new(&digest_file).exists() && Path::new(&download_file).exists() {
-        // If the digest file exists, it means the file was transferred before.
-        // We can use the digest file to check whether the file is the same.
-        if let Ok(content) = std::fs::read_to_string(digest_file) {
-            if let Ok(local_digest) = serde_json::from_str::<FileDigest>(&content) {
-                let is_identical = local_digest.modified == digest.last_modified
-                    && local_digest.size == digest.file_size;
-                if is_identical {
-                    if let Ok(download_metadata) = std::fs::metadata(download_file) {
-                        // Get the file size of the local file
-                        // Only send confirmation if the file is not empty.
-                        let transferred_size = download_metadata.len();
-                        if transferred_size > 0 {
-                            return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
-                                id: digest.id,
-                                file_num: digest.file_num,
-                                last_modified: digest.last_modified,
-                                file_size: digest.file_size,
-                                is_identical,
-                                transferred_size,
-                                ..Default::default()
-                            }));
-                        }
-                    }
-                }
-            }
+    if is_resume && !path.try_exists()? {
+        if let Some(transferred_size) = download::resume_size(path, digest)? {
+            return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
+                id: digest.id,
+                file_num: digest.file_num,
+                last_modified: digest.last_modified,
+                file_size: digest.file_size,
+                is_identical: true,
+                transferred_size,
+                ..Default::default()
+            }));
         }
     }
 

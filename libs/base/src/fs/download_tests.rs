@@ -322,3 +322,140 @@ async fn download_refuses_linked_target_and_staging_files() {
             .is_symlink());
     }
 }
+
+fn upload(dir: &DownloadDir) -> TransferJob {
+    TransferJob::new_write(
+        1, JobType::Generic, String::new(),
+        DataSource::FilePath(dir.0.join("file.txt")), 0, false, false, true,
+    ).with_files(vec![FileEntry::default()]).unwrap()
+}
+
+#[tokio::test]
+async fn upload_cancel_and_confirmed_restart_preserve_unowned_files() {
+    for suffix in ["download", "digest"] {
+        let dir = DownloadDir::new();
+        let other = dir.0.join(format!("file.txt.{suffix}"));
+        std::fs::write(&other, b"unrelated").unwrap();
+        let mut job = upload(&dir);
+        job.remove_download_file();
+        assert!(job.write(block()).await.is_err());
+        job.remove_download_file();
+        job.confirm(&approval(0, 0)).await;
+        job.write(block()).await.unwrap();
+        job.finish_upload_file().await.unwrap();
+        job.remove_download_file();
+        assert_eq!(std::fs::read(other).unwrap(), b"unrelated");
+        assert_eq!(std::fs::read(dir.0.join("file.txt")).unwrap(), b"received");
+    }
+}
+
+#[tokio::test]
+async fn upload_rejects_concurrent_resume_and_replaced_staging() {
+    let dir = DownloadDir::new();
+    let mut first = upload(&dir);
+    first.set_digest(20, 3);
+    first.write(block()).await.unwrap();
+    let mut second = upload(&dir);
+    second.is_resume = true;
+    second.set_digest(20, 3);
+    let digest = FileTransferDigest {
+        id: 1, file_size: 20, last_modified: 3, ..Default::default()
+    };
+    assert!(matches!(
+        second.download_digest(true, &digest).unwrap(),
+        DigestCheckResult::NeedConfirm(info) if info.transferred_size == 8
+    ));
+    second.confirm(&approval(0, 8)).await;
+    assert!(second.write(block()).await.is_err());
+    second.remove_download_file();
+    let staging = dir.0.join("file.txt.download");
+    assert_eq!(std::fs::read(&staging).unwrap(), b"received");
+    std::fs::rename(&staging, dir.0.join("moved")).unwrap();
+    std::fs::write(&staging, b"stranger").unwrap();
+    assert!(first.finish_upload_file().await.is_err());
+    first.remove_download_file();
+    assert_eq!(std::fs::read(&staging).unwrap(), b"stranger");
+    assert!(!dir.0.join("file.txt").exists());
+}
+
+#[tokio::test]
+async fn cancelling_an_active_upload_removes_only_its_own_pair() {
+    let dir = DownloadDir::new();
+    let mut job = upload(&dir);
+    job.write(block()).await.unwrap();
+    job.remove_download_file();
+    assert!(!dir.0.join("file.txt.download").exists());
+    assert!(!dir.0.join("file.txt.digest").exists());
+}
+
+#[test]
+fn directory_resume_requires_the_same_order_names_sizes_and_timestamps() {
+    let dir = DownloadDir::new();
+    let files: Vec<_> = ["a", "sub/b"].iter().map(|name| FileEntry {
+        name: (*name).into(), size: 3, modified_time: 4, ..Default::default()
+    }).collect();
+    let mut old = dir.job_with_files(files.clone());
+    old.file_num = 1;
+    let saved = serde_json::to_string(&old.gen_meta()).unwrap();
+    let restore = || {
+        let mut job = dir.job();
+        job.id = 42;
+        job.files.clear();
+        job.file_num = 1;
+        job.stage_resume(&[saved.clone()]).unwrap();
+        job.is_resume = true;
+        job.is_last_job = false;
+        job
+    };
+    for change in 0..6 {
+        let mut entries = files.clone();
+        match change {
+            0 => entries.swap(0, 1),
+            1 => entries[0].name = "renamed".into(),
+            2 => entries[0].size += 1,
+            3 => entries[1].modified_time += 1,
+            4 => { entries.pop(); }
+            _ => entries.push(FileEntry { name: "new".into(), ..Default::default() }),
+        }
+        let mut job = restore();
+        assert!(job.set_files(entries).unwrap_err().to_string().contains("rescan"));
+        assert!(job.job_error().is_some());
+    }
+    let mut legacy = restore();
+    legacy.saved_manifest = None;
+    assert!(legacy.set_files(files.clone()).is_err());
+    let mut same = restore();
+    same.set_files(files).unwrap();
+    same.set_finished_size_on_resume();
+    assert_eq!(same.finished_size, 3);
+}
+
+#[tokio::test]
+async fn upload_rescans_again_after_the_paused_row_was_loaded() {
+    let dir = DownloadDir::new();
+    let path = dir.0.join("sub");
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("a"), b"before").unwrap();
+    let read = || TransferJob::new_read(
+        1, JobType::Generic, "/dst".into(),
+        DataSource::FilePath(dir.0.clone()), 1, false, false, true,
+    ).unwrap();
+    let saved = serde_json::to_string(&read().gen_meta()).unwrap();
+    let mut waiting = read();
+    waiting.stage_resume(&[saved]).unwrap();
+    std::fs::write(path.join("a"), b"changed").unwrap();
+    assert!(waiting.resume_upload().await.unwrap_err().to_string().contains("rescan"));
+    assert!(waiting.is_last_job);
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_nested_entry_aborts_the_entire_scan() {
+    use std::os::unix::ffi::OsStringExt;
+    let dir = DownloadDir::new();
+    let sub = dir.0.join("nested");
+    std::fs::create_dir(&sub).unwrap();
+    std::fs::write(sub.join(std::ffi::OsString::from_vec(vec![0xff])), b"data").unwrap();
+    assert!(get_recursive_files(&get_string(&dir.0), true)
+        .unwrap_err().to_string().contains("rescan"));
+}

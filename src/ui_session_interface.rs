@@ -1475,31 +1475,25 @@ impl<T: InvokeUiSession> Session<T> {
         let is_reconnected = self.reconnect_count.load(Ordering::SeqCst) > reconnect_count_thr;
         // TODO: can add a confirm dialog
         let mut cnt = 1;
-        for job_str in pc.transfer.read_jobs.iter() {
-            if !job_str.is_empty() {
-                self.load_last_job(
-                    cnt,
-                    Self::try_auto_start_job_str(is_reconnected, job_str)
-                        .as_deref()
-                        .unwrap_or(job_str),
-                    is_reconnected,
-                );
-                cnt += 1;
-                log::info!("restore read_job: {:?}", job_str);
-            }
-        }
-        for job_str in pc.transfer.write_jobs.iter() {
-            if !job_str.is_empty() {
-                self.load_last_job(
-                    cnt,
-                    Self::try_auto_start_job_str(is_reconnected, job_str)
-                        .as_deref()
-                        .unwrap_or(job_str),
-                    is_reconnected,
-                );
-                cnt += 1;
-                log::info!("restore write_job: {:?}", job_str);
-            }
+        for job_str in pc.transfer.read_jobs.iter().chain(&pc.transfer.write_jobs) {
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(job_str) else {
+                continue;
+            };
+            // Keep the manifest local. The UI reassigns IDs and returns only
+            // the endpoint fields used to find the saved transfer.
+            let Some(job) = value.as_object_mut() else {
+                continue;
+            };
+            job.remove("manifest");
+            let visible = value.to_string();
+            self.load_last_job(
+                cnt,
+                Self::try_auto_start_job_str(is_reconnected, &visible)
+                    .as_deref()
+                    .unwrap_or(&visible),
+                is_reconnected,
+            );
+            cnt += 1;
         }
         self.update_transfer_list();
     }
