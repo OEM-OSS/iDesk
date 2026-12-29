@@ -85,7 +85,8 @@ impl ReportedRelays {
         let relay_server = check_port(relay_server, config::RELAY_PORT);
         let mut relays = self.entries.lock().unwrap();
         relays.retain(|(r, at)| {
-            *r != relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
+            !r.eq_ignore_ascii_case(&relay_server)
+                && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
         });
         if relays.len() >= MAX_REPORTED_RELAYS {
             relays.pop_front();
@@ -96,7 +97,8 @@ impl ReportedRelays {
     fn contains(&self, relay_server: &str, now: Instant) -> bool {
         let relay_server = check_port(relay_server, config::RELAY_PORT);
         self.entries.lock().unwrap().iter().any(|(r, at)| {
-            *r == relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
+            r.eq_ignore_ascii_case(&relay_server)
+                && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
         })
     }
 }
@@ -2134,6 +2136,20 @@ mod tests {
         assert!(stale.check_relay_request(&unknown, now).is_err());
         assert!(stale.check_relay_request(&fallback, now).is_err());
         assert!(mediator.check_relay_request(&unknown, now).is_err());
+    }
+
+    #[test]
+    fn reported_relay_case_variants_share_one_entry_without_widening_the_port_or_ttl() {
+        let relays = super::ReportedRelays::default();
+        let first = Instant::now();
+        relays.remember("Edge.Example", first);
+        assert!(relays.contains("edge.example:21117", first));
+        assert!(!relays.contains("edge.example:21118", first));
+        let again = first + super::REPORTED_RELAY_TTL / 2;
+        relays.remember("EDGE.EXAMPLE:21117", again);
+        assert_eq!(relays.entries.lock().unwrap().len(), 1);
+        assert!(relays.contains("edge.example", first + super::REPORTED_RELAY_TTL));
+        assert!(!relays.contains("Edge.Example", again + super::REPORTED_RELAY_TTL));
     }
 
     #[test]

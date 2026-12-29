@@ -107,6 +107,21 @@ impl Record {
     }
 }
 
+fn personal_credentials(
+    uses_book: bool,
+    option: impl Fn(&str) -> String,
+) -> Option<(Zeroizing<String>, Zeroizing<String>)> {
+    if uses_book {
+        return None;
+    }
+    let username = Zeroizing::new(option("rdp_username"));
+    let password = Zeroizing::new(option("rdp_password"));
+    if username.is_empty() && password.is_empty() {
+        return None;
+    }
+    Some((username, password))
+}
+
 impl Target {
     pub(super) fn new() -> Self {
         let owner = Uuid::new_v4();
@@ -133,20 +148,22 @@ impl Target {
             bail!("Connection context changed");
         }
         if let Some(record) = records.iter_mut().find(|r| r.owner == self.owner) {
-            if record.epoch != epoch || !record.owns(read_marker(&wide(&record.target))?.as_deref()) {
+            if login.uses_book() || record.epoch != epoch
+                || !record.owns(read_marker(&wide(&record.target))?.as_deref())
+            {
                 bail!("RDP credential context changed");
             }
             record.users += 1;
             return Ok(Some(Lease(self.owner)));
         }
-        let username = Zeroizing::new(login.get_option("rdp_username"));
-        let password = Zeroizing::new(login.get_option("rdp_password"));
-        if username.is_empty() && password.is_empty() {
+        let Some((username, password)) =
+            personal_credentials(login.uses_book(), |key| login.get_option(key))
+        else {
             if read_marker(&wide(&self.target()))?.is_some() {
                 bail!("RDP credential target already exists");
             }
             return Ok(None);
-        }
+        };
         let record = Record {
             owner: self.owner,
             epoch,
@@ -204,6 +221,19 @@ pub(crate) fn retire_old_accounts() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn book_rdp_never_reads_personal_peer_options() {
+        assert!(personal_credentials(true, |_| panic!("read personal credentials")).is_none());
+        assert!(personal_credentials(false, |_| String::new()).is_none());
+        let (user, password) = personal_credentials(false, |key| match key {
+            "rdp_username" => "alice".into(),
+            "rdp_password" => "example".into(),
+            _ => panic!("unexpected option"),
+        }).unwrap();
+        assert_eq!(user.as_str(), "alice");
+        assert_eq!(password.as_str(), "example");
+    }
 
     #[test]
     fn clean_only_the_last_child_and_never_delete_a_replaced_credential() {

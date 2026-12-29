@@ -477,6 +477,28 @@ pub fn check_ws_relay(endpoint: &str) -> String {
     check_ws_for(endpoint, true)
 }
 
+// split_host_port accepts positive i32 values, including input beyond the
+// TCP port range. Never let such a value wrap into another service's port.
+fn websocket_destination(
+    endpoint_port: i32,
+    rendezvous_port: i32,
+    relay_port: i32,
+    force_relay: bool,
+) -> (bool, i32) {
+    if force_relay {
+        (true, endpoint_port.saturating_add(2))
+    } else if endpoint_port == rendezvous_port {
+        (false, endpoint_port.saturating_add(2))
+    } else if rendezvous_port.checked_sub(1) == Some(endpoint_port) {
+        (false, endpoint_port.saturating_add(3))
+    } else if endpoint_port == relay_port || rendezvous_port.checked_add(1) == Some(endpoint_port) {
+        (true, endpoint_port.saturating_add(2))
+    } else {
+        // A remote relay need not match either locally configured port.
+        (true, endpoint_port.saturating_add(2))
+    }
+}
+
 fn check_ws_for(endpoint: &str, force_relay: bool) -> String {
     if !use_ws() {
         return endpoint.to_string();
@@ -504,24 +526,8 @@ fn check_ws_for(endpoint: &str, force_relay: bool) -> String {
         .map(|(_, p)| p)
         .unwrap_or(RELAY_PORT);
 
-    let (relay, dst_port) = if force_relay {
-        (true, endpoint_port.saturating_add(2))
-    } else if endpoint_port == rendezvous_port {
-        // rendezvous
-        (false, endpoint_port + 2)
-    } else if endpoint_port == rendezvous_port - 1 {
-        // online
-        (false, endpoint_port + 3)
-    } else if endpoint_port == relay_port || endpoint_port == rendezvous_port + 1 {
-        // relay
-        // https://github.com/rustdesk/rustdesk/blob/6ffbcd1375771f2482ec4810680623a269be70f1/src/rendezvous_mediator.rs#L615
-        // https://github.com/rustdesk/rustdesk-server/blob/235a3c326ceb665e941edb50ab79faa1208f7507/src/relay_server.rs#L83, based on relay port.
-        (true, endpoint_port + 2)
-    } else {
-        // fallback relay
-        // for controlling side, relay server is passed from the controlled side, not related to local config.
-        (true, endpoint_port + 2)
-    };
+    let (relay, dst_port) =
+        websocket_destination(endpoint_port, rendezvous_port, relay_port, force_relay);
 
     let (address, is_domain) = if crate::is_ip_str(endpoint) {
         (format!("{}:{}", endpoint_host, dst_port), false)
@@ -649,6 +655,19 @@ mod tests {
             result
         );
         server.await.unwrap();
+    }
+
+    #[test]
+    fn websocket_ports_do_not_wrap_or_change_transport_at_integer_limits() {
+        let route = |port, id| websocket_destination(port, id, RELAY_PORT, false);
+        assert_eq!(route(i32::MAX, i32::MAX), (false, i32::MAX));
+        assert_eq!(route(i32::MAX - 1, i32::MAX), (false, i32::MAX));
+        assert_eq!(route(21120, i32::MAX), (true, 21122));
+        assert_eq!(route(21120, i32::MIN), (true, 21122));
+        assert_eq!(route(i32::MAX, 21116), (true, i32::MAX));
+        assert_eq!(route(i32::MAX, i32::MAX - 1), (true, i32::MAX));
+        assert_eq!(route(65532, 65533), (false, 65535));
+        assert_eq!(websocket_destination(65532, 65533, RELAY_PORT, true), (true, 65534));
     }
 
     #[test]

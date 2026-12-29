@@ -125,6 +125,18 @@ fn binding(login: &LoginConfigHandler) -> Option<(&AuditOwner, &str)> {
     Some((login.active_owner()?, guid))
 }
 
+fn proxy_address(proxy: String) -> String {
+    // Address book hosts must be resolved by the SOCKS proxy, including
+    // when the saved configuration spells out the SOCKS5 scheme.
+    match proxy.split_once("://") {
+        None => format!("socks5h://{proxy}"),
+        Some((scheme, address)) if scheme.eq_ignore_ascii_case("socks5") => {
+            format!("socks5h://{address}")
+        }
+        _ => proxy,
+    }
+}
+
 fn client_for(url: &Url) -> ResultType<reqwest::Client> {
     let mut builder = reqwest::Client::builder()
         .no_proxy()
@@ -140,12 +152,7 @@ fn client_for(url: &Url) -> ResultType<reqwest::Client> {
         if url.scheme() != "https" {
             bail!(DENIED);
         }
-        let address = if conf.proxy.contains("://") {
-            conf.proxy
-        } else {
-            format!("socks5://{}", conf.proxy)
-        };
-        let mut proxy = reqwest::Proxy::all(address)?;
+        let mut proxy = reqwest::Proxy::all(proxy_address(conf.proxy))?;
         if !conf.username.is_empty() && !conf.password.is_empty() {
             proxy = proxy.basic_auth(&conf.username, &conf.password);
         }
@@ -375,6 +382,18 @@ pub(super) async fn ui_password(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn book_proxy_resolves_socks_hosts_remotely_and_preserves_http_proxies() {
+        for proxy in ["[::1]:1080", "socks5://[::1]:1080", "SOCKS5://[::1]:1080", "socks5h://[::1]:1080"] {
+            let address = proxy_address(proxy.into());
+            assert_eq!(address, "socks5h://[::1]:1080");
+            assert!(reqwest::Proxy::all(address).is_ok());
+        }
+        for proxy in ["http://proxy.example:8080", "https://proxy.example"] {
+            assert_eq!(proxy_address(proxy.into()), proxy);
+        }
+    }
 
     #[test]
     fn only_the_expected_book_marker_and_origin_are_accepted() {
