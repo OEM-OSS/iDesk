@@ -173,7 +173,12 @@ impl<T: InvokeUiSession> Remote<T> {
             sender,
             read_jobs: Vec::new(),
             write_jobs: Vec::new(),
-            finishing: fs::FinishQueue::default(),
+            finishing: fs::FinishQueue::with_payload_size(|response: &FileResponse| {
+                match response.union.as_ref() {
+                    Some(file_response::Union::Block(block)) => block.data.len(),
+                    _ => response.compute_size() as usize,
+                }
+            }),
             remove_jobs: Default::default(),
             timer: crate::idesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
@@ -2395,7 +2400,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Done(d)) => {
-                            let mut job = match fs::take_transfer_done(
+                            let job = match fs::take_transfer_done(
                                 d.id, d.file_num, &mut self.read_jobs, &mut self.write_jobs,
                             ) {
                                 fs::TransferDone::Ignore => return true,

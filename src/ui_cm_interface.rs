@@ -517,7 +517,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
 
         // for tmp use, without real conn id
         let mut write_jobs: Vec<fs::TransferJob> = Vec::new();
-        let mut queue = fs::FinishQueue::<ipc::FS>::default();
+        let mut queue = cm_finish_queue();
         // File timer for processing read_jobs
         let mut file_timer =
             crate::idesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
@@ -917,7 +917,7 @@ pub async fn start_listen<T: InvokeUiCM>(
 ) {
     let mut current_id = 0;
     let mut write_jobs: Vec<fs::TransferJob> = Vec::new();
-    let mut queue = fs::FinishQueue::<ipc::FS>::default();
+    let mut queue = cm_finish_queue();
     loop {
         // Android reads files directly in Connection, never through the CM.
         let mut read_jobs_placeholder = Vec::new();
@@ -1080,6 +1080,16 @@ async fn fail_cm_write(
 enum CmFsEvent {
     Incoming(ipc::FS),
     Finished((i32, i32, ResultType<ipc::FS>)),
+}
+
+#[cfg(not(target_os = "ios"))]
+fn cm_finish_queue() -> fs::FinishQueue<ipc::FS> {
+    fs::FinishQueue::with_payload_size(|msg: &ipc::FS| match msg {
+        ipc::FS::WriteBlock { data, .. } => data.len(),
+        ipc::FS::CheckDigest { content_sha256, .. } => content_sha256.len(),
+        ipc::FS::SendConfirm(bytes) => bytes.len(),
+        _ => 0,
+    })
 }
 
 #[cfg(not(target_os = "ios"))]
@@ -2163,6 +2173,76 @@ mod tests {
         assert!(reads.is_empty());
         assert!(rx.try_recv().is_err());
         fs::remove_file(path).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cm_ipc_read_skips_the_first_file_by_choice_and_completes_the_second() {
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("idesk_cm_choice_{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        fs::write(dir.join("a.zip"), b"abc").unwrap();
+        fs::write(dir.join("b.zip"), b"def").unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let (mut writes, mut reads) = (Vec::new(), Vec::new());
+        let mut queue = cm_finish_queue();
+        let start = ipc::FS::ReadFile {
+            path: dir.to_string_lossy().into_owned(), id: 43, file_num: 0,
+            include_hidden: false, conn_id: 7, overwrite_detection: true,
+        };
+        dispatch_fs(
+            &mut queue, CmFsEvent::Incoming(start), &mut writes, &mut reads, &tx, None, 7,
+        ).await;
+        let Ok(Data::ReadJobInitResult {
+            id: 43, file_num: 0, conn_id: 7, result: Ok(bytes), ..
+        }) = rx.try_recv() else { panic!("missing CM file list") };
+        let listing = FileDirectory::parse_from_bytes(&bytes).unwrap();
+        assert_eq!(listing.entries.len(), 2);
+        // Directory enumeration order varies across platforms.
+        let second = fs::read(dir.join(&listing.entries[1].name)).unwrap();
+
+        tokio::time::timeout(Duration::from_secs(10), async {
+            for number in [0, 1] {
+                let event = loop {
+                    assert!(handle_read_jobs_tick(&mut reads, &tx, 7).await.is_none());
+                    if let Ok(event) = rx.try_recv() {
+                        break event;
+                    }
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                };
+                let Data::FileDigestFromCM { id: 43, file_num, conn_id: 7, .. } = event
+                    else { panic!("expected the next file digest") };
+                assert_eq!(file_num, number);
+                assert!(reads[0].file_is_waiting());
+                // SendConfirmForRead carries the downloader's explicit choice.
+                let choice = ipc::FS::SendConfirmForRead {
+                    id: 43, file_num, skip: number == 0, offset_blk: 0, conn_id: 7,
+                };
+                dispatch_fs(
+                    &mut queue, CmFsEvent::Incoming(choice), &mut writes, &mut reads, &tx, None, 7,
+                ).await;
+                assert_eq!(reads[0].file_num(), 1);
+                assert_eq!(reads[0].file_skipped(), number == 0);
+                assert!(reads[0].job_error().is_none());
+            }
+        }).await.unwrap();
+
+        for expected in [second.as_slice(), &[]] {
+            assert!(handle_read_jobs_tick(&mut reads, &tx, 7).await.is_none());
+            let Ok(Data::FileBlockFromCM {
+                id: 43, file_num: 1, conn_id: 7, data, compressed: false,
+            }) = rx.try_recv() else { panic!("expected only the second file's payload and EOF") };
+            assert_eq!(data.as_ref(), expected);
+        }
+        let log = handle_read_jobs_tick(&mut reads, &tx, 7).await.unwrap();
+        assert!(matches!(rx.try_recv(), Ok(Data::FileReadDone { id: 43, file_num: 2, conn_id: 7 })));
+        let row: serde_json::Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(row["fileNum"], 2);
+        assert_eq!(row["done"], true);
+        assert_eq!(row["error"], "");
+        assert!(reads.is_empty() && writes.is_empty() && rx.try_recv().is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
