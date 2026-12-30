@@ -1648,20 +1648,22 @@ pub fn take_transfer_done(
 async fn init_jobs(
     jobs: &mut Vec<TransferJob>,
     stream: &mut hbb_common::Stream,
-    on_error: &mut impl FnMut(i32, i32, String),
+    mut on_error: impl FnMut(&TransferJob, i32, String),
 ) -> ResultType<()> {
     let mut failed = Vec::new();
     for job in jobs.iter_mut() {
         if job.is_last_job || job.awaiting_upload_done() {
             continue;
         }
+        // Open/read errors may advance the cursor. A tracked upload needs the
+        // failing index for both the local notification and a possible peer echo.
+        let upload_number = job.upload_cursor.map(|_| job.file_num());
         if let Err(err) = job.init_data_stream(stream).await {
             // The peer drops the job on this error, so it would never confirm the next file.
             failed.push(job.id());
-            on_error(job.id(), job.file_num(), err.to_string());
-            stream
-                .send(&new_error(job.id(), err, job.file_num()))
-                .await?;
+            let number = upload_number.unwrap_or_else(|| job.file_num());
+            on_error(job, number, err.to_string());
+            stream.send(&new_error(job.id(), err, number)).await?;
         }
     }
     for id in failed {
@@ -1670,11 +1672,21 @@ async fn init_jobs(
     Ok(())
 }
 
+// Direct reads can lose several jobs during initialization before the
+// single read below. Report each terminal row to CM before it disappears.
 pub async fn handle_read_jobs(
     jobs: &mut Vec<TransferJob>,
     stream: &mut hbb_common::Stream,
-) -> ResultType<String> {
-    handle_read_jobs_with_errors(jobs, stream, |_, _, _| {}).await
+    mut on_log: impl FnMut(String),
+) -> ResultType<()> {
+    init_jobs(jobs, stream, |job, _, error| {
+        on_log(serialize_transfer_job(job, false, false, &error));
+    }).await?;
+    let log = read_one_job(jobs, stream, |_, _, _| {}).await?;
+    if !log.is_empty() {
+        on_log(log);
+    }
+    Ok(())
 }
 
 // A legacy peer need not echo a terminal error. Notify the sender in
@@ -1684,8 +1696,17 @@ pub async fn handle_read_jobs_with_errors(
     stream: &mut hbb_common::Stream,
     mut on_error: impl FnMut(i32, i32, String),
 ) -> ResultType<String> {
-    init_jobs(jobs, stream, &mut on_error).await?;
+    init_jobs(jobs, stream, |job, number, error| {
+        on_error(job.id(), number, error);
+    }).await?;
+    read_one_job(jobs, stream, on_error).await
+}
 
+async fn read_one_job(
+    jobs: &mut Vec<TransferJob>,
+    stream: &mut hbb_common::Stream,
+    mut on_error: impl FnMut(i32, i32, String),
+) -> ResultType<String> {
     let mut job_log = Default::default();
     let mut finished = Vec::new();
     for job in jobs.iter_mut() {
@@ -1695,15 +1716,15 @@ pub async fn handle_read_jobs_with_errors(
         if job.upload_check_pending() {
             continue;
         }
+        let upload_number = job.upload_cursor.map(|_| job.file_num());
         match job.read().await {
             Err(err) => {
                 // The peer drops the job on this error, so it would never confirm the next file.
                 finished.push(job.id());
-                on_error(job.id(), job.file_num(), err.to_string());
+                let number = upload_number.unwrap_or_else(|| job.file_num());
+                on_error(job.id(), number, err.to_string());
                 job_log = serialize_transfer_job(job, false, false, &err.to_string());
-                stream
-                    .send(&new_error(job.id(), err, job.file_num()))
-                    .await?;
+                stream.send(&new_error(job.id(), err, number)).await?;
             }
             Ok(Some(block)) => {
                 stream.send(&new_block(block)).await?;
@@ -2152,9 +2173,8 @@ mod tests {
         assert!(is_compressed_file("Backup.ZIP"));
     }
 
-    #[tokio::test]
-    async fn one_tick_reports_every_open_and_read_failure_without_a_peer_reply() {
-        let root = TestTempDir::new("idesk_upload_errors");
+    fn read_failures(prefix: &str) -> (TestTempDir, Vec<TransferJob>) {
+        let root = TestTempDir::new(prefix);
         std::fs::create_dir_all(&root.path).unwrap();
         let source = |id, name: &str| {
             let path = root.join(name);
@@ -2171,13 +2191,83 @@ mod tests {
         std::fs::remove_file(root.join("three")).unwrap();
         let file = std::fs::OpenOptions::new().write(true).open(root.join("one")).unwrap();
         jobs[0].data_stream = Some(DataStream::FileStream(File::from_std(file)));
+        (root, jobs)
+    }
 
+    async fn transfer_pair() -> (hbb_common::Stream, hbb_common::Stream) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let client = tokio::net::TcpStream::connect(addr).await.unwrap();
         let (server, other) = listener.accept().await.unwrap();
-        let mut host = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(server, other));
-        let mut peer = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr));
+        let host = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(server, other));
+        let peer = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr));
+        (host, peer)
+    }
+
+    #[tokio::test]
+    async fn direct_reads_log_every_init_failure_and_the_same_tick_read_error() {
+        let (_root, mut jobs) = read_failures("idesk_direct_errors");
+        let (mut host, _peer) = transfer_pair().await;
+        let mut rows = Vec::new();
+        handle_read_jobs(&mut jobs, &mut host, |log| {
+            rows.push(serde_json::from_str::<serde_json::Value>(&log).unwrap());
+        }).await.unwrap();
+        assert!(jobs.is_empty());
+        assert_eq!(rows.len(), 3);
+        for (row, id) in rows.iter().zip([2, 3, 1]) {
+            assert_eq!(row["id"], id);
+            assert_eq!(row["done"], false);
+            assert_eq!(row["cancel"], false);
+            assert!(!row["error"].as_str().unwrap().is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_errors_keep_the_failing_index_locally_and_on_the_wire() {
+        let (mut host, mut peer) = transfer_pair().await;
+        for (number, read_error) in [(0, false), (1, true), (4, false)] {
+            let root = TestTempDir::new("idesk_upload_index");
+            std::fs::create_dir_all(&root.path).unwrap();
+            for name in ["one", "two", "three", "four", "five"] {
+                std::fs::write(root.join(name), b"bytes").unwrap();
+            }
+            let mut job = TransferJob::new_read(
+                7, JobType::Generic, String::new(), DataSource::FilePath(root.path.clone()),
+                0, false, false, false,
+            ).unwrap().track_upload();
+            assert_eq!(job.files.len(), 5);
+            // The replay cursor can still point at the first file.
+            job.file_num = number;
+            let path = root.join(&job.files[number as usize].name);
+            if read_error {
+                let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                job.data_stream = Some(DataStream::FileStream(File::from_std(file)));
+                // Simulate an already checked handle so the failure occurs in read().
+                job.hashed_handle = Some(number);
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+            let mut jobs = vec![job];
+            let mut failures = Vec::new();
+            handle_read_jobs_with_errors(&mut jobs, &mut host, |id, index, error| {
+                failures.push((id, index, error));
+            }).await.unwrap();
+            assert!(jobs.is_empty());
+            assert_eq!(failures.len(), 1);
+            let bytes = peer.next_timeout(1000).await.unwrap().unwrap();
+            let msg = <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
+            let Some(message::Union::FileResponse(response)) = msg.union else { panic!() };
+            let Some(file_response::Union::Error(remote)) = response.union else { panic!() };
+            assert_eq!((remote.id, remote.file_num), (7, number));
+            assert!(!remote.error.is_empty());
+            assert_eq!(failures, [(7, number, remote.error)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_tick_reports_every_open_and_read_failure_without_a_peer_reply() {
+        let (_root, mut jobs) = read_failures("idesk_upload_errors");
+        let (mut host, mut peer) = transfer_pair().await;
         let mut failures = Vec::new();
         let log = handle_read_jobs_with_errors(&mut jobs, &mut host, |id, number, error| {
             failures.push((id, number, error));
@@ -2242,7 +2332,7 @@ mod tests {
         let mut peer = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr));
         let mut ended = Vec::new();
         for _ in 0..50 {
-            handle_read_jobs(&mut jobs, &mut host).await.unwrap();
+            handle_read_jobs(&mut jobs, &mut host, |_| {}).await.unwrap();
             while let Some(Ok(bytes)) = peer.next_timeout(5).await {
                 let msg =
                     <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();

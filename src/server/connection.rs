@@ -1149,16 +1149,12 @@ impl Connection<'_> {
                 _ = conn.file_timer.tick() => {
                     if !conn.read_jobs.is_empty() {
                         conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), fs::serialize_transfer_jobs(&conn.read_jobs))));
-                        match fs::handle_read_jobs(&mut conn.read_jobs, conn.stream).await {
-                            Ok(log) => {
-                                if !log.is_empty() {
-                                    conn.send_to_cm(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
-                                }
-                            }
-                            Err(err) =>  {
-                                conn.on_close(&err.to_string(), true).await;
-                                break;
-                            }
+                        let tx = &conn.tx_to_cm;
+                        if let Err(err) = fs::handle_read_jobs(&mut conn.read_jobs, conn.stream, |log| {
+                            let _ = tx.send(ipc::Data::FileTransferLog(("transfer".to_string(), log)));
+                        }).await {
+                            conn.on_close(&err.to_string(), true).await;
+                            break;
                         }
                     } else {
                         conn.file_timer = crate::idesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
