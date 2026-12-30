@@ -304,7 +304,12 @@ async fn download_requires_separate_confirmation_for_each_existing_file() {
     job.write(block()).await.unwrap();
     let second = dir.0.join("file.txt/second.txt");
     std::fs::write(&second, b"original").unwrap();
+    assert_eq!(job.download_error_number(1, false), 1);
     announce(&mut job, 1, 8).await;
+    assert_eq!(job.file_num(), 0);
+    assert_eq!(job.download_error_number(1, true), 1);
+    assert_eq!(job.download_error_number(0, true), -1);
+    assert_eq!(job.download_error_number(2, false), -1);
     assert!(job
         .write(FileTransferBlock {
             file_num: 1,
@@ -346,6 +351,7 @@ async fn disk_receivers_require_the_announced_file_even_if_a_different_file_is_c
                 assert!(job.confirm(&skip).await);
             }
             assert!(job.confirm(&approval(1, 0)).await);
+            assert_eq!(job.download_error_number(1, true), -1);
             let error = job.write(FileTransferBlock { file_num: 1, ..block() }).await.unwrap_err();
             assert_eq!(error.to_string(), RESCAN);
             assert!(job.data_stream.is_none());

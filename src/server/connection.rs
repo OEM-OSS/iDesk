@@ -4079,9 +4079,7 @@ impl Connection<'_> {
                                 if r.union.is_none() {
                                     return true;
                                 }
-                                if let Some(job) = fs::get_job(r.id, &mut self.read_jobs) {
-                                    job.confirm(&r).await;
-                                } else if self.cm_read_job_ids.contains(&r.id) {
+                                if self.cm_read_job_ids.contains(&r.id) {
                                     // Forward to CM for CM-read jobs
                                     self.send_fs(ipc::FS::SendConfirmForRead {
                                         id: r.id,
@@ -4093,6 +4091,17 @@ impl Connection<'_> {
                                 } else if self.cm_write_job_ids.contains(&r.id) {
                                     if let Ok(sc) = r.write_to_bytes() {
                                         self.send_fs(ipc::FS::SendConfirm(sc));
+                                    }
+                                } else if let Some((log, error)) =
+                                    fs::confirm_direct_read(&mut self.read_jobs, &r).await
+                                {
+                                    self.send_to_cm(ipc::Data::FileTransferLog((
+                                        "transfer".into(),
+                                        log,
+                                    )));
+                                    if let Err(err) = self.stream.send(&error).await {
+                                        self.on_close(&err.to_string(), true).await;
+                                        return false;
                                     }
                                 }
                             }

@@ -261,6 +261,10 @@ impl TransferJob {
         Ok(())
     }
 
+    pub(super) fn announced_document_number(&self) -> Option<i32> {
+        self.document_transfer.announced.as_ref().map(|(number, _)| *number)
+    }
+
     pub(super) fn pending_document_number(&self) -> Option<i32> {
         self.document_transfer.pending.as_ref().map(|p| p.file_num)
     }

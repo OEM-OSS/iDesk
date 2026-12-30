@@ -1305,6 +1305,9 @@ impl TransferJob {
     }
 
     pub async fn confirm(&mut self, r: &FileTransferSendConfirmRequest) -> bool {
+        if self.resume_failed {
+            return false;
+        }
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() && self.document_transfer.receiver {
             return self.confirm_document(r);
@@ -1620,6 +1623,27 @@ pub fn get_job(id: i32, jobs: &mut [TransferJob]) -> Option<&mut TransferJob> {
 #[inline]
 pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> {
     jobs.iter().find(|x| x.id() == id)
+}
+
+/// A rejected SAF seek can advance the cursor to the end. Retire the failed
+/// direct read before the next tick and use the original index in both replies.
+pub async fn confirm_direct_read(
+    jobs: &mut Vec<TransferJob>,
+    request: &FileTransferSendConfirmRequest,
+) -> Option<(String, Message)> {
+    let index = jobs.iter().position(|job| job.id() == request.id)?;
+    let job = &mut jobs[index];
+    let number = job.file_num();
+    if job.confirm(request).await {
+        return None;
+    }
+    let job = jobs.remove(index);
+    let number = if job.files().get(number as usize).is_some() { number } else { -1 };
+    let error = job.job_error().unwrap_or_else(|| RESCAN.to_owned());
+    Some((
+        serialize_read_error(&job, number, &error),
+        new_error(job.id(), error, number),
+    ))
 }
 
 /// A Done belongs to at most one direction. Uploads have priority even if

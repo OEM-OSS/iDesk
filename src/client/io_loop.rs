@@ -75,6 +75,14 @@ fn checked_resume_offset(bytes: u64) -> Option<u32> {
     u32::try_from(bytes).ok()
 }
 
+fn upload_error_number(job: &fs::TransferJob, number: i32) -> i32 {
+    if !job.is_last_job && number == job.file_num() && job.files().get(number as usize).is_some() {
+        number
+    } else {
+        -1
+    }
+}
+
 fn transfer_id_in_use(id: i32, reads: &[fs::TransferJob], writes: &[fs::TransferJob]) -> bool {
     reads.iter().chain(writes).any(|job| job.id() == id)
 }
@@ -1586,11 +1594,11 @@ impl<T: InvokeUiSession> Remote<T> {
         }
     }
 
-    async fn reject_large_resume(&mut self, id: i32, peer: &mut Stream) {
+    async fn reject_large_resume(&mut self, id: i32, number: i32, peer: &mut Stream) {
         self.cancel_transfer_job(id, peer).await;
         self.handle_job_status(
             id,
-            -1,
+            number,
             Some("Cannot resume at 4 GiB or above. Restart the transfer.".to_owned()),
         );
     }
@@ -2213,9 +2221,10 @@ impl<T: InvokeUiSession> Remote<T> {
                                     if !job.acknowledge_upload_digest(digest.file_num) {
                                         return true;
                                     }
+                                    let number = upload_error_number(job, digest.file_num);
                                     if let Err(err) = fs::parse_content_sha256(&digest.content_sha256) {
                                         self.cancel_transfer_job(digest.id, peer).await;
-                                        self.handle_job_status(digest.id, digest.file_num, Some(err.to_string()));
+                                        self.handle_job_status(digest.id, number, Some(err.to_string()));
                                         return true;
                                     }
                                     if let Some(file) = job.files().get(digest.file_num as usize) {
@@ -2230,7 +2239,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                     overwrite_strategy = Some(true);
                                                     let Some(checked) = checked_resume_offset(digest.transferred_size) else {
                                                         let id = job.id();
-                                                        self.reject_large_resume(id, peer).await;
+                                                        self.reject_large_resume(id, number, peer).await;
                                                         return true;
                                                     };
                                                     offset = checked;
@@ -2253,7 +2262,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                     Ok(msg) => msg,
                                                     Err(err) => {
                                                         self.cancel_transfer_job(digest.id, peer).await;
-                                                        self.handle_job_status(digest.id, -1, Some(err));
+                                                        self.handle_job_status(digest.id, number, Some(err));
                                                         return true;
                                                     }
                                                 };
@@ -2276,6 +2285,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                         if let fs::DataSource::FilePath(p) = &job.data_source {
                                             let write_path =
                                                 get_string(&fs::TransferJob::join(p, &file.name));
+                                            let number = job.download_error_number(digest.file_num, false);
                                             let peer_ver = self.handler.lc.read().unwrap().version;
                                             let is_support_resume =
                                                 crate::is_support_file_transfer_resume_num(
@@ -2303,7 +2313,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                             Ok(msg) => msg,
                                                             Err(err) => {
                                                                 self.cancel_transfer_job(digest.id, peer).await;
-                                                                self.handle_job_status(digest.id, -1, Some(err));
+                                                                self.handle_job_status(digest.id, number, Some(err));
                                                                 return true;
                                                             }
                                                         };
@@ -2320,7 +2330,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                             overwrite_strategy = Some(true);
                                                             let Some(checked) = checked_resume_offset(digest.transferred_size) else {
                                                                 let id = job.id();
-                                                                self.reject_large_resume(id, peer).await;
+                                                                self.reject_large_resume(id, number, peer).await;
                                                                 return true;
                                                             };
                                                             offset = checked;
@@ -2342,7 +2352,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                                 Ok(msg) => msg,
                                                                 Err(err) => {
                                                                     self.cancel_transfer_job(digest.id, peer).await;
-                                                                    self.handle_job_status(digest.id, -1, Some(err));
+                                                                    self.handle_job_status(digest.id, number, Some(err));
                                                                     return true;
                                                                 }
                                                             };
@@ -2373,7 +2383,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                                     self.cancel_transfer_job(digest.id, peer).await;
                                                     self.handle_job_status(
                                                         digest.id,
-                                                        -1,
+                                                        number,
                                                         Some(err.to_string()),
                                                     );
                                                     return true;
@@ -2388,15 +2398,16 @@ impl<T: InvokeUiSession> Remote<T> {
                             let id = block.id;
                             let mut write_error = None;
                             if let Some(job) = fs::get_job(block.id, &mut self.write_jobs) {
+                                let number = job.download_error_number(block.file_num, true);
                                 let result = job.write(block).await;
                                 if job.r#type == fs::JobType::Generic {
-                                    write_error = result.err().map(|err| err.to_string());
+                                    write_error = result.err().map(|err| (number, err.to_string()));
                                     self.update_jobs_status();
                                 }
                             }
-                            if let Some(err) = write_error {
+                            if let Some((number, err)) = write_error {
                                 self.cancel_transfer_job(id, peer).await;
-                                self.handle_job_status(id, -1, Some(err));
+                                self.handle_job_status(id, number, Some(err));
                             }
                         }
                         Some(file_response::Union::Done(d)) => {
@@ -2750,10 +2761,12 @@ impl<T: InvokeUiSession> Remote<T> {
                     },
                     Some(file_action::Union::SendConfirm(c)) => {
                         if let Some(job) = fs::get_job(c.id, &mut self.read_jobs) {
+                            // A failed SAF seek moves the cursor past the last entry.
+                            let number = upload_error_number(job, c.file_num);
                             if !job.confirm_upload_response(&c).await {
                                 let err = job.job_error();
                                 self.cancel_transfer_job(c.id, peer).await;
-                                self.handle_job_status(c.id, -1, err);
+                                self.handle_job_status(c.id, number, err);
                                 return true;
                             }
                         }
@@ -3536,6 +3549,28 @@ async fn rejected_upload_seek_cannot_create_a_send_confirm_message() {
     request.set_offset_blk(1);
     assert!(confirmed_transfer_message(&mut job, request).await.is_err());
     assert!(job.job_error().is_some());
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn rejected_upload_offset_reports_only_the_current_manifest_entry() {
+    let mut job = fs::TransferJob::default().track_upload();
+    job.set_files(vec![FileEntry::default()]).unwrap();
+    job.set_file_is_waiting(true);
+    let mut request = FileTransferSendConfirmRequest::new();
+    request.set_offset_blk(1);
+    request.file_num = 1;
+    assert_eq!(upload_error_number(&job, request.file_num), -1);
+    assert!(job.confirm_upload_response(&request).await);
+    request.file_num = 0;
+    let number = upload_error_number(&job, request.file_num);
+    assert!(!job.confirm_upload_response(&request).await);
+    assert_eq!(upload_error_number(&job, request.file_num), 0);
+    // SAF ends the read job immediately on a failed seek.
+    job.file_num = job.files().len() as i32;
+    assert_eq!(number, 0);
+    assert_eq!(upload_error_number(&job, 0), -1);
+    assert_eq!(upload_error_number(&job, 1), -1);
 }
 
 #[cfg(test)]

@@ -1,5 +1,5 @@
 use super::*;
-use super::super::super::{DigestCheckResult, FileTransferDigest, RESCAN};
+use super::super::super::{confirm_direct_read, DigestCheckResult, FileTransferDigest, RESCAN};
 
 fn document_receiver(path: &str, download: bool) -> TransferJob {
     let files = ["notes.txt", "new.txt"].map(|name| FileEntry {
@@ -24,6 +24,8 @@ pub(super) async fn upload_offers_are_single_use_and_file_specific(path: &str, o
             if announced {
                 job.document_digest(false, &digest(0, 3)).await.unwrap();
             }
+            assert_eq!(job.download_error_number(0, true), if announced { 0 } else { -1 });
+            assert_eq!(job.download_error_number(1, true), -1);
             confirm_overwrite(&mut job, 1).await;
             let error = job.write(block(1, b"bad")).await.unwrap_err();
             assert_eq!(error.to_string(), RESCAN);
@@ -447,10 +449,38 @@ pub(super) async fn failed_finalization_discards_partial_data(path: &str, output
     }
 }
 
+async fn direct_resume_failure_keeps_the_requested_index(path: &str) {
+    let files = ["notes.txt", "stream.txt", "other.txt"].map(|name| FileEntry {
+        name: name.into(),
+        size: 12,
+        ..Default::default()
+    });
+    let mut job = sending(path, true).with_files(files.to_vec()).unwrap();
+    job.is_remote = true;
+    job.file_num = 1;
+    assert_eq!(job.init_data_stream_for_cm().await.unwrap(), Some((0, 12)));
+    let mut request = FileTransferSendConfirmRequest { id: job.id(), ..Default::default() };
+    request.set_offset_blk(4);
+    let mut jobs = vec![job];
+    assert!(confirm_direct_read(&mut jobs, &request).await.is_none());
+    assert!(jobs[0].file_is_waiting());
+    request.file_num = 1;
+    let (log, reply) = confirm_direct_read(&mut jobs, &request).await.unwrap();
+    let error = reply.file_response().error();
+    assert_eq!((error.id, error.file_num, error.error.as_str()), (request.id, 1, RESCAN));
+    let row: Value = serde_json::from_str(&log).unwrap();
+    assert_eq!(row["fileNum"], 1);
+    assert_eq!(row["error"], RESCAN);
+    assert_eq!(row["done"], false);
+    assert!(jobs.is_empty());
+    assert!(confirm_direct_read(&mut jobs, &request).await.is_none());
+}
+
 pub(super) async fn changed_source_without_timestamp_rejects_resume(path: &str, output: &Path) {
     std::fs::write(output, b"old contents").unwrap();
     filetime::set_file_mtime(output, filetime::FileTime::from_unix_time(0, 0)).unwrap();
     stale_metadata_uses_current_digest(&format!("{path}/notes.txt")).await;
+    direct_resume_failure_keeps_the_requested_index(path).await;
     let path = format!("{path}/stream.txt");
     let mut sender = sending(&path, true);
     let original_digest = sender.init_data_stream_for_cm().await.unwrap();
@@ -473,7 +503,9 @@ pub(super) async fn changed_source_without_timestamp_rejects_resume(path: &str, 
         ..Default::default()
     };
     confirmation.set_offset_blk(b"old ".len() as u32);
+    assert_eq!(resumed.file_num(), confirmation.file_num);
     assert!(!resumed.confirm(&confirmation).await);
+    assert_eq!(resumed.file_num(), resumed.files().len() as i32);
     assert_eq!(
         resumed.document_transfer.error.as_deref(),
         Some("Cannot resume a document with an unknown modification time; restart the transfer")

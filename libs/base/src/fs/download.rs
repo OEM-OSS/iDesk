@@ -665,6 +665,24 @@ impl TransferJob {
         Ok(())
     }
 
+    // Opening the next file can fail before file_num advances. Snapshot the
+    // attempted index before a failed write clears the SAF announcement.
+    pub fn download_error_number(&self, number: i32, require_announcement: bool) -> i32 {
+        if self.is_last_job || number < self.file_num || self.files.get(number as usize).is_none() {
+            return -1;
+        }
+        let announced = self.download.as_ref()
+            .and_then(|state| state.announced.as_ref().map(|offer| offer.file_num));
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        let announced = announced.or_else(|| self.announced_document_number());
+        if announced.is_some_and(|current| number < current)
+            || (require_announcement && self.enable_overwrite_detection && announced != Some(number))
+        {
+            return -1;
+        }
+        number
+    }
+
     pub(super) async fn write_download(&mut self, block: FileTransferBlock) -> ResultType<()> {
         if block.id != self.id {
             bail!("Wrong id");
