@@ -284,7 +284,7 @@ async fn assert_terminal_error(job: TransferJob) {
     let msg = <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
     let Some(message::Union::FileResponse(response)) = msg.union else { panic!() };
     assert!(matches!(response.union, Some(file_response::Union::Error(err))
-        if err.id == 1 && err.error == RESCAN));
+        if err.id == 1 && err.file_num == 0 && err.error == RESCAN));
 }
 
 #[tokio::test]

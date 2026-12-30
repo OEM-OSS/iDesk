@@ -1632,6 +1632,8 @@ async fn handle_read_jobs_tick(
     // before the job disappears from subsequent progress snapshots.
     let index = jobs.iter().position(|job| !job.is_last_job)?;
     let job = &mut jobs[index];
+    // Capture before init/read can advance the cursor, just as direct reads do.
+    let mut error_number = job.file_num();
     let error = match init_read_job_for_cm(job, tx, conn_id).await {
         Err(err) => Some(err.to_string()),
         // Keep polling the IPC channel while the blocking worker owns the
@@ -1652,15 +1654,21 @@ async fn handle_read_jobs_tick(
                 return None;
             }
             Ok(None) if !job.job_completed() => return None, // waiting for confirmation
-            Ok(None) => job.job_error(),
+            Ok(None) => {
+                error_number = job.terminal_error_file_num();
+                job.job_error()
+            }
         },
     };
     let job = jobs.remove(index);
-    let log = serialize_transfer_job(&job, error.is_none(), false, error.as_deref().unwrap_or(""));
+    let log = match &error {
+        Some(err) => fs::serialize_read_error(&job, error_number, err),
+        None => serialize_transfer_job(&job, true, false, ""),
+    };
     let result = match error {
         Some(err) => Data::FileReadError {
             id: job.id,
-            file_num: job.file_num(),
+            file_num: error_number,
             err,
             conn_id,
         },
@@ -2277,10 +2285,11 @@ mod tests {
                     Ok(Data::FileBlockFromCM { id: 3, file_num: 1, data, .. }) => {
                         sent_second |= !data.is_empty();
                     }
-                    Ok(Data::FileReadError { id: 3, conn_id: 7, err, .. }) => {
+                    Ok(Data::FileReadError { id: 3, conn_id: 7, file_num: 0, err }) => {
                         assert!(sent_second && err.contains("rescan"));
                         let row: serde_json::Value = serde_json::from_str(&log.unwrap()).unwrap();
                         assert_eq!(row["done"], false);
+                        assert_eq!(row["fileNum"], 0);
                         assert!(reads.is_empty());
                         break;
                     }
@@ -2726,7 +2735,7 @@ mod tests {
         fs::create_dir(&unreadable).unwrap();
         fs::remove_file(root.join("two").join(&jobs[1].files()[0].name)).unwrap();
 
-        let (tx, _rx) = unbounded_channel();
+        let (tx, mut rx) = unbounded_channel();
         let mut logged = Vec::new();
         for _ in 0..50 {
             if let Some(log) = handle_read_jobs_tick(&mut jobs, &tx, 0).await {
@@ -2746,5 +2755,14 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
         assert!(jobs.is_empty());
         assert_eq!(logged, [(1, "failed"), (2, "failed"), (3, "done")]);
+        let mut results = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            match event {
+                Data::FileReadError { id, file_num, .. } => results.push((id, file_num, false)),
+                Data::FileReadDone { id, file_num, .. } => results.push((id, file_num, true)),
+                _ => {}
+            }
+        }
+        assert_eq!(results, [(1, 1, false), (2, 0, false), (3, 3, true)]);
     }
 }

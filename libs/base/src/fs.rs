@@ -1214,6 +1214,12 @@ impl TransferJob {
             && (!self.enable_overwrite_detection || (!self.file_confirmed && !self.file_is_waiting))
     }
 
+    /// At completion the cursor can be past the end of the list. Report the
+    /// first unverified peer skip even if later files were sent successfully.
+    pub fn terminal_error_file_num(&self) -> i32 {
+        self.unverified_skip.unwrap_or(self.file_num())
+    }
+
     /// Get job error message, useful for getting status when job had finished
     pub fn job_error(&self) -> Option<String> {
         if self.unverified_skip.is_some() || self.resume_failed
@@ -1655,13 +1661,12 @@ async fn init_jobs(
         if job.is_last_job || job.awaiting_upload_done() {
             continue;
         }
-        // Open/read errors may advance the cursor. A tracked upload needs the
-        // failing index for both the local notification and a possible peer echo.
-        let upload_number = job.upload_cursor.map(|_| job.file_num());
+        // Both direct reads and uploads may advance on error. A failed
+        // document reader can even move straight to the end of the list.
+        let number = job.file_num();
         if let Err(err) = job.init_data_stream(stream).await {
             // The peer drops the job on this error, so it would never confirm the next file.
             failed.push(job.id());
-            let number = upload_number.unwrap_or_else(|| job.file_num());
             on_error(job, number, err.to_string());
             stream.send(&new_error(job.id(), err, number)).await?;
         }
@@ -1679,8 +1684,8 @@ pub async fn handle_read_jobs(
     stream: &mut hbb_common::Stream,
     mut on_log: impl FnMut(String),
 ) -> ResultType<()> {
-    init_jobs(jobs, stream, |job, _, error| {
-        on_log(serialize_transfer_job(job, false, false, &error));
+    init_jobs(jobs, stream, |job, number, error| {
+        on_log(serialize_read_error(job, number, &error));
     }).await?;
     let log = read_one_job(jobs, stream, |_, _, _| {}).await?;
     if !log.is_empty() {
@@ -1716,14 +1721,14 @@ async fn read_one_job(
         if job.upload_check_pending() {
             continue;
         }
-        let upload_number = job.upload_cursor.map(|_| job.file_num());
+        let number = job.file_num();
         match job.read().await {
             Err(err) => {
                 // The peer drops the job on this error, so it would never confirm the next file.
                 finished.push(job.id());
-                let number = upload_number.unwrap_or_else(|| job.file_num());
-                on_error(job.id(), number, err.to_string());
-                job_log = serialize_transfer_job(job, false, false, &err.to_string());
+                let message = err.to_string();
+                job_log = serialize_read_error(job, number, &message);
+                on_error(job.id(), number, message);
                 stream.send(&new_error(job.id(), err, number)).await?;
             }
             Ok(Some(block)) => {
@@ -1731,17 +1736,16 @@ async fn read_one_job(
             }
             Ok(None) => {
                 if job.job_completed() {
-                    job_log = serialize_transfer_job(job, true, false, "");
                     match job.job_error() {
                         Some(err) => {
                             finished.push(job.id());
-                            on_error(job.id(), job.unverified_skip.unwrap_or(job.file_num()), err.clone());
-                            job_log = serialize_transfer_job(job, false, false, &err);
-                            stream
-                                .send(&new_error(job.id(), err, job.file_num()))
-                                .await?
+                            let number = job.terminal_error_file_num();
+                            on_error(job.id(), number, err.clone());
+                            job_log = serialize_read_error(job, number, &err);
+                            stream.send(&new_error(job.id(), err, number)).await?
                         }
                         None => {
+                            job_log = serialize_transfer_job(job, true, false, "");
                             stream.send(&new_done(job.id(), job.file_num())).await?;
                             job.mark_done_sent();
                             if !job.awaiting_upload_done() {
@@ -1923,11 +1927,21 @@ pub fn serialize_transfer_jobs(jobs: &[TransferJob]) -> String {
 }
 
 pub fn serialize_transfer_job(job: &TransferJob, done: bool, cancel: bool, error: &str) -> String {
+    transfer_row(job, done, cancel, error).to_string()
+}
+
+pub fn serialize_read_error(job: &TransferJob, number: i32, error: &str) -> String {
+    let mut row = transfer_row(job, false, false, error);
+    row["fileNum"] = json!(number);
+    row.to_string()
+}
+
+fn transfer_row(job: &TransferJob, done: bool, cancel: bool, error: &str) -> serde_json::Value {
     let mut value = serde_json::to_value(job).unwrap_or_default();
     value["done"] = json!(done);
     value["cancel"] = json!(cancel);
     value["error"] = json!(error);
-    serde_json::to_string(&value).unwrap_or_default()
+    value
 }
 
 #[cfg(test)]
@@ -2216,10 +2230,79 @@ mod tests {
         assert_eq!(rows.len(), 3);
         for (row, id) in rows.iter().zip([2, 3, 1]) {
             assert_eq!(row["id"], id);
+            assert_eq!(row["fileNum"], 0);
             assert_eq!(row["done"], false);
             assert_eq!(row["cancel"], false);
             assert!(!row["error"].as_str().unwrap().is_empty());
         }
+    }
+
+    async fn check_direct_read_error(mut job: TransferJob, number: i32) {
+        assert!(job.upload_cursor.is_none());
+        job.is_remote = true;
+        let id = job.id();
+        let mut jobs = vec![job];
+        let (mut host, mut peer) = transfer_pair().await;
+        let mut logs = Vec::new();
+        handle_read_jobs(&mut jobs, &mut host, |log| logs.push(log)).await.unwrap();
+        assert!(jobs.is_empty());
+        assert_eq!(logs.len(), 1);
+        let row: serde_json::Value = serde_json::from_str(&logs[0]).unwrap();
+        assert_eq!(row["fileNum"], number);
+        assert_eq!(row["done"], false);
+        let bytes = peer.next_timeout(1000).await.unwrap().unwrap();
+        let msg = <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
+        let Some(message::Union::FileResponse(response)) = msg.union else { panic!() };
+        let Some(file_response::Union::Error(remote)) = response.union else { panic!() };
+        assert_eq!((remote.id, remote.file_num), (id, number));
+        assert!(!remote.error.is_empty());
+        assert_eq!(row["error"], remote.error);
+    }
+
+    #[tokio::test]
+    async fn direct_directory_errors_preserve_first_middle_and_last_indices() {
+        for number in [0, 1, 4] {
+            let root = TestTempDir::new("idesk_direct_index");
+            std::fs::create_dir_all(&root.path).unwrap();
+            for name in ["a", "b", "c", "d", "e"] {
+                std::fs::write(root.join(name), b"bytes").unwrap();
+            }
+            let mut job = TransferJob::new_read(
+                8, JobType::Generic, String::new(), DataSource::FilePath(root.path.clone()),
+                number, false, true, false,
+            ).unwrap();
+            assert_eq!(job.files.len(), 5);
+            let path = root.join(&job.files[number as usize].name);
+            if number == 1 {
+                let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                job.data_stream = Some(DataStream::FileStream(File::from_std(file)));
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+            check_direct_read_error(job, number).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_document_read_reports_the_file_before_the_end_cursor() {
+        // Inject a write-only handle without replacing the shared SAF backend.
+        let root = TestTempDir::new("idesk_document_index");
+        std::fs::create_dir_all(&root.path).unwrap();
+        let file = std::fs::File::create(root.join("write-only")).unwrap();
+        let job = TransferJob {
+            id: 9,
+            r#type: JobType::Generic,
+            data_source: DataSource::FilePath("/@idesk/tree/selected/Documents".into()),
+            data_stream: Some(DataStream::FileStream(File::from_std(file))),
+            files: ["a", "b", "c"].map(|name| FileEntry {
+                name: name.into(), ..Default::default()
+            }).to_vec(),
+            file_num: 1,
+            ..Default::default()
+        };
+        assert!(job.is_document());
+        check_direct_read_error(job, 1).await;
     }
 
     #[tokio::test]
@@ -2275,7 +2358,7 @@ mod tests {
         assert!(jobs.is_empty());
         assert_eq!(
             failures.iter().map(|(id, number, _)| (*id, *number)).collect::<Vec<_>>(),
-            [(2, 1), (3, 1), (1, 1)]
+            [(2, 0), (3, 0), (1, 0)]
         );
         let row: serde_json::Value = serde_json::from_str(&log).unwrap();
         assert_eq!(row["id"], 1);
