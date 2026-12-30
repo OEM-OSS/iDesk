@@ -401,12 +401,12 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                             if has_active_upload(&self.read_jobs) {
-                                let mut failure = None;
+                                let mut failures = Vec::new();
                                 let result = fs::handle_read_jobs_with_errors(
                                     &mut self.read_jobs, &mut peer,
-                                    |id, number, err| failure = Some((id, number, err)),
+                                    |id, number, err| failures.push((id, number, err)),
                                 ).await;
-                                if let Some((id, number, err)) = failure {
+                                for (id, number, err) in failures {
                                     self.handle_job_status(id, number, Some(err));
                                 }
                                 if let Err(err) = result {
