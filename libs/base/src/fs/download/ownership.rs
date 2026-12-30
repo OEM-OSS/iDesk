@@ -6,11 +6,11 @@ use hbb_common::{
 };
 use serde_derive::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
+    collections::{hash_map::Entry, HashMap, HashSet},
     fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
-    sync::{Mutex, OnceLock},
+    sync::{Mutex, MutexGuard, OnceLock},
 };
 
 const MAX_RECORD_BYTES: u64 = 256 * 1024;
@@ -117,12 +117,7 @@ fn lock_file(path: PathBuf, create_new: bool, persistent: bool) -> ResultType<Ow
     Ok(owned)
 }
 
-fn active_targets() -> &'static Mutex<HashSet<PathBuf>> {
-    static ACTIVE: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    ACTIVE.get_or_init(Default::default)
-}
-
-fn target_lock_path(target: &Path) -> ResultType<PathBuf> {
+fn normalized_target(target: &Path) -> ResultType<PathBuf> {
     let path = match target.canonicalize() {
         Ok(path) => path,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -135,42 +130,97 @@ fn target_lock_path(target: &Path) -> ResultType<PathBuf> {
     };
     #[cfg(any(windows, target_os = "macos"))]
     let path = PathBuf::from(path.to_string_lossy().to_lowercase());
-    let key = Sha256::digest(path.as_os_str().as_encoded_bytes());
-    Ok(ensure_registry()?.join(format!("target-{key:x}.lock")))
+    Ok(path)
 }
 
-// This file is persistent. Unlinking it on Unix could let another process
-// acquire a new inode for the same target before the old lock is released.
-#[derive(Debug)]
-pub(super) struct TargetLock(OwnedFile);
+fn target_bucket(normalized: &Path) -> u8 {
+    Sha256::digest(normalized.as_os_str().as_encoded_bytes())[0]
+}
 
-impl TargetLock {
-    pub(super) fn acquire(target: &Path) -> ResultType<Self> {
-        let path = target_lock_path(target)?;
-        if !active_targets().lock().unwrap_or_else(|e| e.into_inner()).insert(path.clone()) {
+fn bucket_path(root: &Path, bucket: u8) -> PathBuf {
+    root.join(format!("target-bucket-{bucket:02x}.lock"))
+}
+
+// A process may hold multiple distinct targets in the same bucket. Keep one
+// OS handle until the last of them leaves, and never unlink the bucket inode.
+#[derive(Default)]
+struct TargetLocks {
+    active_targets: HashSet<PathBuf>,
+    buckets: HashMap<u8, (usize, OwnedFile)>,
+}
+
+fn target_locks() -> MutexGuard<'static, TargetLocks> {
+    static LOCKS: OnceLock<Mutex<TargetLocks>> = OnceLock::new();
+    LOCKS.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
+}
+
+impl TargetLocks {
+    fn reserve(&mut self, target: &Path, bucket: u8, path: PathBuf) -> ResultType<()> {
+        if self.active_targets.contains(target) {
             bail!("Download target already in use");
         }
-        match lock_file(path.clone(), false, true) {
-            Ok(file) => Ok(Self(file)),
-            Err(err) => {
-                active_targets().lock().unwrap_or_else(|e| e.into_inner()).remove(&path);
-                Err(err)
+        match self.buckets.entry(bucket) {
+            Entry::Occupied(mut entry) => {
+                let (count, file) = entry.get_mut();
+                if file.path != path {
+                    bail!("Staging registry changed");
+                }
+                file.verify()?;
+                *count += 1;
+            }
+            Entry::Vacant(entry) => {
+                entry.insert((1, lock_file(path, false, true)?));
+            }
+        }
+        self.active_targets.insert(target.to_owned());
+        Ok(())
+    }
+
+    fn release(&mut self, target: &Path, bucket: u8) {
+        if self.active_targets.remove(target) {
+            if let Entry::Occupied(mut entry) = self.buckets.entry(bucket) {
+                entry.get_mut().0 -= 1;
+                if entry.get().0 == 0 {
+                    entry.remove();
+                }
             }
         }
     }
+}
+
+#[derive(Debug)]
+pub(super) struct TargetLock {
+    target: PathBuf,
+    bucket: u8,
+}
+
+impl TargetLock {
+    pub(super) fn acquire(target: &Path) -> ResultType<Self> {
+        let target = normalized_target(target)?;
+        let bucket = target_bucket(&target);
+        let path = bucket_path(&ensure_registry()?, bucket);
+        target_locks().reserve(&target, bucket, path)?;
+        Ok(Self { target, bucket })
+    }
 
     pub(super) fn verify(&self, target: &Path) -> ResultType<()> {
-        if target_lock_path(target)? != self.0.path {
+        if normalized_target(target)? != self.target {
             bail!("Download target changed");
         }
-        self.0.verify()
+        let path = bucket_path(&ensure_registry()?, self.bucket);
+        let locks = target_locks();
+        let (_, file) = locks.buckets.get(&self.bucket)
+            .ok_or_else(|| anyhow!("Missing target lock"))?;
+        if !locks.active_targets.contains(&self.target) || file.path != path {
+            bail!("Download target changed");
+        }
+        file.verify()
     }
 }
 
 impl Drop for TargetLock {
     fn drop(&mut self) {
-        drop(self.0.file.take());
-        active_targets().lock().unwrap_or_else(|e| e.into_inner()).remove(&self.0.path);
+        target_locks().release(&self.target, self.bucket);
     }
 }
 
@@ -255,6 +305,27 @@ fn recover(path: &Path) -> ResultType<()> {
     Ok(())
 }
 
+fn cleanup_entry(path: &Path) -> ResultType<()> {
+    // Quick #80 used one empty file per SHA-256. Bucket files and partial
+    // registration names must never be considered obsolete locks.
+    let legacy = path.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("target-"))
+        .and_then(|name| name.strip_suffix(".lock"))
+        .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()));
+    if !legacy {
+        return recover(path);
+    }
+    // Keep the exclusive lock through unlink. OwnedFile::remove would release
+    // it before deleting on Windows, allowing a legacy writer to race cleanup.
+    let guard = locked(path.to_owned(), false)?;
+    if guard.file()?.metadata()?.len() != 0 {
+        bail!("Unexpected legacy lock contents");
+    }
+    guard.verify()?;
+    fs::remove_file(&guard.path)?;
+    Ok(())
+}
+
 pub fn cleanup_staging() {
     static STARTED: std::sync::Once = std::sync::Once::new();
     let root = registry();
@@ -270,7 +341,7 @@ pub fn cleanup_staging() {
             if let Ok(entries) = fs::read_dir(root) {
                 for entry in entries.flatten() {
                     // Busy, malformed or replaced entries are left untouched.
-                    let _ = recover(&entry.path());
+                    let _ = cleanup_entry(&entry.path());
                 }
             }
         });
@@ -281,6 +352,37 @@ pub fn cleanup_staging() {
 mod tests {
     use super::*;
     use crate::fs::download::DownloadState;
+
+    struct Temporary(PathBuf);
+
+    impl Temporary {
+        fn new() -> Self {
+            let path = std::env::temp_dir().join(format!("idesk-locks-{}", Uuid::new_v4()));
+            fs::create_dir(&path).unwrap();
+            Self(path)
+        }
+
+        fn collision(&self) -> (PathBuf, PathBuf, u8) {
+            let mut seen = HashMap::new();
+            // 257 distinct names necessarily collide in a one-byte namespace.
+            for index in 0..=256 {
+                let target = self.0.join(format!("item-{index}"));
+                let normalized = normalized_target(&target).unwrap();
+                let bucket = target_bucket(&normalized);
+                assert_eq!(bucket, Sha256::digest(normalized.as_os_str().as_encoded_bytes())[0]);
+                if let Some(first) = seen.insert(bucket, target.clone()) {
+                    return (first, target, bucket);
+                }
+            }
+            unreachable!()
+        }
+    }
+
+    impl Drop for Temporary {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
 
     struct Fixture {
         root: PathBuf,
@@ -327,27 +429,121 @@ mod tests {
         let (fixture, pair) = Fixture::new();
         let target = fixture.root.join("destination");
         let alias = fixture.root.join(".").join("destination");
-        let path = target_lock_path(&target).unwrap();
-        assert_eq!(path, target_lock_path(&alias).unwrap());
+        let bucket = pair.target_lock.bucket;
+        let path = bucket_path(&registry(), bucket);
+        assert_eq!(normalized_target(&target).unwrap(), normalized_target(&alias).unwrap());
+        assert_eq!(bucket, target_bucket(&normalized_target(&alias).unwrap()));
         let name = path.file_name().unwrap().to_str().unwrap();
-        assert!(name.starts_with("target-") && name.ends_with(".lock"));
-        assert_eq!(name.len(), "target-.lock".len() + 64);
+        assert_eq!(name, format!("target-bucket-{bucket:02x}.lock"));
+        assert_eq!(name.len(), "target-bucket-.lock".len() + 2);
         assert!(TargetLock::acquire(&alias).is_err());
         assert!(lock_file(path.clone(), false, true).is_err());
         assert!(recover(&path).is_err());
         assert!(path.is_file());
-        let id = pair.target_lock.0.id;
+        let id = target_locks().buckets[&bucket].1.id;
         let independent = TargetLock::acquire(&fixture.root.join("another")).unwrap();
         drop(DownloadState::holding(pair));
-        let os_only = lock_file(path.clone(), false, true).unwrap();
-        assert_eq!(os_only.id, id);
-        assert!(TargetLock::acquire(&target).is_err());
-        drop(os_only);
         let next = TargetLock::acquire(&target).unwrap();
-        assert_eq!(next.0.id, id);
+        next.verify(&target).unwrap();
+        assert_eq!(target_locks().buckets[&next.bucket].1.id, id);
         drop((next, independent));
         assert!(path.is_file());
         assert_eq!(fs::read(target).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn same_bucket_allows_distinct_files_but_never_substitutes_one_target_for_another() {
+        let temp = Temporary::new();
+        let (first, second, bucket) = temp.collision();
+        let a = TargetLock::acquire(&first).unwrap();
+        let b = TargetLock::acquire(&second).unwrap();
+        assert_eq!((a.bucket, b.bucket), (bucket, bucket));
+        a.verify(&first).unwrap();
+        b.verify(&second).unwrap();
+        assert!(a.verify(&second).is_err());
+        assert!(TargetLock::acquire(&first).is_err());
+        drop(a);
+        b.verify(&second).unwrap();
+        assert!(TargetLock::acquire(&second).is_err());
+        assert!(TargetLock::acquire(&first).is_ok());
+        assert!(lock_file(bucket_path(&registry(), bucket), false, true).is_err());
+    }
+
+    #[test]
+    fn shared_bucket_releases_only_the_last_reference_and_retries_after_os_contention() {
+        // Use an isolated registry so other parallel tests cannot hold this bucket.
+        let temp = Temporary::new();
+        let (first, second, bucket) = temp.collision();
+        let path = bucket_path(&temp.0, bucket);
+        let mut locks = TargetLocks::default();
+        locks.reserve(&first, bucket, path.clone()).unwrap();
+        let id = locks.buckets[&bucket].1.id;
+        locks.reserve(&second, bucket, path.clone()).unwrap();
+        assert!(locks.reserve(&second, bucket, path.clone()).is_err());
+        assert_eq!(locks.buckets[&bucket].0, 2);
+        assert_eq!(locks.active_targets.len(), 2);
+        locks.release(&first, bucket);
+        assert_eq!(locks.buckets[&bucket].0, 1);
+        assert!(lock_file(path.clone(), false, true).is_err());
+        locks.release(&second, bucket);
+        assert!(locks.buckets.is_empty() && locks.active_targets.is_empty());
+        let os_only = lock_file(path.clone(), false, true).unwrap();
+        assert_eq!(os_only.id, id);
+        assert!(locks.reserve(&first, bucket, path.clone()).is_err());
+        assert!(locks.buckets.is_empty() && locks.active_targets.is_empty());
+        drop(os_only);
+        locks.reserve(&first, bucket, path.clone()).unwrap();
+        assert_eq!(locks.buckets[&bucket].1.id, id);
+        locks.release(&first, bucket);
+        assert!(path.is_file());
+    }
+
+    #[test]
+    fn cleanup_only_removes_unlocked_empty_legacy_lock_files_with_exact_names() {
+        let temp = Temporary::new();
+        let hex = "1a".repeat(32);
+        let old = temp.0.join(format!("target-{hex}.lock"));
+        let active = lock_file(old.clone(), false, true).unwrap();
+        assert!(cleanup_entry(&old).is_err());
+        assert!(old.is_file());
+        drop(active);
+        cleanup_entry(&old).unwrap();
+        assert!(!old.exists());
+
+        for name in [
+            format!("target-{}.lock", &hex[..63]),
+            format!("target-{hex}0.lock"),
+            format!("target-{}g.lock", &hex[..63]),
+            format!("target-{hex}.lock.bak"),
+            format!("other-{hex}.lock"),
+        ] {
+            let path = temp.0.join(name);
+            fs::write(&path, b"").unwrap();
+            assert!(cleanup_entry(&path).is_err());
+            assert!(path.is_file());
+        }
+        for bucket in 0..=u8::MAX {
+            let path = bucket_path(&temp.0, bucket);
+            assert_eq!(path, temp.0.join(format!("target-bucket-{bucket:02x}.lock")));
+            fs::write(&path, b"").unwrap();
+            assert!(cleanup_entry(&path).is_err());
+            assert!(path.is_file());
+        }
+        fs::write(&old, b"unrelated data").unwrap();
+        assert!(cleanup_entry(&old).is_err());
+        assert_eq!(fs::read(&old).unwrap(), b"unrelated data");
+        fs::write(&old, b"").unwrap();
+        let other = temp.0.join("other");
+        fs::hard_link(&old, &other).unwrap();
+        assert!(cleanup_entry(&old).is_err());
+        assert!(old.is_file() && other.is_file());
+        #[cfg(unix)]
+        {
+            fs::remove_file(&old).unwrap();
+            std::os::unix::fs::symlink(&other, &old).unwrap();
+            assert!(cleanup_entry(&old).is_err());
+            assert!(old.symlink_metadata().unwrap().file_type().is_symlink() && other.is_file());
+        }
     }
 
     #[cfg(unix)]
