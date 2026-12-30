@@ -278,7 +278,17 @@ class JobTable: Reactor.Component {
       }
     }
     if (job.err == "cancel") return translate("Cancel");
-    if (!job.entries) return translate("Waiting");
+    if (job.failed) {
+      var status = translate("Failed");
+      var count = job.num_entries || (job.entries ? job.entries.length : 0);
+      if (job.file_num >= 0 && job.file_num < count)
+        status += " " + (job.file_num + 1) + " / " + count + " " + translate("files");
+      return job.err ? status + " - " + translate_text(job.err) : status;
+    }
+    if (!job.entries) {
+      if (!job.finished) return translate("Waiting");
+      return job.err == "skipped" ? translate("Skipped") : translate("Finished");
+    }
     var i = job.file_num + 1;
     var n = job.num_entries || job.entries.length;
     if (i > n) i = n;
@@ -308,10 +318,21 @@ class JobTable: Reactor.Component {
     if (el) el.text = this.getStatus(job);
   }
 
-  function updateJobStatus(id, file_num = -1, err = null, speed = null, finished_size = 0) {
+  function updateJobStatus(id, file_num = -1, err = null, done = false, speed = null, finished_size = 0) {
     var job = this.job_map[id];
-    if (!job) return;
-    if (job.finished && job.err == "cancel") return;
+    if (!job || job.failed) return;
+    if (job.finished && (job.type == "transfer" || job.err == "cancel")) return;
+    // An error can refer to an earlier file than the latest progress event.
+    if (job.type == "transfer" && err != null && err != "cancel" && err != "skipped") {
+      job.failed = true;
+      job.finished = true;
+      job.is_last = false;
+      job.file_num = file_num;
+      job.err = err;
+      this.update();
+      refreshDir(!job.is_remote);
+      return;
+    }
     if (job.type == "del-file"){
       job.finished = true;
       job.err = err;
@@ -319,10 +340,20 @@ class JobTable: Reactor.Component {
       this.updateJob(job);
       return;
     }
-    if (file_num < job.file_num) return;
+    if (job.type == "transfer") {
+      if (!done && !err && file_num < job.file_num) return;
+      job.finished = done || err == "cancel" || err == "skipped";
+      if (done) {
+        // Done acknowledges the whole transfer, even with an older file number.
+        file_num = (job.num_entries || 0) - 1;
+        finished_size = job.total_size;
+      }
+    } else {
+      if (file_num < job.file_num) return;
+      var n = job.num_entries || job.entries.length;
+      job.finished = file_num >= n - 1 || err == "cancel" || err == "skipped";
+    }
     job.file_num = file_num;
-    var n = job.num_entries || job.entries.length;
-    job.finished = job.file_num >= n - 1 || err == "cancel" || err == "skipped";
     job.finished_size = finished_size;
     job.speed = speed || 0;
     job.err = err;
@@ -706,7 +737,7 @@ handler.updateFolderFiles = function(fd) {
   if (fd.id > 0) {
     var jt = file_transfer.job_table;
     var job = jt.job_map[fd.id];
-    if (job) {
+    if (job && !(job.type == "transfer" && job.finished)) {
       job.file_num = -1;
       job.total_size = fd.total_size;
       job.entries = fd.entries;
@@ -719,7 +750,7 @@ handler.updateFolderFiles = function(fd) {
 }
 
 handler.jobProgress = function(id, file_num, speed, finished_size) {
-  file_transfer.job_table.updateJobStatus(id, file_num, null, speed, finished_size);
+  file_transfer.job_table.updateJobStatus(id, file_num, null, false, speed, finished_size);
 }
 
 handler.jobDone = function(id, file_num = -1) {
@@ -728,7 +759,7 @@ handler.jobDone = function(id, file_num = -1) {
     refreshDir(job.is_remote);
     return;
   }
-  file_transfer.job_table.updateJobStatus(id, file_num);
+  file_transfer.job_table.updateJobStatus(id, file_num, null, true);
 }
 
 handler.jobError = function(id, err, file_num = -1) {
@@ -743,12 +774,16 @@ handler.jobError = function(id, err, file_num = -1) {
     return;
   }
   if (file_num < 0) {
-    handler.msgbox("custom-error", "Failed", err);
+    var current = file_transfer.job_table.job_map[id];
+    if (current && current.type == "transfer" && current.finished) return;
+    handler.msgbox("custom-error", "Failed", <div>{translate_text(err)}</div>);
   }
   file_transfer.job_table.updateJobStatus(id, file_num, err);
 }
 
 handler.clearAllJobs = function() {
+  deleting_single_file_jobs = {};
+  create_dir_jobs = {};
   file_transfer.job_table.clearAllJobs();
 }
 

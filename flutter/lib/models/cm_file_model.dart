@@ -72,36 +72,7 @@ class CmFileModel {
       jobTable.add(job);
       _addUnread(data.connId);
     }
-    job.id = data.id;
-    job.action =
-        data.isRemote ? CmFileAction.remoteToLocal : CmFileAction.localToRemote;
-    job.fileName = data.path;
-    job.totalSize = data.totalSize;
-    job.finishedSize = data.finishedSize;
-    if (job.finishedSize > data.totalSize) {
-      job.finishedSize = data.totalSize;
-    }
-
-    if (job.finishedSize > 0) {
-      if (job.finishedSize < job.totalSize) {
-        job.state = JobState.inProgress;
-      } else {
-        job.state = JobState.done;
-      }
-    }
-    if (data.done) {
-      job.state = JobState.done;
-    } else if (data.cancel || data.error == 'skipped') {
-      job.state = JobState.done;
-      job.err = 'skipped';
-    } else if (data.error.isNotEmpty) {
-      job.state = JobState.error;
-      job.err = data.error;
-    }
-    if (calcSpeed) {
-      job.speed = (data.transferred - job.lastTransferredSize) * 1.0;
-      job.lastTransferredSize = data.transferred;
-    }
+    job.updateTransfer(data, calcSpeed: calcSpeed);
     jobTable.refresh();
   }
 
@@ -232,6 +203,32 @@ class CmFileLog {
   var fileName = "";
   var err = "";
   int lastTransferredSize = 0;
+
+  void updateTransfer(TransferJobSerdeData data, {required bool calcSpeed}) {
+    if (state == JobState.done || state == JobState.error) return;
+    id = data.id;
+    action =
+        data.isRemote ? CmFileAction.remoteToLocal : CmFileAction.localToRemote;
+    fileName = data.path;
+    totalSize = data.totalSize;
+    finishedSize = data.finishedSize > totalSize ? totalSize : data.finishedSize;
+
+    if (data.done) {
+      state = JobState.done;
+    } else if (data.cancel || data.error == 'skipped') {
+      state = JobState.done;
+      err = 'skipped';
+    } else if (data.error.isNotEmpty) {
+      state = JobState.error;
+      err = data.error;
+    } else if (finishedSize > 0) {
+      state = JobState.inProgress;
+    }
+    if (calcSpeed) {
+      speed = (data.transferred - lastTransferredSize) * 1.0;
+      lastTransferredSize = data.transferred;
+    }
+  }
 
   String display() {
     if (state == JobState.done && err == "skipped") {
