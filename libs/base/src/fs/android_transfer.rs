@@ -1,11 +1,10 @@
 use super::{
     android, android_descriptor::DocumentDescriptor, file_transfer_send_confirm_request,
     DataSource, DataStream, DigestCheckResult, FileDigest, FileTransferBlock, FileTransferDigest,
-    FileTransferSendConfirmRequest, TransferJob, RESCAN,
+    FileTransferSendConfirmRequest, FinishCancel, TransferJob, RESCAN,
 };
 use hbb_common::{anyhow::anyhow, bail, compress::decompress, ResultType};
 use serde_json::{json, Value};
-use std::convert::TryInto;
 use tokio::{
     fs::File,
     io::{AsyncSeekExt, AsyncWriteExt},
@@ -37,6 +36,7 @@ struct PendingWrite {
     path: String,
     file_num: i32,
     written: u64,
+    eof: bool,
 }
 
 impl TransferJob {
@@ -52,6 +52,11 @@ impl TransferJob {
         if digest.id != self.id {
             bail!("Wrong id");
         }
+        let content_sha256 = super::parse_content_sha256(&digest.content_sha256).map_err(|err| {
+            // A malformed offer must not be retried as a legacy, digest-free upload.
+            self.document_transfer.error = Some(err.to_string());
+            err
+        })?;
         if self.document_transfer.pending.as_ref().is_some_and(|p| p.file_num == digest.file_num) {
             bail!("Unexpected digest for an active file");
         }
@@ -76,7 +81,7 @@ impl TransferJob {
         state.announced = Some((digest.file_num, FileDigest {
             size: digest.file_size,
             modified: digest.last_modified,
-            content_sha256: digest.content_sha256.as_ref().try_into().ok(),
+            content_sha256,
             ..Default::default()
         }));
         Ok(result)
@@ -234,6 +239,11 @@ impl TransferJob {
             .pending
             .as_mut()
             .ok_or(anyhow!("No open document"))?;
+        // The queue may wait for the next file or Done after EOF. Never
+        // append another block (even a second EOF) during that window.
+        if pending.eof {
+            bail!(RESCAN);
+        }
         let data = if block.compressed {
             std::borrow::Cow::Owned(decompress(&block.data))
         } else {
@@ -244,28 +254,44 @@ impl TransferJob {
             .ok_or_else(|| anyhow!(RESCAN))?;
         self.finished_size += data.len() as u64;
         self.transferred += block.data.len() as u64;
-        if block.data.is_empty() {
+        pending.eof = block.data.is_empty();
+        if pending.eof && !self.background_finish {
             self.finish_document().await?;
         }
         Ok(())
     }
 
-    pub async fn finish_document(&mut self) -> ResultType<()> {
-        if let Some(error) = &self.document_transfer.error {
-            bail!("{}", error);
-        }
+    pub(super) fn pending_document_number(&self) -> Option<i32> {
+        self.document_transfer.pending.as_ref().map(|p| p.file_num)
+    }
+
+    pub(super) fn take_document_finish(
+        &mut self,
+        cancel: FinishCancel,
+    ) -> impl std::future::Future<Output = ResultType<()>> + Send + 'static {
         let state = &mut self.document_transfer;
-        let Some(pending) = state.pending.as_mut() else {
-            return Ok(());
-        };
-        // Keep the token on the job while hashing so a cancelled verification
-        // can still close and discard the exact temporary document.
-        let expected = state.announced.as_ref()
-            .and_then(|(number, digest)| (*number == pending.file_num).then_some(digest));
-        let checked = verify_write(pending, expected, self.enable_overwrite_detection).await;
-        state.announced = None;
-        let pending = state.pending.take().ok_or_else(|| anyhow!("No open document"))?;
-        let result = finish_write(pending, checked).await;
+        // A digest may already be present before the first block opens its
+        // document. Only take it when transferring ownership of an open writer.
+        let pending = state.pending.take().map(|writer| (writer, state.announced.take()));
+        let error = state.error.clone();
+        let require_digest = self.enable_overwrite_detection;
+        async move {
+            let prior = error.map_or(Ok(()), |message| Err(anyhow!(message)));
+            let Some((mut pending, expected)) = pending else {
+                return prior;
+            };
+            let checked = match prior {
+                Ok(()) => verify_write(&mut pending, expected, require_digest, &cancel).await,
+                Err(err) => Err(err),
+            };
+            // Never abort the worker. Errors and cancellations still own a
+            // provider token that must be closed and discarded exactly once.
+            finish_write(pending, checked, cancel).await
+        }
+    }
+
+    pub async fn finish_document(&mut self) -> ResultType<()> {
+        let result = self.take_document_finish(FinishCancel::default()).await;
         if let Err(error) = &result {
             self.document_transfer.error = Some(error.to_string());
         }
@@ -286,9 +312,9 @@ impl TransferJob {
             token,
             ..
         } = pending;
-        drop(file);
+        drop(file.into_std().await);
         let result = descriptor.close("Document transfer canceled").await;
-        discard_write(path, token, result).await
+        spawn_blocking(move || discard_write(path, token, result)).await?
     }
 
     pub(super) async fn seek_document(&mut self, offset: u64) -> ResultType<()> {
@@ -336,6 +362,7 @@ async fn begin_write(path: String, file_num: i32, overwrite: bool) -> ResultType
             path,
             file_num,
             written: 0,
+            eof: false,
         })
     })
     .await?
@@ -343,27 +370,40 @@ async fn begin_write(path: String, file_num: i32, overwrite: bool) -> ResultType
 
 async fn verify_write(
     pending: &mut PendingWrite,
-    expected: Option<&FileDigest>,
+    expected: Option<(i32, FileDigest)>,
     require_digest: bool,
+    cancel: &FinishCancel,
 ) -> ResultType<()> {
+    cancel.check()?;
     pending.file.flush().await?;
-    if (require_digest && expected.is_none()) || expected.is_some_and(|digest| pending.written != digest.size) {
-        bail!(RESCAN);
-    }
+    let hash = match expected {
+        Some((number, digest)) if number == pending.file_num && digest.size == pending.written => {
+            digest.content_sha256
+        }
+        None if !require_digest => None,
+        _ => bail!(RESCAN),
+    };
+    cancel.check()?;
     pending.file.sync_all().await?;
-    if let Some(hash) = expected.and_then(|digest| digest.content_sha256) {
+    cancel.check()?;
+    if let Some(hash) = hash {
         // DocumentTree.begin opens the staging descriptor in rw mode. Hash
         // its actual contents before closing the provider's error channel.
-        let actual = super::upload::hash_file(&mut pending.file, pending.written)
-            .await.map_err(|_| anyhow!(RESCAN))?;
+        let actual = super::upload::hash_file_cancellable(
+            &mut pending.file, pending.written, cancel.flag(),
+        ).await.map_err(|_| anyhow!(RESCAN))?;
         if actual != hash {
             bail!(RESCAN);
         }
     }
-    Ok(())
+    cancel.check()
 }
 
-async fn finish_write(pending: PendingWrite, checked: ResultType<()>) -> ResultType<()> {
+async fn finish_write(
+    pending: PendingWrite,
+    checked: ResultType<()>,
+    cancel: FinishCancel,
+) -> ResultType<()> {
     let PendingWrite {
         file,
         descriptor,
@@ -371,7 +411,9 @@ async fn finish_write(pending: PendingWrite, checked: ResultType<()>) -> ResultT
         token,
         ..
     } = pending;
-    drop(file);
+    // Even an early cancellation can have a queued Tokio write. Release
+    // the duplicate fd before closing Java's retained descriptor.
+    drop(file.into_std().await);
     let message = checked
         .as_ref()
         .err()
@@ -387,29 +429,23 @@ async fn finish_write(pending: PendingWrite, checked: ResultType<()>) -> ResultT
         (Err(error), _) | (_, Err(error)) => Err(error),
         _ => Ok(()),
     };
-    if result.is_err() {
-        return discard_write(path, token, result).await;
-    }
     spawn_blocking(move || {
+        // Cancellation can still win while close or this worker is queued.
+        // Once finish starts, the provider owns rollback of a failed publish.
+        if let Err(error) = result.and_then(|_| cancel.commit()) {
+            return discard_write(path, token, Err(error));
+        }
         android::request(json!({
             "op": "finish", "path": path, "token": token
-        }))
+        })).map(|_| ())
     })
-    .await??;
-    Ok(())
+    .await?
 }
 
-async fn discard_write(path: String, token: Value, result: ResultType<()>) -> ResultType<()> {
-    let cleanup: ResultType<()> = async {
-        spawn_blocking(move || {
-            android::request(json!({
-                "op": "discard", "path": path, "token": token
-            }))
-        })
-        .await??;
-        Ok(())
-    }
-    .await;
+fn discard_write(path: String, token: Value, result: ResultType<()>) -> ResultType<()> {
+    let cleanup = android::request(json!({
+        "op": "discard", "path": path, "token": token
+    })).map(|_| ());
     match (result, cleanup) {
         (Err(error), Err(cleanup)) => {
             bail!("{}; temporary document cleanup failed: {}", error, cleanup)

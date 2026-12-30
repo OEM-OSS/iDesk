@@ -517,6 +517,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
 
         // for tmp use, without real conn id
         let mut write_jobs: Vec<fs::TransferJob> = Vec::new();
+        let mut queue = fs::FinishQueue::<ipc::FS>::default();
         // File timer for processing read_jobs
         let mut file_timer =
             crate::idesk_interval(time::interval_at(Instant::now() + SEC30, SEC30));
@@ -570,6 +571,14 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
         self.running = false;
         loop {
             tokio::select! {
+                completed = queue.next() => {
+                    dispatch_fs(
+                        &mut queue, CmFsEvent::Finished(completed), &mut write_jobs,
+                        &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id,
+                    ).await;
+                    let log = fs::serialize_transfer_jobs(&write_jobs);
+                    self.cm.ui_handler.file_transfer_log("transfer", &log);
+                }
                 res = self.stream.next() => {
                     match res {
                         Err(err) => {
@@ -629,15 +638,16 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                                         }
                                     }
                                 }
-                                Data::FS(mut fs) => {
-                                    if let ipc::FS::WriteBlock { id, file_num, data: _, compressed } = fs {
-                                        if let Ok(bytes) = self.stream.next_raw().await {
-                                            fs = ipc::FS::WriteBlock{id, file_num, data:bytes.into(), compressed};
-                                            handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
-                                        }
-                                    } else {
-                                        handle_fs(fs, &mut write_jobs, &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id).await;
+                                Data::FS(mut msg) => {
+                                    // Consume the paired payload before queueing its header.
+                                    if let ipc::FS::WriteBlock { data, .. } = &mut msg {
+                                        let Ok(bytes) = self.stream.next_raw().await else { break };
+                                        *data = bytes.into();
                                     }
+                                    dispatch_fs(
+                                        &mut queue, CmFsEvent::Incoming(msg), &mut write_jobs,
+                                        &mut self.read_jobs, &self.tx, Some(&tx_log), self.conn_id,
+                                    ).await;
                                     // Activate fast timer immediately when read jobs exist.
                                     // This ensures new jobs start processing without waiting for the slow 30s timer.
                                     // Deactivation (back to 30s) happens in tick handler when jobs are exhausted.
@@ -827,6 +837,7 @@ impl<T: InvokeUiCM> IpcTaskRunner<T> {
                 }
             }
         }
+        queue.shutdown().await;
     }
 
     async fn ipc_task(stream: Connection, cm: ConnectionManager<T>) {
@@ -906,8 +917,21 @@ pub async fn start_listen<T: InvokeUiCM>(
 ) {
     let mut current_id = 0;
     let mut write_jobs: Vec<fs::TransferJob> = Vec::new();
+    let mut queue = fs::FinishQueue::<ipc::FS>::default();
     loop {
-        match rx.recv().await {
+        // Android reads files directly in Connection, never through the CM.
+        let mut read_jobs_placeholder = Vec::new();
+        let data = tokio::select! {
+            data = rx.recv() => data,
+            completed = queue.next() => {
+                dispatch_fs(
+                    &mut queue, CmFsEvent::Finished(completed), &mut write_jobs,
+                    &mut read_jobs_placeholder, &tx, None, current_id,
+                ).await;
+                continue;
+            }
+        };
+        match data {
             Some(Data::Login {
                 id,
                 is_file_transfer,
@@ -955,11 +979,10 @@ pub async fn start_listen<T: InvokeUiCM>(
             Some(Data::ChatMessage { text }) => {
                 cm.new_message(current_id, text);
             }
-            Some(Data::FS(fs)) => {
-                // Android doesn't need CM-side file reading (no need_validate_file_read_access)
-                let mut read_jobs_placeholder: Vec<fs::TransferJob> = Vec::new();
-                handle_fs(
-                    fs,
+            Some(Data::FS(msg)) => {
+                dispatch_fs(
+                    &mut queue,
+                    CmFsEvent::Incoming(msg),
                     &mut write_jobs,
                     &mut read_jobs_placeholder,
                     &tx,
@@ -968,7 +991,7 @@ pub async fn start_listen<T: InvokeUiCM>(
                 )
                 .await;
             }
-            Some(Data::Close) => {
+            Some(Data::Close | Data::Disconnected) => {
                 break;
             }
             Some(Data::StartVoiceCall) => {
@@ -986,6 +1009,7 @@ pub async fn start_listen<T: InvokeUiCM>(
             _ => {}
         }
     }
+    queue.shutdown().await;
     cm.remove_connection(current_id, true);
     for job in &mut write_jobs {
         if let Err(error) = job.cancel_document().await {
@@ -1039,13 +1063,86 @@ async fn fail_cm_write(
     let mut job = job;
     #[cfg(target_os = "android")]
     if let Err(err) = job.cancel_document().await {
-        log::warn!("Failed to clean up document transfer {}: {}", id, err);
+        const CLEANUP_ERROR_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+        hbb_common::throttled_log!(
+            CLEANUP_ERROR_LOG_INTERVAL,
+            warn,
+            "Failed to clean up document transfer {}: {}",
+            id,
+            err
+        );
     }
     drop(job);
     finish_cm_write(tx, conn_id, id, Some(fs::new_error(id, error, file_num)));
 }
 
-#[cfg(not(any(target_os = "ios")))]
+#[cfg(not(target_os = "ios"))]
+enum CmFsEvent {
+    Incoming(ipc::FS),
+    Finished((i32, i32, ResultType<ipc::FS>)),
+}
+
+#[cfg(not(target_os = "ios"))]
+fn write_boundary(msg: &ipc::FS) -> Option<(i32, fs::FinishBoundary)> {
+    use base::fs::FinishBoundary as Boundary;
+    use crate::ipc::FS;
+
+    match msg {
+        FS::WriteBlock { id, file_num, .. } => Some((*id, Boundary::Block(*file_num))),
+        FS::CheckDigest { id, file_num, .. } => Some((*id, Boundary::Digest(*file_num))),
+        FS::WriteDone { id, .. } => Some((*id, Boundary::Done)),
+        FS::CancelWrite { id } => Some((*id, Boundary::Cancel)),
+        FS::WriteError { id, .. } => Some((*id, Boundary::Interrupt)),
+        FS::SendConfirm(bytes) => FileTransferSendConfirmRequest::parse_from_bytes(bytes)
+            .ok()
+            .map(|request| (request.id, Boundary::Ordered)),
+        _ => None,
+    }
+}
+
+// Both CM transports leave the job in write_jobs while the worker owns its
+// open file. Replay checks for a new boundary without rejoining the input FIFO.
+#[cfg(not(target_os = "ios"))]
+async fn dispatch_fs(
+    queue: &mut fs::FinishQueue<ipc::FS>,
+    event: CmFsEvent,
+    write_jobs: &mut Vec<fs::TransferJob>,
+    read_jobs: &mut Vec<fs::TransferJob>,
+    tx: &UnboundedSender<Data>,
+    tx_log: Option<&UnboundedSender<String>>,
+    conn_id: i32,
+) {
+    let (msg, replay) = match event {
+        CmFsEvent::Incoming(msg) => (msg, false),
+        CmFsEvent::Finished((_, _, Ok(msg))) => (msg, true),
+        CmFsEvent::Finished((id, file_num, Err(err))) => {
+            queue.forget(id);
+            fail_cm_write(write_jobs, id, file_num, err.to_string(), tx, tx_log, conn_id).await;
+            return;
+        }
+    };
+    let Some((id, boundary)) = write_boundary(&msg) else {
+        handle_fs(msg, write_jobs, read_jobs, tx, tx_log, conn_id).await;
+        return;
+    };
+    let Some(job) = fs::get_job(id, write_jobs) else {
+        queue.forget(id);
+        return;
+    };
+    let ready = if replay {
+        queue.resume(job, boundary, msg)
+    } else {
+        queue.submit(job, boundary, msg)
+    };
+    if let Some(msg) = ready {
+        handle_fs(msg, write_jobs, read_jobs, tx, tx_log, conn_id).await;
+        if fs::get_job_immutable(id, write_jobs).is_none() {
+            queue.forget(id);
+        }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
 async fn handle_fs(
     fs: ipc::FS,
     write_jobs: &mut Vec<fs::TransferJob>,
@@ -1192,46 +1289,25 @@ async fn handle_fs(
                 #[cfg(not(target_os = "android"))]
                 let reply = None;
                 job.remove_download_file();
-                finish_cm_write(tx, current_conn_id, id, reply);
                 if let Some(tx) = tx_log {
                     if let Err(e) = tx.send(serialize_transfer_job(&job, false, true, "")) {
                         log::error!("error sending transfer job log via IPC: {}", e);
                     }
                 }
+                drop(job);
+                finish_cm_write(tx, current_conn_id, id, reply);
             }
         }
         ipc::FS::WriteDone { id, file_num } => {
-            if let Some(mut job) = fs::remove_job(id, write_jobs) {
-                if let Err(error) = job.finish_upload_file().await {
-                    if let Some(log) = tx_log {
-                        let _ = log.send(serialize_transfer_job(&job, false, false, &error.to_string()));
-                    }
-                    finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, error, file_num)));
-                    return;
-                }
-                finish_cm_write(tx, current_conn_id, id, Some(fs::new_done(id, file_num)));
+            // FinishQueue delivers Done only after the last publication succeeds.
+            if let Some(job) = fs::remove_job(id, write_jobs) {
                 tx_log.map(|tx| tx.send(serialize_transfer_job(&job, true, false, "")));
+                drop(job);
+                finish_cm_write(tx, current_conn_id, id, Some(fs::new_done(id, file_num)));
             }
         }
         ipc::FS::WriteError { id, file_num, err } => {
-            if let Some(job) = fs::remove_job(id, write_jobs) {
-                #[cfg(target_os = "android")]
-                let mut job = job;
-                #[cfg(target_os = "android")]
-                if let Err(error) = job.cancel_document().await {
-                    const CLEANUP_ERROR_LOG_INTERVAL: std::time::Duration =
-                        std::time::Duration::from_secs(60);
-                    hbb_common::throttled_log!(
-                        CLEANUP_ERROR_LOG_INTERVAL,
-                        warn,
-                        "Failed to clean up document transfer {}: {}",
-                        id,
-                        error
-                    );
-                }
-                tx_log.map(|tx| tx.send(serialize_transfer_job(&job, false, false, &err)));
-                finish_cm_write(tx, current_conn_id, id, Some(fs::new_error(id, err, file_num)));
-            }
+            fail_cm_write(write_jobs, id, file_num, err, tx, tx_log, current_conn_id).await;
         }
         ipc::FS::WriteBlock {
             id,
@@ -1875,6 +1951,40 @@ mod tests {
     use hbb_common::tokio::{runtime::Runtime, sync::mpsc::unbounded_channel};
     use std::fs;
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn drain_finishes(
+        queue: &mut base::fs::FinishQueue<ipc::FS>,
+        writes: &mut Vec<base::fs::TransferJob>,
+        tx: &UnboundedSender<Data>,
+        tx_log: Option<&UnboundedSender<String>>,
+        conn_id: i32,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while writes.iter().any(|job| queue.is_pending(job.id())) {
+                let event = CmFsEvent::Finished(queue.next().await);
+                dispatch_fs(queue, event, writes, &mut Vec::new(), tx, tx_log, conn_id).await;
+            }
+        }).await.expect("timed out waiting for CM publication");
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    async fn write_batch(
+        messages: impl IntoIterator<Item = ipc::FS>,
+        writes: &mut Vec<base::fs::TransferJob>,
+        tx: &UnboundedSender<Data>,
+        tx_log: Option<&UnboundedSender<String>>,
+        conn_id: i32,
+    ) {
+        let mut queue = base::fs::FinishQueue::default();
+        for msg in messages {
+            dispatch_fs(
+                &mut queue, CmFsEvent::Incoming(msg), writes, &mut Vec::new(), tx, tx_log, conn_id,
+            ).await;
+        }
+        drain_finishes(&mut queue, writes, tx, tx_log, conn_id).await;
+        queue.shutdown().await;
+    }
+
     #[test]
     fn cliprdr_requires_authorization_context_and_both_permissions_even_on_first_packet() {
         for grants in 0..32 {
@@ -2057,6 +2167,54 @@ mod tests {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[tokio::test]
+    async fn cm_read_tick_reports_an_unverified_skip_even_after_the_next_file_succeeds() {
+        use base::fs::{DataSource, JobType, TransferJob};
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!("idesk_cm_skip_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("a.zip"), b"abc").unwrap();
+        fs::write(dir.join("b.zip"), b"def").unwrap();
+        let mut reads = vec![TransferJob::new_read(
+            3, JobType::Generic, String::new(), DataSource::FilePath(dir.clone()), 0, true, false, true,
+        ).unwrap().track_upload()];
+        let (tx, mut rx) = unbounded_channel();
+        let mut sent_second = false;
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                assert!(!reads.is_empty(), "job removed without a terminal event");
+                let log = handle_read_jobs_tick(&mut reads, &tx, 7).await;
+                match rx.try_recv() {
+                    Ok(Data::FileDigestFromCM { id: 3, file_num, .. }) => {
+                        use file_transfer_send_confirm_request::Union;
+                        let response = FileTransferSendConfirmRequest {
+                            id: 3, file_num,
+                            union: Some(if file_num == 0 { Union::Skip(true) } else { Union::OffsetBlk(0) }),
+                            ..Default::default()
+                        };
+                        assert!(reads[0].confirm_upload_response(&response).await);
+                    }
+                    Ok(Data::FileBlockFromCM { id: 3, file_num: 1, data, .. }) => {
+                        sent_second |= !data.is_empty();
+                    }
+                    Ok(Data::FileReadError { id: 3, conn_id: 7, err, .. }) => {
+                        assert!(sent_second && err.contains("rescan"));
+                        let row: serde_json::Value = serde_json::from_str(&log.unwrap()).unwrap();
+                        assert_eq!(row["done"], false);
+                        assert!(reads.is_empty());
+                        break;
+                    }
+                    Ok(_) => panic!("unexpected CM transfer event"),
+                    Err(_) => tokio::time::sleep(Duration::from_millis(1)).await,
+                }
+            }
+        }).await.unwrap();
+        assert!(sent_second && rx.try_recv().is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
     async fn cm_checks_the_advertised_upload_hash_before_publishing_and_accepts_legacy_files() {
         use hbb_common::sha2::{Digest, Sha256};
 
@@ -2065,10 +2223,10 @@ mod tests {
             let dest = std::env::temp_dir().join(format!("idesk_cm_hash_{}", uuid::Uuid::new_v4()));
             fs::create_dir_all(&dest).unwrap();
             let (tx, mut rx) = unbounded_channel();
-            let (mut writes, mut reads) = (Vec::new(), Vec::new());
+            let mut writes = Vec::new();
             let modified = 1_700_000_000;
             let done = ipc::FS::WriteDone { id: 1, file_num: 0 };
-            for request in [
+            write_batch([
                 ipc::FS::NewWrite {
                     path: dest.to_string_lossy().into_owned(), id: 1, file_num: 0,
                     files: vec![("target.bin".into(), modified)], overwrite_detection: true,
@@ -2083,9 +2241,7 @@ mod tests {
                 },
                 done.clone(),
                 done,
-            ] {
-                handle_fs(request, &mut writes, &mut reads, &tx, None, 7).await;
-            }
+            ], &mut writes, &tx, None, 7).await;
             let Ok(Data::RawMessage(confirm)) = rx.try_recv() else {
                 panic!("expected offset zero confirmation");
             };
@@ -2112,6 +2268,149 @@ mod tests {
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     #[tokio::test]
+    async fn cm_defers_the_next_digest_and_discards_queued_writes_on_failure() {
+        use hbb_common::sha2::{Digest, Sha256};
+
+        for valid in [true, false] {
+            let dest = std::env::temp_dir().join(format!("idesk_cm_order_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dest).unwrap();
+            let (tx, mut rx) = unbounded_channel();
+            let mut writes = Vec::new();
+            let mut queue = base::fs::FinishQueue::default();
+            let modified = 1_700_000_000;
+            let digest = |file_num, bytes: &[u8]| ipc::FS::CheckDigest {
+                id: 41, file_num, file_size: 3, last_modified: modified, is_upload: true,
+                is_resume: false, content_sha256: Sha256::digest(bytes).to_vec().into(),
+            };
+            let block = |file_num, bytes: &[u8]| ipc::FS::WriteBlock {
+                id: 41, file_num, data: bytes.to_vec().into(), compressed: false,
+            };
+            let confirm = FileTransferSendConfirmRequest {
+                id: 41, file_num: 1,
+                union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(0)),
+                ..Default::default()
+            };
+            let done = ipc::FS::WriteDone { id: 41, file_num: 1 };
+            for msg in [
+                ipc::FS::NewWrite {
+                    path: dest.to_string_lossy().into_owned(), id: 41, file_num: 0,
+                    files: vec![("a".into(), modified), ("b".into(), modified)],
+                    overwrite_detection: true, total_size: 6, conn_id: 7,
+                },
+                digest(0, if valid { b"abc" } else { b"bad" }),
+                block(0, b"abc"),
+                digest(1, b"def"),
+                ipc::FS::SendConfirm(confirm.write_to_bytes().unwrap()),
+                block(1, b"def"),
+                done.clone(),
+                done,
+            ] {
+                dispatch_fs(
+                    &mut queue, CmFsEvent::Incoming(msg), &mut writes, &mut Vec::new(), &tx, None, 7,
+                ).await;
+            }
+            assert!(queue.is_pending(41));
+            assert_eq!(writes.len(), 1);
+            let Ok(Data::RawMessage(bytes)) = rx.try_recv() else { panic!("first digest") };
+            assert_eq!(Message::parse_from_bytes(&bytes).unwrap().file_action().send_confirm().file_num, 0);
+            assert!(rx.try_recv().is_err());
+
+            drain_finishes(&mut queue, &mut writes, &tx, None, 7).await;
+            if valid {
+                let Ok(Data::RawMessage(bytes)) = rx.try_recv() else { panic!("second digest") };
+                assert_eq!(Message::parse_from_bytes(&bytes).unwrap().file_action().send_confirm().file_num, 1);
+            }
+            let Ok(Data::WriteJobFinished { conn_id: 7, id: 41, reply: Some(bytes) }) = rx.try_recv() else {
+                panic!("expected exactly one terminal result");
+            };
+            let reply = Message::parse_from_bytes(&bytes).unwrap();
+            if valid {
+                assert!(reply.file_response().has_done());
+                assert_eq!(fs::read(dest.join("a")).unwrap().as_slice(), b"abc");
+                assert_eq!(fs::read(dest.join("b")).unwrap().as_slice(), b"def");
+            } else {
+                assert_eq!(reply.file_response().error().file_num, 0);
+                assert!(reply.file_response().error().error.contains("rescan"));
+                assert!(!dest.join("a").exists() && !dest.join("b").exists());
+            }
+            assert!(!queue.is_pending(41));
+            assert!(writes.is_empty() && rx.try_recv().is_err());
+            queue.shutdown().await;
+            fs::remove_dir_all(dest).unwrap();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test(flavor = "current_thread")]
+    async fn cm_keeps_the_id_until_cancellation_and_preserves_only_interrupted_partials() {
+        for terminal in [
+            Some(ipc::FS::CancelWrite { id: 42 }),
+            Some(ipc::FS::WriteError { id: 42, file_num: 0, err: "source failed".into() }),
+            None,
+        ] {
+            let dest = std::env::temp_dir().join(format!("idesk_cm_stop_{}", uuid::Uuid::new_v4()));
+            fs::create_dir_all(&dest).unwrap();
+            let (tx, mut rx) = unbounded_channel();
+            let mut writes = Vec::new();
+            let mut queue = base::fs::FinishQueue::default();
+            let start = ipc::FS::NewWrite {
+                path: dest.to_string_lossy().into_owned(), id: 42, file_num: 0,
+                files: vec![("file".into(), 1_700_000_000)], overwrite_detection: false,
+                total_size: 3, conn_id: 7,
+            };
+            // The single-thread runtime cannot start the finish worker until we yield.
+            for msg in [
+                start.clone(),
+                ipc::FS::WriteBlock {
+                    id: 42, file_num: 0, data: b"abc".to_vec().into(), compressed: false,
+                },
+                ipc::FS::WriteDone { id: 42, file_num: 0 },
+                start.clone(),
+            ] {
+                dispatch_fs(
+                    &mut queue, CmFsEvent::Incoming(msg), &mut writes, &mut Vec::new(), &tx, None, 7,
+                ).await;
+            }
+            let Ok(Data::RawMessage(duplicate)) = rx.try_recv() else { panic!("duplicate ID") };
+            let duplicate = Message::parse_from_bytes(&duplicate).unwrap();
+            assert_eq!(duplicate.file_response().error().error, "Duplicate transfer ID");
+            assert!(queue.is_pending(42) && writes.len() == 1 && rx.try_recv().is_err());
+            let interrupted = terminal.is_none();
+            if let Some(msg) = terminal {
+                let cancelled = matches!(msg, ipc::FS::CancelWrite { .. });
+                dispatch_fs(
+                    &mut queue, CmFsEvent::Incoming(msg), &mut writes, &mut Vec::new(), &tx, None, 7,
+                ).await;
+                assert!(queue.is_pending(42) && writes.len() == 1 && rx.try_recv().is_err());
+                drain_finishes(&mut queue, &mut writes, &tx, None, 7).await;
+                assert!(writes.is_empty() && !queue.is_pending(42));
+                let Ok(Data::WriteJobFinished { id: 42, conn_id: 7, reply }) = rx.try_recv() else {
+                    panic!("missing terminal result");
+                };
+                if cancelled {
+                    assert!(reply.is_none());
+                } else {
+                    let error = Message::parse_from_bytes(&reply.unwrap()).unwrap();
+                    assert_eq!(error.file_response().error().error, "source failed");
+                }
+                // The old Done must not affect a new transfer with the same ID.
+                dispatch_fs(
+                    &mut queue, CmFsEvent::Incoming(start), &mut writes, &mut Vec::new(), &tx, None, 7,
+                ).await;
+                assert_eq!(writes.len(), 1);
+            }
+            queue.shutdown().await;
+            drop(writes);
+            assert!(!queue.is_pending(42) && rx.try_recv().is_err());
+            assert!(!dest.join("file").exists());
+            assert_eq!(dest.join("file.download").exists(), interrupted);
+            assert_eq!(dest.join("file.digest").exists(), interrupted);
+            fs::remove_dir_all(dest).unwrap();
+        }
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
     async fn cm_upload_returns_the_matched_digest_and_honors_its_resume_confirmation() {
         use hbb_common::sha2::{Digest, Sha256};
         let dest = std::env::temp_dir().join(format!("idesk_cm_resume_{}", uuid::Uuid::new_v4()));
@@ -2131,15 +2430,11 @@ mod tests {
             id, file_num: 0, data: data.to_vec().into(), compressed: false,
         };
         let (tx, mut rx) = unbounded_channel();
-        let (mut writes, mut reads) = (Vec::new(), Vec::new());
-        for msg in [start(1), digest(1, false), block(1, b"abc")] {
-            handle_fs(msg, &mut writes, &mut reads, &tx, None, 9).await;
-        }
+        let mut writes = Vec::new();
+        write_batch([start(1), digest(1, false), block(1, b"abc")], &mut writes, &tx, None, 9).await;
         assert!(matches!(rx.try_recv(), Ok(Data::RawMessage(_))));
         writes.clear(); // Disconnection retains the ordinary partial file.
-        for msg in [start(2), digest(2, true)] {
-            handle_fs(msg, &mut writes, &mut reads, &tx, None, 9).await;
-        }
+        write_batch([start(2), digest(2, true)], &mut writes, &tx, None, 9).await;
         let Ok(Data::RawMessage(offer)) = rx.try_recv() else {
             panic!("expected a resume offer");
         };
@@ -2153,13 +2448,11 @@ mod tests {
             union: Some(file_transfer_send_confirm_request::Union::OffsetBlk(3)),
             ..Default::default()
         };
-        for msg in [
+        write_batch([
             ipc::FS::SendConfirm(confirm.write_to_bytes().unwrap()),
             block(2, b"def"),
             ipc::FS::WriteDone { id: 2, file_num: 0 },
-        ] {
-            handle_fs(msg, &mut writes, &mut reads, &tx, None, 9).await;
-        }
+        ], &mut writes, &tx, None, 9).await;
         let Ok(Data::WriteJobFinished { id: 2, conn_id: 9, reply: Some(bytes) }) = rx.try_recv() else {
             panic!("expected resume completion");
         };
@@ -2271,7 +2564,7 @@ mod tests {
         fs::create_dir_all(dest.join("a").join("keep")).unwrap();
         let (tx, mut rx) = unbounded_channel();
         let (tx_log, mut rx_log) = unbounded_channel();
-        let (mut write_jobs, mut read_jobs) = (Vec::new(), Vec::new());
+        let mut write_jobs = Vec::new();
         let mut messages = vec![
             ipc::FS::NewWrite {
                 path: dest.to_string_lossy().into_owned(),
@@ -2298,9 +2591,7 @@ mod tests {
             });
         }
         messages.push(ipc::FS::WriteDone { id: 1, file_num: next_file as i32 });
-        for msg in messages {
-            handle_fs(msg, &mut write_jobs, &mut read_jobs, &tx, Some(&tx_log), 0).await;
-        }
+        write_batch(messages, &mut write_jobs, &tx, Some(&tx_log), 0).await;
         let _ = fs::remove_dir_all(&dest);
 
         let Ok(Data::WriteJobFinished { conn_id: 0, id: 1, reply: Some(bytes) }) = rx.try_recv() else {

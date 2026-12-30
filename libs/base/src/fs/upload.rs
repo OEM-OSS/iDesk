@@ -37,36 +37,49 @@ impl<T> Drop for Check<T> {
     }
 }
 
-fn start_hash(mut file: std::fs::File, size: u64) -> Check<[u8; 32]> {
+pub(super) fn hash_reader(
+    mut file: std::fs::File, size: u64, stop: &AtomicBool,
+) -> ResultType<[u8; 32]> {
+    let before = file.metadata()?;
+    if !before.is_file() || before.len() != size || stop.load(Ordering::Acquire) {
+        bail!(RESCAN);
+    }
+    let modified = before.modified()?;
+    file.rewind()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0; 256 * 1024];
+    let mut remaining = size;
+    while remaining != 0 {
+        if stop.load(Ordering::Acquire) {
+            bail!(RESCAN);
+        }
+        let count = remaining.min(buf.len() as u64) as usize;
+        file.read_exact(&mut buf[..count])?;
+        hasher.update(&buf[..count]);
+        remaining -= count as u64;
+    }
+    file.rewind()?;
+    let after = file.metadata()?;
+    if stop.load(Ordering::Acquire) || after.len() != size || after.modified()? != modified {
+        bail!(RESCAN);
+    }
+    Ok(hasher.finalize().into())
+}
+
+fn start_hash(file: std::fs::File, size: u64) -> Check<[u8; 32]> {
     let cancelled = Arc::new(AtomicBool::new(false));
     let stop = cancelled.clone();
-    let task = tokio::task::spawn_blocking(move || {
-        let before = file.metadata()?;
-        if !before.is_file() || before.len() != size || stop.load(Ordering::Acquire) {
-            bail!(RESCAN);
-        }
-        let modified = before.modified()?;
-        file.rewind()?;
-        let mut hasher = Sha256::new();
-        let mut buf = vec![0; 256 * 1024];
-        let mut remaining = size;
-        while remaining != 0 {
-            if stop.load(Ordering::Acquire) {
-                bail!(RESCAN);
-            }
-            let count = remaining.min(buf.len() as u64) as usize;
-            file.read_exact(&mut buf[..count])?;
-            hasher.update(&buf[..count]);
-            remaining -= count as u64;
-        }
-        file.rewind()?;
-        let after = file.metadata()?;
-        if stop.load(Ordering::Acquire) || after.len() != size || after.modified()? != modified {
-            bail!(RESCAN);
-        }
-        Ok(hasher.finalize().into())
-    });
+    let task = tokio::task::spawn_blocking(move || hash_reader(file, size, &stop));
     Check { task, cancelled }
+}
+
+#[cfg(any(target_os = "android", all(test, unix)))]
+pub(super) async fn hash_file_cancellable(
+    file: &mut File, size: u64, stop: Arc<AtomicBool>,
+) -> ResultType<[u8; 32]> {
+    let reader = file.try_clone().await?.into_std().await;
+    tokio::task::spawn_blocking(move || hash_reader(reader, size, &stop))
+        .await.map_err(|_| anyhow!(RESCAN))?
 }
 
 pub(super) async fn hash_std(file: std::fs::File, size: u64) -> ResultType<[u8; 32]> {
@@ -88,7 +101,7 @@ impl TransferJob {
     }
 
     pub fn can_resume_upload(&self, number: i32) -> bool {
-        self.is_resume && self.resume_verified && self.upload_cursor.is_some()
+        self.enable_overwrite_detection && self.is_resume && self.resume_verified && self.upload_cursor.is_some()
             && self.file_num == number && !self.file_confirmed()
             && self.upload_hashes.get(&number).is_some_and(|hash| Some(*hash) == self.current_source_hash())
             && self.files.get(number as usize).is_some_and(|entry| {

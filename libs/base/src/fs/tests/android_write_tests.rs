@@ -132,7 +132,7 @@ pub(super) async fn verify_staged_contents_before_publishing(path: &str, output:
 
     let staging = output.with_extension("staging");
     for download in [false, true] {
-        for case in ["verified", "legacy", "short-hash", "wrong-hash", "tampered", "write-only", "offset", "cancel"] {
+        for case in ["verified", "legacy", "wrong-hash", "tampered", "write-only", "offset", "cancel"] {
             std::fs::write(output, b"original").unwrap();
             let mut job = document_receiver(&format!("{path}/verified/{case}"), download);
             job.is_resume = true;
@@ -140,7 +140,6 @@ pub(super) async fn verify_staged_contents_before_publishing(path: &str, output:
             offer.is_resume = true;
             offer.content_sha256 = match case {
                 "legacy" => Vec::new(),
-                "short-hash" => vec![7; 31],
                 "wrong-hash" => Sha256::digest(b"abcd!").to_vec(),
                 _ => Sha256::digest(b"abcd").to_vec(),
             }.into();
@@ -174,7 +173,7 @@ pub(super) async fn verify_staged_contents_before_publishing(path: &str, output:
                     } else {
                         job.finish_upload_file().await
                     };
-                    if matches!(case, "verified" | "legacy" | "short-hash") {
+                    if matches!(case, "verified" | "legacy") {
                         result.unwrap();
                     } else {
                         assert_eq!(result.unwrap_err().to_string(), RESCAN, "{case}");
@@ -182,7 +181,7 @@ pub(super) async fn verify_staged_contents_before_publishing(path: &str, output:
                     }
                 }
             }
-            let expected: &[u8] = if matches!(case, "verified" | "legacy" | "short-hash") {
+            let expected: &[u8] = if matches!(case, "verified" | "legacy") {
                 b"abcd"
             } else {
                 b"original"
@@ -190,6 +189,149 @@ pub(super) async fn verify_staged_contents_before_publishing(path: &str, output:
             assert_eq!(std::fs::read(output).unwrap(), expected, "{case}");
             assert!(!staging.exists(), "{case}");
         }
+    }
+}
+
+pub(super) async fn reject_malformed_document_hashes(path: &str, output: &Path) {
+    for (download, detection) in [(true, true), (false, true), (false, false)] {
+        for len in [1, 31, 33] {
+            std::fs::write(output, b"original").unwrap();
+            let mut job = document_receiver(&format!("{path}/verified/invalid"), download);
+            job.enable_overwrite_detection = detection;
+            // Neither a previous valid offer nor a legacy uploader's implicit
+            // overwrite permission may survive a malformed announcement.
+            let mut offer = digest(0, 4);
+            job.document_digest(false, &offer).await.unwrap();
+            confirm_overwrite(&mut job, 0).await;
+            offer.content_sha256 = vec![7; len].into();
+            let error = job.document_digest(false, &offer).await.err().unwrap();
+            assert_eq!(error.to_string(), RESCAN);
+            assert_eq!(job.job_error().as_deref(), Some(RESCAN));
+            assert!(job.write(block(0, b"abcd")).await.is_err());
+            assert!(job.finish_document().await.is_err());
+            assert!(!output.with_extension("staging").exists());
+            assert_eq!(std::fs::read(output).unwrap(), b"original");
+        }
+    }
+}
+
+pub(super) async fn finish_documents_in_background(
+    path: &str,
+    output: &Path,
+    cancel_on_close: FinishCancel,
+) {
+    use hbb_common::sha2::{Digest, Sha256};
+
+    let staging = output.with_extension("staging");
+    for case in ["valid", "legacy", "wrong-hash", "cancel", "interrupt", "cancel-on-close"] {
+        std::fs::write(output, b"original").unwrap();
+        let mut job = document_receiver(&format!("{path}/verified/{case}"), true);
+        job.background_finish = true;
+        let mut offer = digest(0, 4);
+        offer.content_sha256 = match case {
+            "legacy" => Vec::new(),
+            "wrong-hash" => Sha256::digest(b"bad!").to_vec(),
+            _ => Sha256::digest(b"abcd").to_vec(),
+        }.into();
+        job.document_digest(false, &offer).await.unwrap();
+        confirm_overwrite(&mut job, 0).await;
+        job.write(block(0, b"abcd")).await.unwrap();
+        job.write(block(0, b"")).await.unwrap();
+        assert_eq!(job.pending_document_number(), Some(0));
+        assert!(staging.exists());
+        assert_eq!(std::fs::read(output).unwrap(), b"original");
+
+        let cancel = if case == "cancel-on-close" {
+            cancel_on_close.clone()
+        } else {
+            FinishCancel::default()
+        };
+        let work = job.take_document_finish(cancel.clone());
+        assert_eq!(job.pending_document_number(), None);
+        drop(job);
+        if matches!(case, "cancel" | "interrupt") {
+            cancel.cancel(case == "cancel");
+        }
+        let result = tokio::spawn(work).await.unwrap();
+        if matches!(case, "valid" | "legacy") {
+            result.unwrap();
+            assert_eq!(std::fs::read(output).unwrap(), b"abcd");
+        } else {
+            assert_eq!(result.unwrap_err().to_string(), RESCAN, "{case}");
+            assert_eq!(std::fs::read(output).unwrap(), b"original", "{case}");
+        }
+        assert!(!staging.exists(), "{case}");
+    }
+    assert!(cancel_on_close.discard());
+}
+
+pub(super) async fn reject_document_blocks_after_eof(path: &str, output: &Path) {
+    for data in [b"".as_slice(), b"extra".as_slice()] {
+        std::fs::write(output, b"original").unwrap();
+        let mut job = document_receiver(&format!("{path}/verified/after-eof"), true);
+        job.background_finish = true;
+        job.document_digest(false, &digest(0, 4)).await.unwrap();
+        confirm_overwrite(&mut job, 0).await;
+        job.write(block(0, b"abcd")).await.unwrap();
+        job.write(block(0, b"")).await.unwrap();
+        assert_eq!(job.pending_document_number(), Some(0));
+        assert!(job.document_digest(false, &digest(0, 4)).await.is_err());
+        assert_eq!(job.write(block(0, data)).await.unwrap_err().to_string(), RESCAN);
+        assert_eq!(job.pending_document_number(), None);
+        assert_eq!(job.job_error().as_deref(), Some(RESCAN));
+        assert_eq!(std::fs::read(output).unwrap(), b"original");
+        assert!(!output.with_extension("staging").exists());
+    }
+}
+
+pub(super) async fn queue_next_document_after_publication(path: &str, output: &Path) {
+    use super::super::super::{FinishBoundary, FinishQueue};
+    use hbb_common::sha2::{Digest, Sha256};
+    use tokio::time::{timeout, Duration};
+
+    let limit = Duration::from_secs(10);
+    for case in ["valid", "wrong-hash", "cancel"] {
+        std::fs::write(output, b"original").unwrap();
+        let mut job = document_receiver(&format!("{path}/verified/{case}"), false);
+        let mut queue = FinishQueue::default();
+        let mut offer = digest(0, 4);
+        offer.content_sha256 = Sha256::digest(b"abcd").to_vec().into();
+        job.document_digest(false, &offer).await.unwrap();
+        let data = if case == "wrong-hash" { b"bad!" } else { b"abcd" };
+        assert_eq!(queue.submit(&mut job, FinishBoundary::Block(0), "data"), Some("data"));
+        job.write(block(0, data)).await.unwrap();
+        // No explicit EOF from this peer. The next digest must finish the
+        // previous file with its own hash before opening the next writer.
+        assert!(queue.submit(&mut job, FinishBoundary::Digest(1), "digest").is_none());
+        assert_eq!(job.pending_document_number(), None);
+        if case == "cancel" {
+            // This test runs on the current-thread runtime, before the worker's first poll.
+            assert!(queue.submit(&mut job, FinishBoundary::Cancel, "cancel").is_none());
+        }
+        let (id, number, event) = timeout(limit, queue.next()).await.unwrap();
+        assert_eq!((id, number), (job.id(), 0));
+        assert!(!output.with_extension("staging").exists());
+        if case == "valid" {
+            assert_eq!(event.unwrap(), "digest");
+            assert_eq!(std::fs::read(output).unwrap(), b"abcd");
+            job.document_digest(false, &digest(1, 2)).await.unwrap();
+            confirm_overwrite(&mut job, 1).await;
+            job.write(block(1, b"ok")).await.unwrap();
+            assert!(queue.submit(&mut job, FinishBoundary::Done, "done").is_none());
+            let (_, number, event) = timeout(limit, queue.next()).await.unwrap();
+            assert_eq!((number, event.unwrap()), (1, "done"));
+            assert_eq!(std::fs::read(output).unwrap(), b"ok");
+        } else {
+            if case == "cancel" {
+                assert_eq!(event.unwrap(), "cancel");
+            } else {
+                assert_eq!(event.unwrap_err().to_string(), RESCAN);
+            }
+            assert_eq!(std::fs::read(output).unwrap(), b"original");
+        }
+        assert!(!queue.is_pending(job.id()));
+        assert!(!output.with_extension("staging").exists());
+        timeout(limit, queue.shutdown()).await.unwrap();
     }
 }
 

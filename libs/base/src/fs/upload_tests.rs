@@ -221,5 +221,96 @@ async fn a_new_hash_cannot_authorize_a_missing_saved_upload_hash_or_hide_a_legac
     skip.set_skip(true);
     assert!(job.confirm_upload_response(&skip).await);
     assert!(job.file_skipped() && job.job_skipped());
-    assert_eq!(job.job_error().as_deref(), Some("skipped"));
+    assert_eq!(job.job_error().as_deref(), Some(RESCAN));
+}
+
+#[tokio::test]
+async fn resumed_directory_reports_an_unverified_peer_skip_after_subsequent_successes() {
+    let dir = Source::new();
+    for name in ["one", "two", "three", "four"] {
+        dir.write(name, b"content");
+    }
+    for from_peer in [true, false] {
+        let mut first = dir.job("", 0);
+        send_first_block(&mut first).await;
+        let saved = serde_json::to_string(&first.gen_meta()).unwrap();
+        drop(first);
+        let mut job = dir.job("", 0);
+        job.stage_resume(&[saved]).unwrap();
+        job.resume_upload().await.unwrap();
+        for n in 0..4 {
+            assert!(job.init_data_stream_for_cm().await.unwrap().is_some());
+            let mut answer = approve(n, 0);
+            if n == 0 {
+                answer.set_skip(true);
+                if from_peer {
+                    assert!(job.confirm_upload_response(&answer).await);
+                } else {
+                    assert!(job.confirm(&answer).await);
+                }
+                continue;
+            }
+            assert!(job.confirm_upload_response(&answer).await);
+            assert!(!job.file_skipped());
+            assert!(!job.read().await.unwrap().unwrap().data.is_empty());
+            assert!(job.read().await.unwrap().unwrap().data.is_empty());
+        }
+        assert!(job.job_completed());
+        if !from_peer {
+            assert!(job.job_error().is_none());
+            continue;
+        }
+        assert_eq!(job.gen_meta().file_num, 0);
+        assert_eq!(job.job_error().as_deref(), Some(RESCAN));
+        assert_terminal_error(job).await;
+    }
+}
+
+async fn assert_terminal_error(job: TransferJob) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (server, other) = listener.accept().await.unwrap();
+    let mut host = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(server, other));
+    let mut peer = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr));
+    let mut jobs = vec![job];
+    let mut failures = Vec::new();
+    handle_read_jobs_with_errors(&mut jobs, &mut host, |id, num, err| {
+        failures.push((id, num, err));
+    }).await.unwrap();
+    assert!(jobs.is_empty());
+    assert_eq!(failures, vec![(1, 0, RESCAN.to_owned())]);
+    let bytes = peer.next_timeout(1000).await.unwrap().unwrap();
+    let msg = <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
+    let Some(message::Union::FileResponse(response)) = msg.union else { panic!() };
+    assert!(matches!(response.union, Some(file_response::Union::Error(err))
+        if err.id == 1 && err.error == RESCAN));
+}
+
+#[tokio::test]
+async fn pre_digest_peers_never_seek_or_accumulate_hashes_across_files() {
+    let dir = Source::new();
+    for name in ["one", "two", "three"] {
+        dir.write(name, b"content");
+    }
+    let mut job = dir.job("", 0);
+    job.enable_overwrite_detection = false;
+    job.is_resume = true;
+    job.resume_verified = true;
+    for n in 0..3 {
+        assert!(job.init_data_stream_for_cm().await.unwrap().is_none());
+        assert!(!job.can_resume_upload(n));
+        assert!(job.upload_hashes.len() <= 1);
+        assert!(!job.read().await.unwrap().unwrap().data.is_empty());
+        assert!(job.read().await.unwrap().unwrap().data.is_empty());
+    }
+    let mut legacy = dir.job("one", 0);
+    legacy.enable_overwrite_detection = false;
+    legacy.is_resume = true;
+    legacy.resume_verified = true;
+    legacy.init_data_stream_for_cm().await.unwrap();
+    legacy.set_file_is_waiting(true);
+    assert!(!legacy.confirm(&approve(0, 1)).await);
+    assert_eq!(legacy.job_error().as_deref(), Some(RESCAN));
+    assert_eq!(legacy.finished_size(), 0);
 }

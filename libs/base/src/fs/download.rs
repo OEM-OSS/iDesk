@@ -9,7 +9,6 @@ use crate::message_proto::{
 use hbb_common::{anyhow::anyhow, bail, compress::decompress, log, ResultType};
 use std::{
     borrow::Cow,
-    convert::TryFrom,
     fs::{File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
@@ -142,7 +141,6 @@ struct StagingPair {
 #[derive(Debug, PartialEq, Eq)]
 enum TargetVersion {
     Absent,
-    Directory,
     File { id: (u64, u64), size: u64, modified: SystemTime },
 }
 
@@ -164,10 +162,7 @@ impl TargetSnapshot {
         match path.symlink_metadata() {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(snapshot),
             Err(err) => return Err(err.into()),
-            Ok(meta) if meta.is_dir() => {
-                snapshot.version = TargetVersion::Directory;
-                return Ok(snapshot);
-            }
+            Ok(meta) if meta.is_dir() => bail!("Failed to save {}: destination is a directory", path.display()),
             Ok(meta) if !meta.is_file() => bail!(super::RESCAN),
             _ => {}
         }
@@ -186,7 +181,7 @@ impl TargetSnapshot {
         let file = options.open(path)?;
         let meta = file.metadata()?;
         snapshot.version = TargetVersion::File {
-            id: identity(&file)?, size: meta.len(), modified: meta.modified()?,
+            id: target_identity(&file)?, size: meta.len(), modified: meta.modified()?,
         };
         #[cfg(unix)]
         {
@@ -203,7 +198,17 @@ impl TargetSnapshot {
     }
 }
 
+// A destination may have other names. Replacing its directory entry does
+// not authorize writes through any of those names. Staging must be private.
+fn target_identity(file: &File) -> ResultType<(u64, u64)> {
+    regular_identity(file, false)
+}
+
 fn identity(file: &File) -> ResultType<(u64, u64)> {
+    regular_identity(file, true)
+}
+
+fn regular_identity(file: &File, staging: bool) -> ResultType<(u64, u64)> {
     let meta = file.metadata()?;
     if !meta.is_file() {
         bail!("staging path is not a regular file");
@@ -211,7 +216,7 @@ fn identity(file: &File) -> ResultType<(u64, u64)> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if meta.nlink() != 1 {
+        if meta.nlink() == 0 || (staging && meta.nlink() != 1) {
             bail!("hard-linked staging path");
         }
         Ok((meta.dev(), meta.ino()))
@@ -228,7 +233,9 @@ fn identity(file: &File) -> ResultType<(u64, u64)> {
             return Err(std::io::Error::last_os_error().into());
         }
         let info = unsafe { info.assume_init() };
-        if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        if info.nNumberOfLinks == 0 || (staging && info.nNumberOfLinks != 1)
+            || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        {
             bail!("linked staging path");
         }
         Ok((
@@ -304,7 +311,7 @@ fn read_digest(file: &File) -> ResultType<super::FileDigest> {
 }
 
 pub(super) fn resume_size(target: &Path, digest: &FileTransferDigest) -> ResultType<Option<u64>> {
-    let Ok(hash) = <[u8; 32]>::try_from(&digest.content_sha256[..]) else {
+    let Some(hash) = super::parse_content_sha256(&digest.content_sha256)? else {
         return Ok(None);
     };
     if digest.file_size > u64::from(u32::MAX) {
@@ -539,9 +546,17 @@ impl TransferJob {
         state.offered_resume = None;
         state.upload_overwrite_offered = None;
         state.confirmation = None;
+        let content_sha256 = match super::parse_content_sha256(&digest.content_sha256) {
+            Ok(hash) => hash,
+            Err(err) => {
+                self.resume_failed = true;
+                return Err(err);
+            }
+        };
         let snapshot = TargetSnapshot::capture(&target)?;
         // The wire offset is u32. Never offer a truncated restart point.
-        let resume = can_resume && self.is_resume && digest.file_size <= u64::from(u32::MAX)
+        let resume = self.enable_overwrite_detection && can_resume && self.is_resume
+            && digest.file_size <= u64::from(u32::MAX)
             && !target.try_exists()?;
         let mut result = is_write_need_confirmation(resume, &get_string(&target), digest)?;
         let (staging, metadata) = sidecars(&target)?;
@@ -568,7 +583,7 @@ impl TransferJob {
             file_num: digest.file_num,
             size: digest.file_size,
             modified: digest.last_modified,
-            content_sha256: <[u8; 32]>::try_from(&digest.content_sha256[..]).ok(),
+            content_sha256,
             target: Arc::new(snapshot),
         });
         Ok(result)
@@ -629,7 +644,9 @@ impl TransferJob {
         }
         state.upload_overwrite_offered = None;
         let offset = u64::from(confirmation.unwrap_or(0));
-        if offset > 0 && state.offered_resume.take() != Some((file_num, offset)) {
+        if offset > 0 && (!self.enable_overwrite_detection
+            || state.offered_resume.take() != Some((file_num, offset)))
+        {
             bail!("resume offset was not offered for this transfer");
         }
         if let Some(parent) = target.parent() {
@@ -656,8 +673,8 @@ impl TransferJob {
             bail!("Wrong file number");
         }
         let state = self.download.as_ref().ok_or_else(|| anyhow!("Missing file receiver"))?;
-        if self.enable_overwrite_detection
-            && state.announced.as_ref().map(|offer| offer.file_num) != Some(block.file_num)
+        if self.resume_failed || (self.enable_overwrite_detection
+            && state.announced.as_ref().map(|offer| offer.file_num) != Some(block.file_num))
         {
             bail!(super::RESCAN);
         }
@@ -679,66 +696,106 @@ impl TransferJob {
         Ok(())
     }
 
-    async fn verify_download(
-        pair: &StagingPair,
-        announced: Option<&Announcement>,
-        require_digest: bool,
-        sync: bool,
-    ) -> ResultType<()> {
-        pair.verify()?;
-        let file = pair.data.file()?;
-        if sync {
-            file.sync_all()?;
-        }
-        if let Some(offer) = announced {
-            if offer.file_num != pair.file_num || file.metadata()?.len() != offer.size {
-                bail!(super::RESCAN);
-            }
-            if let Some(expected) = offer.content_sha256 {
-                // The shared helper hashes the entire open handle on spawn_blocking.
-                // No worker can rename a file after the caller cancels publication.
-                let actual = super::upload::hash_std(file.try_clone()?, offer.size).await?;
-                if actual != expected {
-                    bail!(super::RESCAN);
+    pub(super) fn pending_download_number(&self) -> Option<i32> {
+        self.download.as_ref()?.active.as_ref().map(|pair| pair.file_num)
+    }
+
+    // Move the staging handles and their registration together. Neither the
+    // connection loop nor a later file can release the lock during verification.
+    pub(super) fn take_download_finish(
+        &mut self, cancel: super::FinishCancel,
+    ) -> impl std::future::Future<Output = ResultType<()>> + Send + 'static {
+        let work = self.download.as_mut().and_then(|state| {
+            let pair = state.active.take()?;
+            state.offered_resume = None;
+            Some((DownloadState::holding(pair), state.announced.take(), state.confirmation.take()))
+        });
+        let source = match &self.data_source {
+            DataSource::FilePath(base) => Some(base.clone()),
+            _ => None,
+        };
+        let entry = work.as_ref().and_then(|(state, _, _)| {
+            self.files.get(state.active.as_ref()?.file_num as usize)
+                .map(|f| (f.name.clone(), f.modified_time))
+        });
+        let require_digest = self.enable_overwrite_detection;
+        let sync = !self.is_remote;
+        let stream = self.data_stream.take();
+        async move {
+            let Some((mut pending, announced, confirmation)) = work else { return Ok(()) };
+            tokio::task::spawn_blocking(move || {
+                drop(stream);
+                let result = (|| {
+                    cancel.check()?;
+                    let pair = pending.active_pair()?;
+                    pair.verify()?;
+                    let file = pair.data.file()?;
+                    if sync {
+                        file.sync_all()?;
+                    }
+                    cancel.check()?;
+                    if let Some(offer) = announced {
+                        if offer.file_num != pair.file_num {
+                            bail!(super::RESCAN);
+                        }
+                        let len = file.metadata()?.len();
+                        if len > offer.size {
+                            pending.cancel();
+                            bail!(super::RESCAN);
+                        }
+                        if len < offer.size {
+                            bail!(super::RESCAN);
+                        }
+                        if let Some(expected) = offer.content_sha256 {
+                            let actual = super::upload::hash_reader(file.try_clone()?, len, &cancel.flag())
+                                .map_err(|_| anyhow!(super::RESCAN))?;
+                            if actual != expected {
+                                pending.cancel();
+                                bail!(super::RESCAN);
+                            }
+                        }
+                    } else if require_digest {
+                        bail!(super::RESCAN);
+                    }
+                    let (name, modified) = entry.ok_or_else(|| anyhow!(super::RESCAN))?;
+                    let target = validated_target(&source.ok_or_else(|| anyhow!(super::RESCAN))?, &name)?;
+                    if target.try_exists()? && confirmation != Some((pair.file_num, 0)) {
+                        bail!("Failed to save {}: overwrite requires confirmation", target.display());
+                    }
+                    pair.target_lock.verify(&target)?;
+                    pair.close_writers();
+                    pair.verify()?;
+                    pair.target_before.verify(&target)?;
+                    cancel.commit()?;
+                    std::fs::rename(&pair.data.path, &target)
+                        .map_err(|err| anyhow!("Failed to save {}: {}", target.display(), err))?;
+                    let mut published = pending.active.take().unwrap();
+                    published.digest.remove()?;
+                    set_published_mtime(&target, modified);
+                    Ok(())
+                })();
+                if cancel.discard() {
+                    pending.cancel();
                 }
-            }
-        } else if require_digest {
-            bail!(super::RESCAN);
+                result
+            }).await.map_err(|_| anyhow!(super::RESCAN))?
         }
-        Ok(())
     }
 
     pub async fn finish_download(&mut self) -> ResultType<()> {
-        let Some(state) = self.download.as_mut() else { return Ok(()) };
-        let Some(pair) = state.active.take() else { return Ok(()) };
-        // Keep the lock and cleanup guard local across the await. Cancellation
-        // retains an ordinary resume pair and discards a private overwrite.
-        drop(self.data_stream.take());
-        let mut pending = DownloadState::holding(pair);
-        let announced = state.announced.take();
-        let confirmation = state.confirmation.take();
-        state.offered_resume = None;
-        let pair = pending.active_pair()?;
-        Self::verify_download(
-            pair, announced.as_ref(), self.enable_overwrite_detection, !self.is_remote,
-        ).await?;
-        let target = self.download_target(pair.file_num)?;
-        if target.try_exists()? && confirmation != Some((pair.file_num, 0)) {
-            bail!("Failed to save {}: overwrite requires confirmation", target.display());
+        if self.pending_download_number().is_none() {
+            return Ok(());
         }
-        pair.target_lock.verify(&target)?;
-        pair.close_writers();
-        pair.verify()?;
-        pair.target_before.verify(&target)?;
-        std::fs::rename(&pair.data.path, &target)
-            .map_err(|err| anyhow!("Failed to save {}: {}", target.display(), err))?;
-        // No data sidecar remains after a successful rename.
-        let mut published = pending.active.take().unwrap();
-        published.digest.remove()?;
-        let modified = self.files[published.file_num as usize].modified_time;
-        set_published_mtime(&target, modified);
-        drop(published);
-        Ok(())
+        // Direct callers can drop their future. A blocking task cannot be
+        // aborted by dropping a JoinHandle, so explicitly fence publication.
+        struct Guard(super::FinishCancel);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                self.0.cancel(false);
+            }
+        }
+        let guard = Guard(super::FinishCancel::default());
+        self.take_download_finish(guard.0.clone()).await
     }
 }
 

@@ -117,6 +117,7 @@ pub struct Remote<T: InvokeUiSession> {
     voice_call_request_timestamp: Option<NonZeroI64>,
     read_jobs: Vec<fs::TransferJob>,
     write_jobs: Vec<fs::TransferJob>,
+    finishing: fs::FinishQueue<FileResponse>,
     remove_jobs: HashMap<i32, RemoveJob>,
     timer: crate::IDeskInterval,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
@@ -172,6 +173,7 @@ impl<T: InvokeUiSession> Remote<T> {
             sender,
             read_jobs: Vec::new(),
             write_jobs: Vec::new(),
+            finishing: fs::FinishQueue::default(),
             remove_jobs: Default::default(),
             timer: crate::idesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
@@ -345,7 +347,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                             self.handler.update_received(true);
                                         }
                                         self.data_count.fetch_add(bytes.len(), Ordering::Relaxed);
-                                        if !self.handle_msg_from_peer(bytes, &mut peer).await {
+                                        let message = Message::parse_from_bytes(bytes).ok();
+                                        if !self.handle_msg_from_peer(message, &mut peer, false).await {
                                             break
                                         }
                                     }
@@ -359,6 +362,21 @@ impl<T: InvokeUiSession> Remote<T> {
                                     self.handler.msgbox("error", "Connection Error", "Reset by the peer", "");
                                 }
                                 break;
+                            }
+                        }
+                        (id, number, result) = self.finishing.next() => {
+                            match result {
+                                Ok(response) => {
+                                    let mut message = Message::new();
+                                    message.set_file_response(response);
+                                    if !self.handle_msg_from_peer(Some(message), &mut peer, true).await {
+                                        break;
+                                    }
+                                }
+                                Err(err) => {
+                                    self.cancel_transfer_job(id, &mut peer).await;
+                                    self.handle_job_status(id, number, Some(err.to_string()));
+                                }
                             }
                         }
                         d = self.receiver.recv() => {
@@ -378,7 +396,15 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                             if has_active_upload(&self.read_jobs) {
-                                if let Err(err) = fs::handle_read_jobs(&mut self.read_jobs, &mut peer).await {
+                                let mut failure = None;
+                                let result = fs::handle_read_jobs_with_errors(
+                                    &mut self.read_jobs, &mut peer,
+                                    |id, number, err| failure = Some((id, number, err)),
+                                ).await;
+                                if let Some((id, number, err)) = failure {
+                                    self.handle_job_status(id, number, Some(err));
+                                }
+                                if let Err(err) = result {
                                     self.handler.msgbox("error", "Connection Error", &err.to_string(), "");
                                     break;
                                 }
@@ -473,6 +499,7 @@ impl<T: InvokeUiSession> Remote<T> {
                         }
                     }
                 }
+                self.finishing.shutdown().await;
                 log::debug!("Exit io_loop of id={}", self.handler.get_id());
                 // Stop client audio server.
                 if let Some(s) = self.stop_voice_call_sender.take() {
@@ -1564,6 +1591,8 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
+        // Signal the worker before any potentially slow network send.
+        self.finishing.forget(id);
         let mut msg_out = Message::new();
         let mut file_action = FileAction::new();
         file_action.set_cancel(FileTransferCancel {
@@ -1830,8 +1859,33 @@ impl<T: InvokeUiSession> Remote<T> {
         return false;
     }
 
-    async fn handle_msg_from_peer(&mut self, data: &[u8], peer: &mut Stream) -> bool {
-        if let Ok(msg_in) = Message::parse_from_bytes(&data) {
+    fn queue_response(&mut self, response: FileResponse, replay: bool) -> Option<FileResponse> {
+        use file_response::Union;
+        use fs::FinishBoundary;
+        let (id, boundary) = match response.union.as_ref() {
+            Some(Union::Block(b)) => (b.id, FinishBoundary::Block(b.file_num)),
+            Some(Union::Digest(d)) if !d.is_upload => (d.id, FinishBoundary::Digest(d.file_num)),
+            Some(Union::Done(d)) if fs::get_job_immutable(d.id, &self.read_jobs).is_none() => {
+                (d.id, FinishBoundary::Done)
+            }
+            Some(Union::Error(e)) => (e.id, FinishBoundary::Interrupt),
+            Some(Union::Dir(d)) => (d.id, FinishBoundary::Ordered),
+            _ => return Some(response),
+        };
+        let Some(job) = fs::get_job(id, &mut self.write_jobs) else {
+            return Some(response);
+        };
+        if replay {
+            self.finishing.resume(job, boundary, response)
+        } else {
+            self.finishing.submit(job, boundary, response)
+        }
+    }
+
+    async fn handle_msg_from_peer(
+        &mut self, message: Option<Message>, peer: &mut Stream, replay: bool,
+    ) -> bool {
+        if let Some(msg_in) = message {
             match msg_in.union {
                 Some(message::Union::VideoFrame(vf)) => {
                     if !self.first_frame {
@@ -2084,6 +2138,7 @@ impl<T: InvokeUiSession> Remote<T> {
                     self.handle_cliprdr_msg(clip, peer).await;
                 }
                 Some(message::Union::FileResponse(fr)) => {
+                    let Some(fr) = self.queue_response(fr, replay) else { return true };
                     match fr.union {
                         Some(file_response::Union::EmptyDirs(res)) => {
                             self.handler.update_empty_dirs(res);
@@ -2151,6 +2206,11 @@ impl<T: InvokeUiSession> Remote<T> {
                             if digest.is_upload {
                                 if let Some(job) = fs::get_job(digest.id, &mut self.read_jobs) {
                                     if !job.acknowledge_upload_digest(digest.file_num) {
+                                        return true;
+                                    }
+                                    if let Err(err) = fs::parse_content_sha256(&digest.content_sha256) {
+                                        self.cancel_transfer_job(digest.id, peer).await;
+                                        self.handle_job_status(digest.id, digest.file_num, Some(err.to_string()));
                                         return true;
                                     }
                                     if let Some(file) = job.files().get(digest.file_num as usize) {
@@ -2345,14 +2405,8 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                                 fs::TransferDone::Receive(job) => job,
                             };
-                            let err = job
-                                .finish_download()
-                                .await
-                                .err()
-                                .map(|err| err.to_string())
-                                .or_else(|| job.job_error());
-                            #[cfg(target_os = "android")]
-                            let err = job.finish_document().await.err().map(|e| e.to_string()).or(err);
+                            self.finishing.forget(d.id);
+                            let err = job.job_error();
                             let job_type = job.r#type;
                             let printer_data = match job.get_buf_data().await {
                                 Ok(d) => d,
@@ -2399,6 +2453,7 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Error(e)) => {
+                            self.finishing.forget(e.id);
                             #[cfg(target_os = "android")]
                             if let Some(job) = fs::get_job(e.id, &mut self.write_jobs) {
                                 if let Err(error) = job.cancel_document().await {

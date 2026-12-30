@@ -6,11 +6,11 @@ mod write_tests;
 
 #[cfg(unix)]
 use super::super::{
-    DataSource, FileTransferBlock, FileTransferSendConfirmRequest, JobType, TransferJob,
+    DataSource, FileTransferBlock, FileTransferSendConfirmRequest, FinishCancel, JobType, TransferJob,
 };
 
 #[cfg(unix)]
-fn provider(output: &Path, request: &str) -> ResultType<String> {
+fn provider(output: &Path, request: &str, cancel_on_close: &FinishCancel) -> ResultType<String> {
     use std::{fs::File, os::fd::IntoRawFd};
 
     let request: Value = serde_json::from_str(request)?;
@@ -52,7 +52,14 @@ fn provider(output: &Path, request: &str) -> ResultType<String> {
         {
             return Ok(json!({"error": "Provider read failed"}).to_string())
         }
-        Some("close") => json!(true),
+        Some("close") => {
+            if request["descriptor"].as_str().unwrap().contains("/cancel-on-close/") {
+                // Exercise the race after the final hash but before publication.
+                assert_eq!(request["error"], "");
+                cancel_on_close.cancel(true);
+            }
+            json!(true)
+        }
         Some("finish") if request["path"].as_str().unwrap().ends_with("failed.txt") => {
             return Ok(json!({"error": "Publishing failed"}).to_string())
         }
@@ -228,7 +235,9 @@ async fn selected_folder_transfers_directly_and_preserves_data_on_publish_failur
             .as_nanos()
     ));
     let provider_output = output.clone();
-    initialize(move |request| provider(&provider_output, request)).unwrap();
+    let cancel_on_close = FinishCancel::default();
+    let provider_cancel = cancel_on_close.clone();
+    initialize(move |request| provider(&provider_output, request, &provider_cancel)).unwrap();
     let path = "/@idesk/tree/selected/Documents";
     assert!(allowed(path).unwrap() && allowed(&format!("{path}/notes.txt")).unwrap());
     assert!(!allowed(&format!("{path}-private/notes.txt")).unwrap());
@@ -245,6 +254,10 @@ async fn selected_folder_transfers_directly_and_preserves_data_on_publish_failur
     write_tests::upload_offers_are_single_use_and_file_specific(path, &output).await;
     write_tests::only_publish_announced_bytes(path, &output).await;
     write_tests::verify_staged_contents_before_publishing(path, &output).await;
+    write_tests::reject_malformed_document_hashes(path, &output).await;
+    write_tests::finish_documents_in_background(path, &output, cancel_on_close).await;
+    write_tests::reject_document_blocks_after_eof(path, &output).await;
+    write_tests::queue_next_document_after_publication(path, &output).await;
     write_tests::resume_checks_the_open_document(path, &output).await;
     write_tests::reject_changed_document_with_matching_metadata(path, &output).await;
     overwrite_requires_matching_confirmation(path, &output).await;

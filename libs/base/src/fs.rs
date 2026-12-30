@@ -37,6 +37,18 @@ mod android_transfer;
 mod android_descriptor;
 
 pub mod download;
+mod finish;
+pub use finish::{FinishBoundary, FinishQueue};
+use finish::FinishCancel;
+
+pub fn parse_content_sha256(bytes: &[u8]) -> ResultType<Option<[u8; 32]>> {
+    use std::convert::TryInto;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    bytes.try_into().map(Some).map_err(|_| anyhow!(RESCAN))
+}
+
 mod upload;
 #[cfg(test)]
 mod upload_tests;
@@ -456,10 +468,16 @@ pub struct TransferJob {
     file_confirmed: bool,
     // indicating the last file is skipped
     file_skipped: bool,
+    // A peer's bare Skip is not a local overwrite decision or proof of content.
+    // Keep the first affected index even after later file confirmations.
+    #[serde(skip)]
+    unverified_skip: Option<i32>,
     file_is_waiting: bool,
     default_overwrite_strategy: Option<bool>,
     #[serde(skip)]
     download: Option<download::DownloadState>,
+    #[serde(skip)]
+    background_finish: bool,
     #[serde(skip)]
     saved_manifest: Option<TransferManifest>,
     #[serde(skip)]
@@ -1198,7 +1216,9 @@ impl TransferJob {
 
     /// Get job error message, useful for getting status when job had finished
     pub fn job_error(&self) -> Option<String> {
-        if self.resume_failed || (self.is_resume && self.is_remote && !self.resume_verified) {
+        if self.unverified_skip.is_some() || self.resume_failed
+            || (self.is_resume && self.is_remote && !self.resume_verified)
+        {
             return Some(RESCAN.to_owned());
         }
         #[cfg(any(target_os = "android", all(test, unix)))]
@@ -1224,6 +1244,9 @@ impl TransferJob {
     }
 
     async fn set_stream_offset(&mut self, file_num: usize, offset: u64) -> ResultType<()> {
+        if !self.enable_overwrite_detection {
+            bail!(RESCAN);
+        }
         let entry = self.files.get(file_num).ok_or_else(|| anyhow!(RESCAN))?;
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() && entry.modified_time == 0 {
@@ -1315,7 +1338,7 @@ impl TransferJob {
                 }
                 _ => {}
             }
-            if self.file_confirmed() && self.upload_cursor.is_some() {
+            if self.enable_overwrite_detection && self.file_confirmed() && self.upload_cursor.is_some() {
                 if let Some(hash) = self.current_source_hash() {
                     self.upload_hashes.insert(self.file_num, hash);
                 }
@@ -1404,8 +1427,11 @@ impl TransferJob {
         if !self.confirm(response).await {
             return false;
         }
-        // A legacy receiver may skip based on timestamps alone. Skip is
-        // not evidence that it verified or published the announced content.
+        if matches!(response.union, Some(file_transfer_send_confirm_request::Union::Skip(true)))
+            && self.file_skipped() && self.file_num == response.file_num.saturating_add(1)
+        {
+            self.unverified_skip.get_or_insert(response.file_num);
+        }
         true
     }
 
@@ -1458,7 +1484,10 @@ impl TransferJob {
             id: self.id,
             remote: self.remote.to_string(),
             to: self.data_source.to_meta(),
-            file_num: self.upload_cursor.unwrap_or(self.file_num),
+            file_num: match (self.upload_cursor, self.unverified_skip) {
+                (Some(cursor), Some(skipped)) => cursor.min(skipped),
+                (cursor, _) => cursor.unwrap_or(self.file_num),
+            },
             show_hidden: self.show_hidden,
             is_remote: self.is_remote,
         }
@@ -1640,6 +1669,16 @@ pub async fn handle_read_jobs(
     jobs: &mut Vec<TransferJob>,
     stream: &mut hbb_common::Stream,
 ) -> ResultType<String> {
+    handle_read_jobs_with_errors(jobs, stream, |_, _, _| {}).await
+}
+
+// A legacy peer need not echo a terminal error. Notify the sender in
+// the same tick that emits Error instead of Done.
+pub async fn handle_read_jobs_with_errors(
+    jobs: &mut Vec<TransferJob>,
+    stream: &mut hbb_common::Stream,
+    mut on_error: impl FnMut(i32, i32, String),
+) -> ResultType<String> {
     init_jobs(jobs, stream).await?;
 
     let mut job_log = Default::default();
@@ -1669,6 +1708,7 @@ pub async fn handle_read_jobs(
                     match job.job_error() {
                         Some(err) => {
                             finished.push(job.id());
+                            on_error(job.id(), job.unverified_skip.unwrap_or(job.file_num()), err.clone());
                             job_log = serialize_transfer_job(job, false, false, &err);
                             stream
                                 .send(&new_error(job.id(), err, job.file_num()))
