@@ -623,9 +623,6 @@ abstract class BasePeerCard extends StatelessWidget {
       childBuilder: (TextStyle? style) => Text(title, style: style),
       proc: () {
         if (!_source.active) return;
-        if (isTerminalRunAsAdmin) {
-          setEnvTerminalAdmin();
-        }
         connectInPeerTab(
           context,
           peer,
@@ -635,7 +632,7 @@ abstract class BasePeerCard extends StatelessWidget {
           isTcpTunneling: isTcpTunneling,
           isRDP: isRDP,
           isTerminal: isTerminal || isTerminalRunAsAdmin,
-          loginMethod: loginMethod,
+          loginMethod: terminalLoginMethod(loginMethod, isTerminalRunAsAdmin),
         );
       },
       padding: menuPadding,

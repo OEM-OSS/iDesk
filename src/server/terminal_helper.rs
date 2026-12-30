@@ -30,6 +30,7 @@ use std::{
     fs::File,
     io::{Read, Write},
     os::windows::{ffi::OsStrExt, io::FromRawHandle, raw::HANDLE as RawHandle},
+    path::{Path, PathBuf},
     ptr,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -67,7 +68,7 @@ use windows::{
             },
             Threading::{
                 CreateEventW, CreateProcessAsUserW, WaitForSingleObject, CREATE_NO_WINDOW,
-                CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS, PROCESS_INFORMATION,
+                CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION,
                 STARTUPINFOW,
             },
             IO::{GetOverlappedResult, OVERLAPPED},
@@ -292,30 +293,27 @@ pub fn encode_resize_message(rows: u16, cols: u16) -> Vec<u8> {
     encode_helper_message(MSG_TYPE_RESIZE, &payload)
 }
 
-/// Get the default shell for Windows.
-pub fn get_default_shell() -> String {
-    // Try PowerShell Core first (absolute paths only)
-    let pwsh_paths = [
-        "pwsh.exe",
-        r"C:\Program Files\PowerShell\7\pwsh.exe",
-        r"C:\Program Files\PowerShell\6\pwsh.exe",
-    ];
-
-    for path in &pwsh_paths {
-        if std::path::Path::new(path).exists() {
-            log::debug!("Found PowerShell Core: {}", path);
-            return path.to_string();
-        }
+fn shell_candidates(program_files: Option<&Path>, system: &Path) -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Some(base) = program_files.filter(|base| base.is_absolute()) {
+        candidates.push(base.join(r"PowerShell\7\pwsh.exe"));
+        candidates.push(base.join(r"PowerShell\6\pwsh.exe"));
     }
-
-    // Try Windows PowerShell
-    let powershell_path = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe";
-    if std::path::Path::new(powershell_path).exists() {
-        return powershell_path.to_string();
+    if system.is_absolute() {
+        candidates.push(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+        candidates.push(system.join("cmd.exe"));
     }
+    candidates
+}
 
-    // Fallback to cmd.exe
-    std::env::var("COMSPEC").unwrap_or_else(|_| "cmd.exe".to_string())
+/// Never search the helper's current directory, PATH or COMSPEC for an executable.
+pub fn get_default_shell() -> Result<String> {
+    let (program_files, system) = crate::platform::windows::shell_directories()?;
+    shell_candidates(program_files.as_deref(), &system)
+        .into_iter()
+        .find(|candidate| candidate.is_file())
+        .and_then(|candidate| candidate.into_os_string().into_string().ok())
+        .ok_or_else(|| anyhow!("No trusted Windows shell is available"))
 }
 
 fn utf8_shell_args(shell: &str) -> Vec<String> {
@@ -740,31 +738,20 @@ pub fn launch_terminal_helper_with_token(
 
     // Create environment block for the user with RAII cleanup
     let mut environment: *mut c_void = ptr::null_mut();
-    let env_ok = unsafe {
+    unsafe {
         CreateEnvironmentBlock(
             &mut environment,
             Some(HANDLE(user_token.as_raw() as _)),
-            true,
+            false,
         )
     }
-    .is_ok();
+    .map_err(|e| anyhow!("Failed to create user environment: {}", e))?;
+    if environment.is_null() {
+        return Err(anyhow!("Missing user environment"));
+    }
 
-    // Use RAII guard to ensure cleanup even on error paths
-    let _env_guard = if env_ok && !environment.is_null() {
-        Some(EnvironmentBlockGuard { ptr: environment })
-    } else {
-        if !env_ok {
-            log::warn!("Failed to create environment block, using default");
-        }
-        None
-    };
-
-    let creation_flags = CREATE_NO_WINDOW
-        | if env_ok {
-            CREATE_UNICODE_ENVIRONMENT
-        } else {
-            PROCESS_CREATION_FLAGS(0)
-        };
+    let _env_guard = EnvironmentBlockGuard { ptr: environment };
+    let creation_flags = CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT;
 
     // Use lpApplicationName to pass exe path separately from command line
     // This avoids potential issues with special characters in the exe path
@@ -777,7 +764,7 @@ pub fn launch_terminal_helper_with_token(
             None,
             false, // Don't inherit handles
             creation_flags,
-            if env_ok { Some(environment) } else { None },
+            Some(environment),
             PCWSTR::null(), // Use default current directory
             &si,
             &mut pi,
@@ -857,7 +844,7 @@ pub fn run_terminal_helper(args: &[String]) -> Result<()> {
     let pty_system = portable_pty::native_pty_system();
     let pty_pair = pty_system.openpty(pty_size).context("Failed to open PTY")?;
 
-    let shell = get_default_shell();
+    let shell = get_default_shell()?;
     log::debug!("Using shell: {}", shell);
 
     let mut cmd = CommandBuilder::new(&shell);
@@ -1088,5 +1075,26 @@ fn open_pipe(pipe_name: &str, for_read: bool) -> Result<File> {
             pipe_name,
             e
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shells_use_only_absolute_known_directories_in_priority_order() {
+        let paths = shell_candidates(
+            Some(Path::new(r"D:\Program Files")),
+            Path::new(r"E:\Windows\System32"),
+        );
+        assert_eq!(paths, vec![
+            PathBuf::from(r"D:\Program Files\PowerShell\7\pwsh.exe"),
+            PathBuf::from(r"D:\Program Files\PowerShell\6\pwsh.exe"),
+            PathBuf::from(r"E:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"),
+            PathBuf::from(r"E:\Windows\System32\cmd.exe"),
+        ]);
+        assert!(shell_candidates(Some(Path::new(".")), Path::new(r"\System32")).is_empty());
+        assert_eq!(shell_candidates(None, Path::new(r"C:\Windows\System32")).len(), 2);
     }
 }

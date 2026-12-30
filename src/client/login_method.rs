@@ -58,6 +58,21 @@ mod tests {
     }
 
     #[test]
+    fn terminal_admin_is_request_local_and_preserves_approval() {
+        let mut login = client::LoginConfigHandler::default();
+        for (ty, method, admin, approval) in [
+            (ConnType::TERMINAL, "terminal-admin", true, false),
+            (ConnType::TERMINAL, "", false, false),
+            (ConnType::TERMINAL, "terminal-admin-request-approval", true, true),
+            (ConnType::DEFAULT_CONN, "terminal-admin", false, false),
+        ] {
+            login.initialize("123456".into(), ty, None, false, None, None, None, method);
+            assert_eq!(login.is_terminal_admin, admin);
+            assert_eq!(login.skips_saved_password(), approval);
+        }
+    }
+
+    #[test]
     fn session_creation_initializes_login_method() {
         let remote_id = hbb_common::config::LocalConfig::get_remote_id();
         for method in ["", "request-approval"] {
@@ -226,6 +241,27 @@ mod tests {
                     lc.password
                 }
             );
+        }
+    }
+
+    #[test]
+    fn sibling_windows_receive_a_selector_and_original_scope_but_never_a_saved_password() {
+        let selector = format!("idesk-book-v1:{}", uuid::Uuid::new_v4());
+        for marker in [selector, "idesk-book-manual".into()] {
+            let mut login = client::LoginConfigHandler::default();
+            login.initialize("123456".into(), ConnType::DEFAULT_CONN, None, false, None,
+                Some(marker.clone()), None, "");
+            login.address_book_relay = true;
+            login.password = vec![7; 32];
+            assert!(!login.may_add_recent_document());
+            assert_eq!(login.side_session_option("book_selector"), Some(marker));
+            assert_eq!(login.side_session_option("address_book_relay").as_deref(), Some("true"));
+            assert_eq!(login.side_session_option("peer_scope"),
+                Some(format!("{}:{}", login.peer_epoch, login.config.scope.as_str())));
+            assert!(login.side_session_option("password").is_none() && login.get_conn_token().is_none());
+            login.peer_epoch = login.peer_epoch.wrapping_add(1);
+            assert!(login.side_session_option("peer_scope").is_none());
+            assert!(login.side_session_option("book_selector").is_none());
         }
     }
 

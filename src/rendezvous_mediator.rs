@@ -85,7 +85,8 @@ impl ReportedRelays {
         let relay_server = check_port(relay_server, config::RELAY_PORT);
         let mut relays = self.entries.lock().unwrap();
         relays.retain(|(r, at)| {
-            *r != relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
+            !r.eq_ignore_ascii_case(&relay_server)
+                && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
         });
         if relays.len() >= MAX_REPORTED_RELAYS {
             relays.pop_front();
@@ -96,7 +97,8 @@ impl ReportedRelays {
     fn contains(&self, relay_server: &str, now: Instant) -> bool {
         let relay_server = check_port(relay_server, config::RELAY_PORT);
         self.entries.lock().unwrap().iter().any(|(r, at)| {
-            *r == relay_server && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
+            r.eq_ignore_ascii_case(&relay_server)
+                && now.saturating_duration_since(*at) < REPORTED_RELAY_TTL
         })
     }
 }
@@ -169,6 +171,9 @@ static UDP_PUNCHES: PunchPool = PunchPool::new(32);
 /// The TCP punch's listener, and the LAN listen a FetchLocalAddr opens, which is that listener
 /// again.
 static TCP_PUNCHES: PunchPool = PunchPool::new(32);
+// Bound untrusted requests waiting for the single shared metadata GET.
+#[cfg(target_os = "android")]
+static RELAY_DISCOVERY_WAITERS: PunchPool = PunchPool::new(32);
 
 impl PunchPool {
     const fn new(max: usize) -> Self {
@@ -813,6 +818,16 @@ impl RendezvousMediator {
     }
 
     async fn handle_request_relay(&self, rr: RequestRelay, server: ServerPtr) -> ResultType<()> {
+        #[cfg(target_os = "android")]
+        if matches!(self.needs_relay_pool(&rr, Instant::now()), Ok(true)) {
+            if let Some(_slot) = RELAY_DISCOVERY_WAITERS.take() {
+                crate::relay_routing::refresh_missing(
+                    &self.host, self.reported_relays.epoch, &rr.relay_server,
+                ).await;
+            }
+        }
+        // Always recheck the generation, manual selection and actual endpoint
+        // after any wait. A successful GET alone is never authorization.
         if let Err(err) = self.check_relay_request(&rr, Instant::now()) {
             hbb_common::throttled_log!(PUNCH_LOG_INTERVAL, warn, "Ignored relay request: {}", err);
             return Ok(());
@@ -1504,7 +1519,7 @@ impl RendezvousMediator {
         relay_server
     }
 
-    fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
+    fn needs_relay_pool(&self, rr: &RequestRelay, now: Instant) -> ResultType<bool> {
         crate::common::check_relay_uuid(&rr.uuid)?;
         if !self.reported_relays.is_current() {
             bail!("relay request belongs to a previous server generation");
@@ -1512,9 +1527,18 @@ impl RendezvousMediator {
         let configured = Config::get_option("relay-server");
         let matches_default = check_port(&rr.relay_server, config::RELAY_PORT)
             .eq_ignore_ascii_case(&check_port(self.get_relay_server(String::new()), config::RELAY_PORT));
-        if !matches_default && (!configured.is_empty()
-            || (!self.reported_relays.contains(&rr.relay_server, now)
-                && !crate::relay_routing::approved(&self.host, &rr.relay_server, None)))
+        if matches_default {
+            return Ok(false);
+        }
+        if !configured.is_empty() {
+            bail!("relay request conflicts with the configured relay");
+        }
+        Ok(!self.reported_relays.contains(&rr.relay_server, now))
+    }
+
+    fn check_relay_request(&self, rr: &RequestRelay, now: Instant) -> ResultType<()> {
+        if self.needs_relay_pool(rr, now)?
+            && !crate::relay_routing::approved(&self.host, &rr.relay_server, None)
         {
             bail!(
                 "relay server {:?} was not offered by this peer",
@@ -2082,12 +2106,16 @@ mod tests {
         };
         let uuid = "e4c181d0-41c7-4ae6-8ef0-36581b6b2b12";
         let reported = request("reported-relay.example:21117", uuid);
+        assert!(!mediator.needs_relay_pool(&reported, now).unwrap());
         assert!(mediator.check_relay_request(&reported, now).is_ok());
         let unknown = request("other-host.example:21117", uuid);
+        assert!(mediator.needs_relay_pool(&unknown, now).unwrap());
         assert!(mediator.check_relay_request(&unknown, now).is_err());
         let bad_uuid = request("reported-relay.example", "a\r\nb");
+        assert!(mediator.needs_relay_pool(&bad_uuid, now).is_err());
         assert!(mediator.check_relay_request(&bad_uuid, now).is_err());
         let fallback = request(&mediator.get_relay_server(String::new()), uuid);
+        assert!(!mediator.needs_relay_pool(&fallback, now).unwrap());
         assert!(mediator.check_relay_request(&fallback, now).is_ok());
         let expired = now + super::REPORTED_RELAY_TTL;
         assert!(mediator.check_relay_request(&reported, expired).is_err());
@@ -2104,9 +2132,24 @@ mod tests {
             ..mediator.clone()
         };
         stale.reported_relays.remember("other-host.example", now);
+        assert!(stale.needs_relay_pool(&unknown, now).is_err());
         assert!(stale.check_relay_request(&unknown, now).is_err());
         assert!(stale.check_relay_request(&fallback, now).is_err());
         assert!(mediator.check_relay_request(&unknown, now).is_err());
+    }
+
+    #[test]
+    fn reported_relay_case_variants_share_one_entry_without_widening_the_port_or_ttl() {
+        let relays = super::ReportedRelays::default();
+        let first = Instant::now();
+        relays.remember("Edge.Example", first);
+        assert!(relays.contains("edge.example:21117", first));
+        assert!(!relays.contains("edge.example:21118", first));
+        let again = first + super::REPORTED_RELAY_TTL / 2;
+        relays.remember("EDGE.EXAMPLE:21117", again);
+        assert_eq!(relays.entries.lock().unwrap().len(), 1);
+        assert!(relays.contains("edge.example", first + super::REPORTED_RELAY_TTL));
+        assert!(!relays.contains("Edge.Example", again + super::REPORTED_RELAY_TTL));
     }
 
     #[test]

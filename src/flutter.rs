@@ -1394,6 +1394,7 @@ pub fn session_add(
         // A book can require a relay for this session without changing the
         // local preference (peer_relay), even if login succeeds.
         let mut lc = session.lc.write().unwrap();
+        lc.address_book_relay = true;
         lc.policy_relay = true;
         lc.force_relay = true;
     }

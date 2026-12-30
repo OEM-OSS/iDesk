@@ -105,6 +105,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           forceRelay: params['forceRelay'],
           addressBookRelay: params['addressBookRelay'] == true,
           isSharedPassword: params['isSharedPassword'],
+          connToken: params['connToken'],
         ),
       ));
       _update_remote_count();
@@ -480,6 +481,7 @@ class _ConnectionTabPageState extends State<ConnectionTabPage> {
           forceRelay: args['forceRelay'],
           addressBookRelay: args['addressBookRelay'] == true,
           isSharedPassword: args['isSharedPassword'],
+          connToken: args['connToken'],
         ),
       ));
     } else if (call.method == kWindowDisableGrabKeyboard) {

@@ -49,14 +49,15 @@ use winapi::{
             OpenProcessToken, ProcessIdToSessionId, PROCESS_INFORMATION, STARTUPINFOW,
         },
         securitybaseapi::{
-            AllocateAndInitializeSid, DuplicateToken, EqualSid, FreeSid, GetTokenInformation,
+            AllocateAndInitializeSid, DuplicateTokenEx, EqualSid, FreeSid, GetTokenInformation,
         },
         shellapi::ShellExecuteW,
         sysinfoapi::{GetNativeSystemInfo, SYSTEM_INFO},
         winbase::*,
         wingdi::*,
         winnt::{
-            SecurityImpersonation, TokenElevation, TokenGroups, TokenImpersonation, TokenType,
+            SecurityImpersonation, TokenElevation, TokenGroups, TokenImpersonation, TokenPrimary,
+            TokenType,
             DOMAIN_ALIAS_RID_ADMINS, ES_AWAYMODE_REQUIRED, ES_CONTINUOUS, ES_DISPLAY_REQUIRED,
             ES_SYSTEM_REQUIRED, HANDLE, PROCESS_ALL_ACCESS, PROCESS_QUERY_LIMITED_INFORMATION,
             PSID, SECURITY_BUILTIN_DOMAIN_RID, SECURITY_NT_AUTHORITY, SID_IDENTIFIER_AUTHORITY,
@@ -563,9 +564,19 @@ pub fn start_os_service() {
 
 const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
 
+#[no_mangle]
+pub extern "C" fn idesk_session_protocol_error(session_id: DWORD, error: DWORD) {
+    log::warn!(
+        "Failed to query protocol for session {}: {}",
+        session_id,
+        io::Error::from_raw_os_error(error as i32)
+    );
+}
+
 extern "C" {
     fn get_current_session(rdp: BOOL) -> DWORD;
     fn LaunchProcessWin(
+        application: *const u16,
         cmd: *const u16,
         session_id: DWORD,
         as_user: BOOL,
@@ -829,14 +840,18 @@ async fn launch_server(session_id: DWORD, close_first: bool) -> ResultType<HANDL
 }
 
 pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HANDLE> {
-    use std::os::windows::ffi::OsStrExt;
-    let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd)
-        .encode_wide()
-        .chain(Some(0).into_iter())
-        .collect();
-    let wstr = wstr.as_ptr();
+    // Both privileged callers supply a quoted absolute path followed by
+    // fixed server or update flags. Never let Windows infer the image name.
+    let (exe, rest) = cmd.strip_prefix('"').and_then(|s| s.split_once('"'))
+        .ok_or_else(|| anyhow!("Expected a quoted executable path"))?;
+    if !rest.is_empty() && !rest.starts_with(' ') {
+        bail!("Invalid executable boundary");
+    }
+    let (application, command) = launch_strings(exe, cmd)?;
     let mut token_pid = 0;
-    let h = unsafe { LaunchProcessWin(wstr, session_id, FALSE, FALSE, &mut token_pid) };
+    let h = unsafe {
+        LaunchProcessWin(application.as_ptr(), command.as_ptr(), session_id, FALSE, FALSE, &mut token_pid)
+    };
     if h.is_null() {
         log::error!(
             "Failed to launch privileged process: {}",
@@ -850,7 +865,44 @@ pub fn launch_privileged_process(session_id: DWORD, cmd: &str) -> ResultType<HAN
 }
 
 pub fn run_as_user(arg: Vec<&str>) -> ResultType<Option<std::process::Child>> {
-    run_exe_in_cur_session(std::env::current_exe()?.to_str().unwrap_or(""), arg, false)
+    let exe = std::env::current_exe()?;
+    let exe = exe.to_str().ok_or_else(|| anyhow!("Invalid executable path"))?;
+    let show = arg.first() == Some(&"--connect");
+    run_exe_in_cur_session(exe, arg, show)
+}
+
+fn launch_strings(exe: &str, command: &str) -> ResultType<(Vec<u16>, Vec<u16>)> {
+    if !Path::new(exe).is_absolute() || exe.contains(['"', '\0']) || command.contains('\0') {
+        bail!("Invalid Windows process path or command");
+    }
+    // CreateProcessAsUserW limits the command to 32,767 UTF-16 units including NUL.
+    if command.encode_utf16().count() >= 32_767 {
+        bail!("Windows command line too long");
+    }
+    Ok((wide_string(exe), wide_string(command)))
+}
+
+fn session_command(exe: &str, args: &[&str]) -> ResultType<(Vec<u16>, Vec<u16>)> {
+    let mut command = format!("\"{exe}\"");
+    for arg in args {
+        command.push_str(" \"");
+        let mut slashes = 0;
+        for c in arg.chars() {
+            if c == '\\' {
+                slashes += 1;
+                continue;
+            }
+            // CRT parsing halves backslash runs before a quote. Escape a
+            // literal quote, and double trailing slashes before the delimiter.
+            let count = if c == '"' { slashes * 2 + 1 } else { slashes };
+            command.extend(std::iter::repeat('\\').take(count));
+            command.push(c);
+            slashes = 0;
+        }
+        command.extend(std::iter::repeat('\\').take(slashes * 2));
+        command.push('"');
+    }
+    launch_strings(exe, &command)
 }
 
 pub fn run_exe_direct(
@@ -871,15 +923,29 @@ pub fn run_exe_direct(
     }
 }
 
+fn user_gui_session(current: DWORD, active: impl FnOnce() -> DWORD) -> ResultType<DWORD> {
+    // Only the service in session zero may select another session. A
+    // per-session server must stay with its own console or RDP user.
+    let session = if current == 0 { active() } else { current };
+    if matches!(session, 0 | u32::MAX) {
+        bail!("No interactive session");
+    }
+    Ok(session)
+}
+
 pub fn run_exe_in_cur_session(
     exe: &str,
     arg: Vec<&str>,
     show: bool,
 ) -> ResultType<Option<std::process::Child>> {
-    if is_root() {
-        let Some(session_id) = get_current_process_session_id() else {
-            bail!("Failed to get current process session id");
-        };
+    // A failed identity query must never fall through to a SYSTEM GUI.
+    if is_root() || is_process_running_as_system(std::process::id())? {
+        let current = get_current_process_session_id()
+            .ok_or_else(|| anyhow!("Failed to get current process session id"))?;
+        let session_id = user_gui_session(current, || get_current_session_id(true))?;
+        if is_session_prelogin(session_id) != Some(false) {
+            bail!("No signed-in user session");
+        }
         run_exe_in_session(exe, arg, session_id, show)
     } else {
         run_exe_direct(exe, arg, show)
@@ -892,17 +958,12 @@ pub fn run_exe_in_session(
     session_id: DWORD,
     show: bool,
 ) -> ResultType<Option<std::process::Child>> {
-    use std::os::windows::ffi::OsStrExt;
-    let cmd = format!("\"{}\" {}", exe, arg.join(" "),);
-    let wstr: Vec<u16> = std::ffi::OsStr::new(&cmd)
-        .encode_wide()
-        .chain(Some(0).into_iter())
-        .collect();
-    let wstr = wstr.as_ptr();
+    let (application, command) = session_command(exe, &arg)?;
     let mut token_pid = 0;
     let h = unsafe {
         LaunchProcessWin(
-            wstr,
+            application.as_ptr(),
+            command.as_ptr(),
             session_id,
             TRUE,
             if show { TRUE } else { FALSE },
@@ -911,20 +972,18 @@ pub fn run_exe_in_session(
     };
     if h.is_null() {
         if token_pid == 0 {
-            bail!(
-                "Failed to launch {:?} with session id {}: no process {}",
-                arg,
-                session_id,
-                EXPLORER_EXE
-            );
+            // The connection manager distinguishes a desktop that has not
+            // started yet from a failed launch in a signed-in session.
+            bail!("No {} process in session {}", EXPLORER_EXE, session_id);
         }
         bail!(
-            "Failed to launch {:?} with session id {}: {}",
-            arg,
+            "Failed to launch user process in session {}: {}",
             session_id,
             io::Error::last_os_error()
         );
     }
+    // This API returns no Child for a session launch.
+    unsafe { CloseHandle(h) };
     Ok(None)
 }
 
@@ -2753,7 +2812,8 @@ pub fn is_elevated(process_id: Option<DWORD>) -> ResultType<bool> {
                 io::Error::last_os_error()
             )
         }
-        let _handle = RAIIHandle(handle);
+        // GetCurrentProcess() returns a pseudo-handle owned by the OS.
+        let _handle = process_id.map(|_| RAIIHandle(handle));
         let mut token: HANDLE = mem::zeroed();
         if OpenProcessToken(handle, TOKEN_QUERY, &mut token) == FALSE {
             bail!(
@@ -2924,11 +2984,24 @@ pub fn wide_string(s: &str) -> Vec<u16> {
 // This only changes mstsc's top-level window title. The full-screen connection
 // bar is rendered separately and cannot be customized when mstsc.exe is
 // launched as an independent process.
-pub fn set_rdp_window_title(mut child: std::process::Child, name: String) {
+pub(crate) fn rdp_executable() -> ResultType<PathBuf> {
+    get_system_executable("mstsc.exe")
+}
+
+pub(crate) fn shell_directories() -> ResultType<(Option<PathBuf>, PathBuf)> {
+    let program_files = installer_shell::get_known_folder(
+        &windows::Win32::UI::Shell::FOLDERID_ProgramFiles,
+    ).ok();
+    // get_system_executable resolves the base by GetSystemDirectoryW.
+    Ok((program_files, get_system_executable("")?))
+}
+
+pub(crate) fn set_rdp_window_title(
+    mut child: std::process::Child,
+    name: String,
+    credential: impl Send + 'static,
+) {
     let name: String = name.chars().filter(|c| !c.is_control()).take(120).collect();
-    if name.is_empty() {
-        return;
-    }
     let process_id = child.id();
     // mstsc owns the title and can restore "localhost" while connecting or
     // reconnecting. Follow only the process we launched and reapply the peer
@@ -2936,6 +3009,7 @@ pub fn set_rdp_window_title(mut child: std::process::Child, name: String) {
     if let Err(err) = std::thread::Builder::new()
         .name("rdp-window-title".to_owned())
         .spawn(move || {
+            let _credential = credential;
             let mut warned = false;
             loop {
                 match child.try_wait() {
@@ -2944,6 +3018,7 @@ pub fn set_rdp_window_title(mut child: std::process::Child, name: String) {
                         log::warn!("Failed to query mstsc process: {}", err);
                         break;
                     }
+                    Ok(None) if name.is_empty() => {}
                     Ok(None) => match set_process_rdp_window_title(process_id, &name) {
                         Ok(()) => warned = false,
                         Err(err) if !warned => {
@@ -3042,16 +3117,31 @@ pub fn send_message_to_hnwd(
     return true;
 }
 
+fn logon_name(user: &str) -> ResultType<(&str, Option<&str>)> {
+    let (name, domain) = match user.split_once('\\') {
+        Some((domain, name)) if !domain.is_empty() => (name, Some(domain)),
+        Some(_) => bail!("Invalid logon domain"),
+        None => (user, None),
+    };
+    if name.is_empty() || name.contains('\\') || user.contains('\0') {
+        bail!("Invalid logon user");
+    }
+    Ok((name, domain))
+}
+
 pub fn get_logon_user_token(user: &str, pwd: &str) -> ResultType<HANDLE> {
-    let user_split = user.split("\\").collect::<Vec<&str>>();
-    let wuser = wide_string(user_split.get(1).unwrap_or(&user));
-    let wpc = wide_string(user_split.get(0).unwrap_or(&""));
+    let (name, domain) = logon_name(user)?;
+    if pwd.contains('\0') {
+        bail!("Invalid logon password");
+    }
+    let wuser = wide_string(name);
+    let wpc = domain.map(wide_string);
     let wpwd = wide_string(pwd);
     let mut ph_token: HANDLE = std::ptr::null_mut();
     let res = unsafe {
         LogonUserW(
             wuser.as_ptr(),
-            wpc.as_ptr(),
+            wpc.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
             wpwd.as_ptr(),
             LOGON32_LOGON_INTERACTIVE,
             LOGON32_PROVIDER_DEFAULT,
@@ -3079,13 +3169,17 @@ pub fn get_logon_user_token(user: &str, pwd: &str) -> ResultType<HANDLE> {
 // Ensure the token returned is a primary token.
 // If the provided token is an impersonation token, it duplicates it to a primary token.
 // If the provided token is already a primary token, it returns it as is.
-// The caller is responsible for closing the returned token handle.
+// Consumes a valid input handle, including on error. The caller owns only
+// the returned primary handle.
 pub fn ensure_primary_token(user_token: HANDLE) -> ResultType<HANDLE> {
+    use std::os::windows::io::{FromRawHandle, IntoRawHandle, OwnedHandle};
+
     if user_token.is_null() || user_token == INVALID_HANDLE_VALUE {
         bail!("Invalid user token provided");
     }
 
     unsafe {
+        let source = OwnedHandle::from_raw_handle(user_token as _);
         let mut token_type: TOKEN_TYPE = 0;
         let mut return_length: DWORD = 0;
 
@@ -3105,8 +3199,11 @@ pub fn ensure_primary_token(user_token: HANDLE) -> ResultType<HANDLE> {
 
         if token_type == TokenImpersonation {
             let mut duplicate_token: HANDLE = std::ptr::null_mut();
-            let dup_res = DuplicateToken(user_token, SecurityImpersonation, &mut duplicate_token);
-            CloseHandle(user_token);
+            // Request the same access rights as the source, changing only
+            // the token type required by CreateProcessAsUserW.
+            let dup_res = DuplicateTokenEx(
+                user_token, 0, null_mut(), SecurityImpersonation, TokenPrimary, &mut duplicate_token,
+            );
             if dup_res == FALSE {
                 bail!(
                     "Failed to duplicate token, error {}",
@@ -3114,10 +3211,20 @@ pub fn ensure_primary_token(user_token: HANDLE) -> ResultType<HANDLE> {
                 );
             }
             Ok(duplicate_token)
+        } else if token_type == TokenPrimary {
+            Ok(source.into_raw_handle() as HANDLE)
         } else {
-            Ok(user_token)
+            bail!("Unexpected Windows token type");
         }
     }
+}
+
+fn group_grants_access(attributes: DWORD) -> bool {
+    // SID_AND_ATTRIBUTES flags from winnt.h. A filtered administrator
+    // token can still contain its Administrators SID for deny checks.
+    const SE_GROUP_ENABLED: DWORD = 0x0000_0004;
+    const SE_GROUP_USE_FOR_DENY_ONLY: DWORD = 0x0000_0010;
+    attributes & (SE_GROUP_ENABLED | SE_GROUP_USE_FOR_DENY_ONLY) == SE_GROUP_ENABLED
 }
 
 pub fn is_user_token_admin(user_token: HANDLE) -> ResultType<bool> {
@@ -3146,7 +3253,8 @@ pub fn is_user_token_admin(user_token: HANDLE) -> ResultType<bool> {
             bail!("Token groups buffer size is zero");
         }
 
-        let mut buffer = vec![0u8; dw_size as usize];
+        let capacity = dw_size;
+        let mut buffer = vec![0usize; (capacity as usize).div_ceil(mem::size_of::<usize>())];
         if GetTokenInformation(
             user_token,
             TokenGroups,
@@ -3161,11 +3269,19 @@ pub fn is_user_token_admin(user_token: HANDLE) -> ResultType<bool> {
             );
         }
 
+        if dw_size > capacity || (dw_size as usize) < mem::size_of::<DWORD>() {
+            bail!("Invalid token group data size");
+        }
         let p_token_groups = buffer.as_ptr() as *const TOKEN_GROUPS;
         let group_count = (*p_token_groups).GroupCount;
 
         if group_count == 0 {
             return Ok(false);
+        }
+        let entry_size = mem::size_of::<winapi::um::winnt::SID_AND_ATTRIBUTES>();
+        let header_size = mem::size_of::<TOKEN_GROUPS>() - entry_size;
+        if group_count as usize > (dw_size as usize).saturating_sub(header_size) / entry_size {
+            bail!("Invalid token group count");
         }
 
         let mut nt_authority: SID_IDENTIFIER_AUTHORITY = SID_IDENTIFIER_AUTHORITY {
@@ -3199,7 +3315,7 @@ pub fn is_user_token_admin(user_token: HANDLE) -> ResultType<bool> {
         let groups =
             std::slice::from_raw_parts((*p_token_groups).Groups.as_ptr(), group_count as usize);
         for group in groups {
-            if EqualSid(administrators_group, group.Sid) == TRUE {
+            if group_grants_access(group.Attributes) && EqualSid(administrators_group, group.Sid) == TRUE {
                 is_admin = true;
                 break;
             }
@@ -3223,27 +3339,29 @@ pub fn create_process_with_logon(user: &str, pwd: &str, exe: &str, arg: &str) ->
     ]);
 
     unsafe {
-        let user_split = user.split("\\").collect::<Vec<&str>>();
-        let wuser = wide_string(user_split.get(1).unwrap_or(&user));
-        let wpc = wide_string(user_split.get(0).unwrap_or(&""));
+        let (name, domain) = logon_name(user)?;
+        if pwd.contains('\0') {
+            bail!("Invalid logon password");
+        }
+        let wuser = wide_string(name);
+        let wpc = domain.map(wide_string);
         let wpwd = wide_string(pwd);
         let cmd = if arg.is_empty() {
             format!("\"{}\"", exe)
         } else {
             format!("\"{}\" {}", exe, arg)
         };
-        let mut wcmd = wide_string(&cmd);
+        let (wexe, mut wcmd) = launch_strings(exe, &cmd)?;
         let mut si: STARTUPINFOW = mem::zeroed();
         si.wShowWindow = SW_HIDE as _;
         si.lpDesktop = NULL as _;
         si.cb = std::mem::size_of::<STARTUPINFOW>() as _;
         si.dwFlags = STARTF_USESHOWWINDOW;
         let mut pi: PROCESS_INFORMATION = mem::zeroed();
-        let wexe = wide_string(exe);
         if FALSE
             == CreateProcessWithLogonW(
                 wuser.as_ptr(),
-                wpc.as_ptr(),
+                wpc.as_ref().map_or(std::ptr::null(), |d| d.as_ptr()),
                 wpwd.as_ptr(),
                 LOGON_WITH_PROFILE,
                 wexe.as_ptr(),
@@ -3264,6 +3382,8 @@ pub fn create_process_with_logon(user: &str, pwd: &str, exe: &str, arg: &str) ->
                 io::Error::from_raw_os_error(last_error as _)
             );
         }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
     }
     return Ok(());
 }
@@ -4707,13 +4827,57 @@ pub mod reg_display_settings {
     }
 }
 
+fn printer_name_at(buffer: &[u8], offset: usize) -> Option<String> {
+    if offset % 2 != 0 {
+        return None;
+    }
+    let mut units = Vec::new();
+    for pair in buffer.get(offset..)?.chunks_exact(2).take(500) {
+        let unit = u16::from_le_bytes([pair[0], pair[1]]);
+        if unit == 0 {
+            return if units.is_empty() { None } else { String::from_utf16(&units).ok() };
+        }
+        units.push(unit);
+    }
+    None
+}
+
+fn printer_names_from_buffer(
+    buffer: &[u8],
+    needed_bytes: DWORD,
+    returned_count: DWORD,
+) -> ResultType<Vec<String>> {
+    let entry_size = mem::size_of::<PRINTER_INFO_1W>();
+    if needed_bytes as usize > buffer.len() {
+        bail!("Invalid printer buffer size");
+    }
+    if returned_count as usize > needed_bytes as usize / entry_size {
+        bail!("Invalid printer count");
+    }
+    // pcbNeeded bounds the entry count, but EnumPrintersW may pack the
+    // strings at the end of cbBuf when the second call needs fewer bytes.
+    let base = buffer.as_ptr() as usize;
+    let mut names = Vec::new();
+    for entry in buffer.chunks_exact(entry_size).take(returned_count as usize) {
+        // A complete record need not be aligned in the byte buffer. Never
+        // dereference the returned pointer, only use a checked byte offset.
+        let info = unsafe { std::ptr::read_unaligned(entry.as_ptr().cast::<PRINTER_INFO_1W>()) };
+        if let Some(name) = (info.pName as usize).checked_sub(base)
+            .and_then(|offset| printer_name_at(buffer, offset))
+        {
+            names.push(name);
+        }
+    }
+    Ok(names)
+}
+
 pub fn get_printer_names() -> ResultType<Vec<String>> {
     let mut needed_bytes = 0;
     let mut returned_count = 0;
 
     unsafe {
         // First call to get required buffer size
-        EnumPrintersW(
+        let probe = EnumPrintersW(
             PRINTER_ENUM_LOCAL | PRINTER_ENUM_CONNECTIONS,
             std::ptr::null_mut(),
             1,
@@ -4723,6 +4887,12 @@ pub fn get_printer_names() -> ResultType<Vec<String>> {
             &mut returned_count,
         );
 
+        if needed_bytes == 0 {
+            if probe == FALSE {
+                return Err(io::Error::last_os_error().into());
+            }
+            return Ok(Vec::new());
+        }
         let mut buffer = vec![0u8; needed_bytes as usize];
 
         if EnumPrintersW(
@@ -4738,81 +4908,57 @@ pub fn get_printer_names() -> ResultType<Vec<String>> {
             return Err(anyhow!("Failed to enumerate printers"));
         }
 
-        let ptr = buffer.as_ptr() as *const PRINTER_INFO_1W;
-        let printers = std::slice::from_raw_parts(ptr, returned_count as usize);
-
-        Ok(printers
-            .iter()
-            .filter_map(|p| {
-                let name = p.pName;
-                if !name.is_null() {
-                    let mut len = 0;
-                    while len < 500 {
-                        if name.add(len).is_null() || *name.add(len) == 0 {
-                            break;
-                        }
-                        len += 1;
-                    }
-                    if len > 0 && len < 500 {
-                        Some(String::from_utf16_lossy(std::slice::from_raw_parts(
-                            name, len,
-                        )))
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            })
-            .collect())
+        printer_names_from_buffer(&buffer, needed_bytes, returned_count)
     }
 }
 
 extern "C" {
-    fn PrintXPSRawData(printer_name: *const u16, raw_data: *const u8, data_size: c_ulong) -> DWORD;
+    fn PrintXPSRawData(printer_name: *const u16, raw_data: *const u8, data_size: c_ulong) -> i32;
+}
+
+fn print_size(len: usize) -> ResultType<c_ulong> {
+    if len == 0 {
+        bail!("Empty print job");
+    }
+    Ok(c_ulong::try_from(len)?)
+}
+
+fn default_printer_name(buffer: &[u16], reported: DWORD) -> ResultType<String> {
+    let name = buffer.get(..reported as usize)
+        .and_then(|units| units.strip_suffix(&[0]))
+        .filter(|name| !name.is_empty() && !name.contains(&0))
+        .ok_or_else(|| anyhow!("Invalid default printer name"))?;
+    Ok(String::from_utf16(name)?)
 }
 
 pub fn send_raw_data_to_printer(printer_name: Option<String>, data: Vec<u8>) -> ResultType<()> {
+    let size = print_size(data.len())?;
     let mut printer_name = printer_name.unwrap_or_default();
     if printer_name.is_empty() {
-        // use GetDefaultPrinter to get the default printer name
-        let mut needed_bytes = 0;
+        // The default printer may change between calls. The second length
+        // is a count of UTF-16 units including the terminator.
+        let mut units = 0;
         unsafe {
-            GetDefaultPrinterW(std::ptr::null_mut(), &mut needed_bytes);
-        }
-        if needed_bytes > 0 {
-            let mut default_printer_name = vec![0u16; needed_bytes as usize];
-            unsafe {
-                GetDefaultPrinterW(
-                    default_printer_name.as_mut_ptr() as *mut _,
-                    &mut needed_bytes,
-                );
+            GetDefaultPrinterW(null_mut(), &mut units);
+            if units == 0 || units > 32_767 {
+                bail!("Invalid default printer name length");
             }
-            printer_name = String::from_utf16_lossy(&default_printer_name[..needed_bytes as usize]);
-        }
-    } else {
-        if let Ok(names) = crate::platform::windows::get_printer_names() {
-            if !names.contains(&printer_name) {
-                // Don't set the first printer as current printer.
-                // It may not be the desired printer.
-                bail!("Printer name \"{}\" not found", &printer_name);
+            let mut buffer = vec![0u16; units as usize];
+            if GetDefaultPrinterW(buffer.as_mut_ptr(), &mut units) == FALSE {
+                return Err(io::Error::last_os_error().into());
             }
+            printer_name = default_printer_name(&buffer, units)?;
         }
-    }
-    if printer_name.is_empty() {
-        return Err(anyhow!("Failed to get printer name"));
+    } else if printer_name.contains('\0') || !get_printer_names()?.contains(&printer_name) {
+        bail!("Invalid or unavailable printer");
     }
 
     log::info!("Sending data to printer: {}", &printer_name);
     let printer_name = wide_string(&printer_name);
     unsafe {
-        let res = PrintXPSRawData(
-            printer_name.as_ptr(),
-            data.as_ptr() as *const u8,
-            data.len() as c_ulong,
-        );
+        let res = PrintXPSRawData(printer_name.as_ptr(), data.as_ptr(), size);
         if res != 0 {
-            bail!("Failed to send data to the printer, see logs in C:\\Windows\\temp\\test_idesk.log for more details.");
+            bail!("XPS print failed with HRESULT {:#010x}", res as u32);
         } else {
             log::info!("Successfully sent data to the printer");
         }
@@ -5066,6 +5212,115 @@ pub(super) fn get_pids_with_first_arg_by_wmic<S1: AsRef<str>, S2: AsRef<str>>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn service_gui_requires_an_interactive_session_and_preserves_rdp_affinity() {
+        assert!(user_gui_session(0, || 0).is_err());
+        assert!(user_gui_session(0, || u32::MAX).is_err());
+        assert_eq!(user_gui_session(0, || 9).unwrap(), 9);
+        assert_eq!(user_gui_session(7, || panic!("cross-session lookup")).unwrap(), 7);
+    }
+
+    #[test]
+    fn session_launch_preserves_argument_boundaries_and_rejects_truncation() {
+        let exe = r"C:\Program Files\iDesk\idesk.exe";
+        let args = ["--connect", "peer id", "--switch_uuid", "value", "", "a\"b", "end\\", "\\\""];
+        let (image, command) = session_command(exe, &args).unwrap();
+        assert_eq!(image, wide_string(exe));
+        assert_eq!(command, wide_string(
+            r#""C:\Program Files\iDesk\idesk.exe" "--connect" "peer id" "--switch_uuid" "value" "" "a\"b" "end\\" "\\\"""#
+        ));
+        assert!(session_command("idesk.exe", &args).is_err());
+        assert!(session_command("C:\\x\"y.exe", &args).is_err());
+        assert!(session_command(exe, &["bad\0arg"]).is_err());
+        assert!(session_command(exe, &[&"界".repeat(512)]).is_ok());
+        assert!(session_command(exe, &[&"x".repeat(32_767)]).is_err());
+    }
+
+    #[test]
+    fn logon_names_and_admin_membership_are_unambiguous() {
+        assert_eq!(logon_name("alice").unwrap(), ("alice", None));
+        assert_eq!(logon_name("alice@example.org").unwrap(), ("alice@example.org", None));
+        assert_eq!(logon_name(r"WORK\alice").unwrap(), ("alice", Some("WORK")));
+        for bad in ["", "\\alice", "WORK\\", "a\\b\\c", "a\0b"] {
+            assert!(logon_name(bad).is_err());
+        }
+        assert!(group_grants_access(4));
+        assert!(group_grants_access(7));
+        for denied in [0, 2, 16, 20] {
+            assert!(!group_grants_access(denied));
+        }
+        assert!(ensure_primary_token(null_mut()).is_err());
+        assert!(ensure_primary_token(INVALID_HANDLE_VALUE).is_err());
+    }
+
+    #[test]
+    fn current_user_impersonation_handle_is_converted_to_an_owned_primary_token() {
+        use base::platform::windows::RAIIHandle;
+        use winapi::um::winnt::TOKEN_DUPLICATE;
+
+        unsafe {
+            let mut source = null_mut();
+            let rights = TOKEN_QUERY | TOKEN_DUPLICATE;
+            assert_ne!(OpenProcessToken(GetCurrentProcess(), rights, &mut source), FALSE);
+            let source = RAIIHandle(source);
+            let mut input = null_mut();
+            assert_ne!(DuplicateTokenEx(
+                source.0, rights, null_mut(), SecurityImpersonation, TokenImpersonation, &mut input,
+            ), FALSE);
+            let primary = ensure_primary_token(input).unwrap();
+            let result = RAIIHandle(ensure_primary_token(primary).unwrap());
+            assert_eq!(result.0, primary);
+            let mut kind: TOKEN_TYPE = 0;
+            let mut returned = 0;
+            assert_ne!(GetTokenInformation(
+                result.0, TokenType, &mut kind as *mut _ as *mut _,
+                mem::size_of::<TOKEN_TYPE>() as DWORD, &mut returned,
+            ), FALSE);
+            assert_eq!(kind, TokenPrimary);
+        }
+    }
+
+    #[test]
+    fn printer_names_can_be_packed_beyond_the_second_size_report() {
+        let entry = mem::size_of::<PRINTER_INFO_1W>();
+        let mut buffer = vec![0u8; 2 * entry + 4];
+        let tail = buffer.len() - 4;
+        buffer[tail..].copy_from_slice(&[65, 0, 0, 0]);
+        unsafe {
+            let base = buffer.as_mut_ptr();
+            let record = base.cast::<PRINTER_INFO_1W>();
+            std::ptr::addr_of_mut!((*record).pName).write_unaligned(base.add(tail).cast());
+        }
+        let needed = (entry + 4) as DWORD;
+        assert_eq!(printer_names_from_buffer(&buffer, needed, 1).unwrap(), vec!["A".to_owned()]);
+        assert_eq!(printer_names_from_buffer(&buffer, buffer.len() as DWORD, 1).unwrap(), vec!["A".to_owned()]);
+        assert!(printer_names_from_buffer(&buffer, buffer.len() as DWORD + 1, 1).is_err());
+        assert!(printer_names_from_buffer(&buffer, needed, 2).is_err());
+        assert!(printer_names_from_buffer(&buffer, entry as DWORD - 1, 1).is_err());
+        assert!(printer_names_from_buffer(&buffer, 0, 0).unwrap().is_empty());
+    }
+
+    #[test]
+    fn printer_buffers_reject_changed_lengths_and_unterminated_names() {
+        let name = [65, 66, 0];
+        assert_eq!(default_printer_name(&name, 3).unwrap(), "AB");
+        for size in [0, 1, 2, 4, u32::MAX] {
+            assert!(default_printer_name(&name, size).is_err());
+        }
+        assert!(default_printer_name(&[65, 0, 66, 0], 4).is_err());
+        let bytes = [0, 0, 65, 0, 0, 0];
+        assert_eq!(printer_name_at(&bytes, 2).as_deref(), Some("A"));
+        assert!(printer_name_at(&bytes, 1).is_none());
+        assert!(printer_name_at(&bytes, usize::MAX - 1).is_none());
+        assert!(printer_name_at(&bytes[..5], 2).is_none());
+        assert!(print_size(0).is_err());
+        assert_eq!(print_size(16).unwrap(), 16);
+        #[cfg(target_pointer_width = "64")]
+        assert!(print_size(u32::MAX as usize + 1).is_err());
+        // Invalid arguments return before COM, DLL loading or printer access.
+        assert_ne!(unsafe { PrintXPSRawData(std::ptr::null(), std::ptr::null(), 0) }, 0);
+    }
 
     #[test]
     fn shortcut_scripts_have_distinct_paths_for_the_same_tip() {

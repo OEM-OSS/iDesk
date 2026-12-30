@@ -16,41 +16,8 @@ use hbb_common::{
 };
 use base::message_proto::*;
 
-fn run_rdp(port: u16, name: &str) {
-    std::process::Command::new("cmdkey")
-        .arg("/delete:localhost")
-        .output()
-        .ok();
-    let username = std::env::var("rdp_username").unwrap_or_default();
-    let password = std::env::var("rdp_password").unwrap_or_default();
-    if !username.is_empty() || !password.is_empty() {
-        let mut args = vec!["/generic:localhost".to_owned()];
-        if !username.is_empty() {
-            args.push(format!("/user:{}", username));
-        }
-        if !password.is_empty() {
-            args.push(format!("/pass:{}", password));
-        }
-        std::process::Command::new("cmdkey")
-            .args(&args)
-            .output()
-            .ok();
-    }
-    // Keep using /v instead of a generated .rdp file: mstsc then preserves the
-    // user's Default.rdp settings and avoids unsigned-file warnings or policies.
-    match std::process::Command::new("mstsc")
-        .arg(format!("/v:localhost:{}", port))
-        .spawn()
-    {
-        Ok(child) => {
-            #[cfg(windows)]
-            crate::platform::set_rdp_window_title(child, name.to_owned());
-            #[cfg(not(windows))]
-            let _ = (child, name);
-        }
-        Err(err) => log::warn!("Failed to launch mstsc: {}", err),
-    }
-}
+#[cfg(windows)]
+pub(crate) mod rdp;
 
 // Show the peer identity with its hostname, using the ID when no alias exists.
 fn rdp_display_name(lc: &Arc<RwLock<LoginConfigHandler>>, id: &str) -> String {
@@ -81,12 +48,31 @@ pub async fn listen(
     remote_host: String,
     remote_port: i32,
 ) -> ResultType<()> {
-    let listener = tcp::new_listener(format!("127.0.0.1:{}", port), true).await?;
+    let is_rdp = port == 0;
+    #[cfg(windows)]
+    let rdp = is_rdp.then(rdp::Target::new);
+    #[cfg(windows)]
+    let host = rdp.as_ref().map(|session| session.host()).unwrap_or(std::net::Ipv4Addr::LOCALHOST);
+    #[cfg(not(windows))]
+    let host = std::net::Ipv4Addr::LOCALHOST;
+    let listener = tcp::new_listener(format!("{}:{}", host, port), !is_rdp).await?;
     let addr = listener.local_addr()?;
     log::info!("listening on port {:?}", addr);
-    let is_rdp = port == 0;
+    let launch = || -> ResultType<()> {
+        let name = rdp_display_name(&lc, &id);
+        #[cfg(windows)]
+        if let Some(session) = &rdp {
+            session.launch(addr.port(), name, &lc.read().unwrap())?;
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            std::process::Command::new("mstsc").arg(format!("/v:{}", addr)).spawn()?;
+        }
+        Ok(())
+    };
     if is_rdp {
-        run_rdp(addr.port(), &rdp_display_name(&lc, &id));
+        launch()?;
     }
     let mut ui_receiver = ui_receiver;
     // One tunnel per mapping; the listener drops it on its way out, and that
@@ -142,12 +128,13 @@ pub async fn listen(
             }
             d = ui_receiver.recv() => {
                 match d {
-                    Some(Data::Close) => {
+                    Some(Data::Close) | None => {
                         break;
                     }
-                    Some(Data::NewRDP) => {
-                        println!("receive run_rdp from ui_receiver");
-                        run_rdp(addr.port(), &rdp_display_name(&lc, &id));
+                    Some(Data::NewRDP) if is_rdp => {
+                        if let Err(err) = launch() {
+                            interface.on_establish_connection_error(err.to_string());
+                        }
                     }
                     _ => {}
                 }
@@ -175,11 +162,11 @@ async fn connect_and_login(
     } else {
         ConnType::PORT_FORWARD
     };
-    let ((mut stream, direct, pk, kcp, _stream_type), (feedback, rendezvous_server), grant) =
+    let ((mut stream, direct, pk, kcp, _stream_type), (feedback, rendezvous_server), pending) =
         Client::start(id, key, token, conn_type, interface.clone()).await?;
     let mut trust = crate::trusted_devices::client::Session::new(
         &interface.get_lch().read().unwrap(), stream.is_secured(), pk.as_deref())?;
-    trust.book_grant = grant;
+    trust.book_pending = pending;
     interface.update_direct(Some(direct));
     if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
         if !confirm_insecure_connection(&interface, ui_receiver).await {
@@ -241,7 +228,11 @@ async fn connect_and_login(
             d = ui_receiver.recv() => {
                 match d {
                     Some(Data::Login(login)) => match &challenge {
-                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, false, &mut trust, &mut stream).await,
+                        Some(hash) => {
+                            if !login_from_ui(&interface, hash, login, remote_host, remote_port, false, &mut trust, &mut stream).await {
+                                return Ok(None);
+                            }
+                        }
                         None => pending_login = Some(login),
                     },
                     // The Close is the listener's, which never sees it once the login has
@@ -316,10 +307,7 @@ async fn hash_arrived(
     stream: &mut Stream,
 ) -> bool {
     match pending_login {
-        Some(login) => {
-            login_from_ui(interface, &hash, login, remote_host, remote_port, mux, trust, stream).await;
-            true
-        }
+        Some(login) => login_from_ui(interface, &hash, login, remote_host, remote_port, mux, trust, stream).await,
         None => login_with_hash(interface, password, hash, remote_host, remote_port, mux, trust, stream).await,
     }
 }
@@ -335,7 +323,7 @@ async fn login_from_ui(
     mux: bool,
     trust: &mut crate::trusted_devices::client::Session,
     stream: &mut Stream,
-) {
+) -> bool {
     let lc = interface.get_lch();
     let turn = lc.read().unwrap().port_forward_login_turn.clone();
     let _turn = turn.lock().await;
@@ -348,7 +336,7 @@ async fn login_from_ui(
     let (os_username, os_password, password, remember) = login;
     interface
         .handle_login_from_ui(os_username, os_password, password, remember, trust, stream)
-        .await;
+        .await
 }
 
 /// The first accept of a multiplexed mapping. It logs in asking for the
@@ -429,11 +417,11 @@ async fn connect_and_login_mux(
     } else {
         ConnType::PORT_FORWARD
     };
-    let ((mut stream, direct, pk, kcp, _stream_type), (feedback, rendezvous_server), grant) =
+    let ((mut stream, direct, pk, kcp, _stream_type), (feedback, rendezvous_server), pending) =
         Client::start(id, key, token, conn_type, interface.clone()).await?;
     let mut trust = crate::trusted_devices::client::Session::new(
         &interface.get_lch().read().unwrap(), stream.is_secured(), pk.as_deref())?;
-    trust.book_grant = grant;
+    trust.book_pending = pending;
     interface.update_direct(Some(direct));
     if !stream.is_secured() && !crate::common::is_direct_ip_access(id) {
         if !confirm_insecure_connection(&interface, ui_receiver).await {
@@ -498,7 +486,11 @@ async fn connect_and_login_mux(
             d = ui_receiver.recv() => {
                 match d {
                     Some(Data::Login(login)) => match &challenge {
-                        Some(hash) => login_from_ui(&interface, hash, login, remote_host, remote_port, true, &mut trust, &mut stream).await,
+                        Some(hash) => {
+                            if !login_from_ui(&interface, hash, login, remote_host, remote_port, true, &mut trust, &mut stream).await {
+                                return Ok(None);
+                            }
+                        }
                         None => pending_login = Some(login),
                     },
                     // The Close is the listener's, which never sees it once the login has
@@ -671,7 +663,7 @@ mod login_tests {
             remember: bool,
             trust: &mut crate::trusted_devices::client::Session,
             peer: &mut Stream,
-        ) {
+        ) -> bool {
             crate::client::handle_login_from_ui(
                 self.lc.clone(),
                 os_username,
@@ -681,7 +673,7 @@ mod login_tests {
                 trust,
                 peer,
             )
-            .await.unwrap();
+            .await.is_ok()
         }
         async fn handle_test_delay(&self, _t: TestDelay, _peer: &mut Stream) {}
         fn get_lch(&self) -> Arc<RwLock<LoginConfigHandler>> {
@@ -777,10 +769,31 @@ mod login_tests {
             assert!(login_with_hash(&ui, "pw", hash("a"), "a", 1, false, &mut Default::default(), &mut a).await);
             login_at(&mut a_peer).await;
             let typed = (String::new(), String::new(), "pw".to_owned(), false);
-            login_from_ui(&ui, &hash("b"), typed, "b", 2, false, &mut Default::default(), &mut b).await;
+            assert!(login_from_ui(&ui, &hash("b"), typed, "b", 2, false, &mut Default::default(), &mut b).await);
             let lr = login_at(&mut b_peer).await;
             assert_eq!(lr.password, digest("b"));
             assert_eq!(target(&lr), ("b".to_owned(), 2));
+        });
+    }
+
+    #[test]
+    fn a_queued_login_reports_failure_without_waiting_for_another_message() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            for mux in [false, true] {
+                let ui = window();
+                let (mut a, mut peer) = loopback().await;
+                let typed = || (String::new(), String::new(), "pw".to_owned(), false);
+                assert!(hash_arrived(&ui, "", hash("queued"), Some(typed()), "own", 9, mux,
+                    &mut Default::default(), &mut a).await);
+                let request = login_at(&mut peer).await;
+                assert_eq!(request.password, digest("queued"));
+                assert_eq!(target(&request), ("own".into(), 9));
+                ui.lc.write().unwrap().initialize("123456".into(), ConnType::PORT_FORWARD,
+                    None, false, None, Some("invalid".into()), None, "");
+                assert!(!hash_arrived(&ui, "", hash("rejected"), Some(typed()), "own", 9, mux,
+                    &mut Default::default(), &mut a).await);
+            }
         });
     }
 

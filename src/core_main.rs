@@ -143,6 +143,7 @@ pub fn core_main() -> Option<CoreMainAction> {
         // return None to terminate the process
         return None;
     }
+    base::fs::download::cleanup_staging();
     let mut args = Vec::new();
     let mut flutter_args = Vec::new();
     let mut i = 0;

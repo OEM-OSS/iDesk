@@ -47,13 +47,16 @@ import java.io.FileOutputStream
 
 class MainActivity : FlutterActivity() {
     companion object {
+        @Volatile
         var flutterMethodChannel: MethodChannel? = null
+            private set
         private var _rdClipboardManager: RdClipboardManager? = null
         val rdClipboardManager: RdClipboardManager?
             get() = _rdClipboardManager;
     }
 
     private val channelTag = "mChannel"
+    private var ownedChannel: MethodChannel? = null
     private val logTag = "mMainActivity"
     private var mainService: MainService? = null
     private var serviceBound = false
@@ -98,11 +101,13 @@ class MainActivity : FlutterActivity() {
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
         if (MainService.isReady) bindMainService()
-        flutterMethodChannel = MethodChannel(
+        val channel = MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,
             channelTag
         )
-        initFlutterChannel(flutterMethodChannel!!)
+        ownedChannel = channel
+        flutterMethodChannel = channel
+        initFlutterChannel(channel)
         thread {
             try {
                 setCodecInfo()
@@ -266,6 +271,11 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        ownedChannel?.setMethodCallHandler(null)
+        if (flutterMethodChannel === ownedChannel) {
+            flutterMethodChannel = null
+        }
+        ownedChannel = null
         documentPicker.close()
         Log.e(logTag, "onDestroy")
         // The process can outlive the UI whenever something keeps it alive:
@@ -381,9 +391,8 @@ class MainActivity : FlutterActivity() {
                     if (call.arguments is Int) {
                         val id = call.arguments as Int
                         mainService?.cancelNotification(id)
-                    } else {
-                        result.success(true)
                     }
+                    result.success(true)
                 }
                 "enable_soft_keyboard" -> {
                     // https://blog.csdn.net/hanye2020/article/details/105553780
@@ -677,9 +686,11 @@ class MainActivity : FlutterActivity() {
                 }
                 "on_voice_call_started" -> {
                     onVoiceCallStarted()
+                    result.success(true)
                 }
                 "on_voice_call_closed" -> {
                     onVoiceCallClosed()
+                    result.success(true)
                 }
                 else -> {
                     result.error("-1", "No such method", null)

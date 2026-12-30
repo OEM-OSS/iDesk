@@ -238,7 +238,6 @@ class MainService : Service() {
     // notification
     private lateinit var notificationManager: NotificationManager
     private lateinit var notificationChannel: String
-    private lateinit var notificationBuilder: NotificationCompat.Builder
 
     override fun onCreate() {
         super.onCreate()
@@ -264,6 +263,7 @@ class MainService : Service() {
     }
 
     override fun onDestroy() {
+        FFI.releaseService(this)
         checkMediaPermission()
         stopService(Intent(this, FloatingWindowService::class.java))
         serviceHandler?.removeCallbacksAndMessages(null)
@@ -841,11 +841,10 @@ class MainService : Service() {
         } else {
             ""
         }
-        notificationBuilder = NotificationCompat.Builder(this, notificationChannel)
     }
 
     @SuppressLint("UnspecifiedImmutableFlag")
-    private fun createForegroundNotification() {
+    private fun newNotification(): NotificationCompat.Builder {
         val intent = Intent(this, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_RESET_TASK_IF_NEEDED
             action = Intent.ACTION_MAIN
@@ -857,18 +856,22 @@ class MainService : Service() {
         } else {
             PendingIntent.getActivity(this, 0, intent, FLAG_UPDATE_CURRENT)
         }
-        val notification = notificationBuilder
-            .setOngoing(true)
+        return NotificationCompat.Builder(this, notificationChannel)
             .setSmallIcon(R.mipmap.ic_stat_logo)
             .setDefaults(Notification.DEFAULT_ALL)
             .setAutoCancel(true)
             .setPriority(NotificationCompat.PRIORITY_DEFAULT)
-            .setContentTitle(DEFAULT_NOTIFY_TITLE)
-            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
             .setOnlyAlertOnce(true)
             .setContentIntent(pendingIntent)
             .setColor(ContextCompat.getColor(this, R.color.primary))
             .setWhen(System.currentTimeMillis())
+    }
+
+    private fun createForegroundNotification() {
+        val notification = newNotification()
+            .setOngoing(true)
+            .setContentTitle(DEFAULT_NOTIFY_TITLE)
+            .setContentText(translate(DEFAULT_NOTIFY_TEXT))
             .build()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             startForeground(DEFAULT_NOTIFY_ID, notification, foregroundServiceType())
@@ -935,7 +938,7 @@ class MainService : Service() {
         username: String,
         peerId: String
     ) {
-        val notification = notificationBuilder
+        val notification = newNotification()
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setContentTitle(translate("Do you accept?"))
@@ -954,7 +957,7 @@ class MainService : Service() {
         peerId: String
     ) {
         cancelNotification(clientID)
-        val notification = notificationBuilder
+        val notification = newNotification()
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setContentTitle("$type ${translate("Established")}")
@@ -969,7 +972,7 @@ class MainService : Service() {
         username: String,
         peerId: String
     ) {
-        val notification = notificationBuilder
+        val notification = newNotification()
             .setOngoing(false)
             .setPriority(NotificationCompat.PRIORITY_MAX)
             .setContentTitle(translate("Do you accept?"))
@@ -1002,9 +1005,8 @@ class MainService : Service() {
     private fun setTextNotification(_title: String?, _text: String?) {
         val title = _title ?: DEFAULT_NOTIFY_TITLE
         val text = _text ?: translate(DEFAULT_NOTIFY_TEXT)
-        val notification = notificationBuilder
-            .clearActions()
-            .setStyle(null)
+        val notification = newNotification()
+            .setOngoing(true)
             .setContentTitle(title)
             .setContentText(text)
             .build()

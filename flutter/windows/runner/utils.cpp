@@ -6,6 +6,19 @@
 #include <windows.h>
 
 #include <iostream>
+#include <string_view>
+
+namespace {
+// With a -1 source length, WideCharToMultiByte counts the terminating NUL.
+constexpr size_t Utf8PayloadLength(std::string_view bytes) {
+  return !bytes.empty() && bytes.back() == '\0' ? bytes.size() - 1 : 0;
+}
+
+static_assert(Utf8PayloadLength(std::string_view("\0", 1)) == 0);
+static_assert(Utf8PayloadLength(std::string_view("--cm\0", 5)) == 4);
+static_assert(Utf8PayloadLength(std::string_view("\xE4\xB8\xAD\0", 4)) == 3);
+static_assert(Utf8PayloadLength("missing terminator") == 0);
+}  // namespace
 
 void CreateAndAttachConsole() {
   if (::AllocConsole()) {
@@ -49,16 +62,17 @@ std::string Utf8FromUtf16(const wchar_t* utf16_string) {
       CP_UTF8, WC_ERR_INVALID_CHARS, utf16_string,
       -1, nullptr, 0, nullptr, nullptr);
   std::string utf8_string;
-  if (target_length == 0 || target_length > utf8_string.max_size()) {
+  if (target_length <= 0 || static_cast<size_t>(target_length) > utf8_string.max_size()) {
     return utf8_string;
   }
-  utf8_string.resize(target_length);
+  utf8_string.resize(static_cast<size_t>(target_length));
   int converted_length = ::WideCharToMultiByte(
       CP_UTF8, WC_ERR_INVALID_CHARS, utf16_string,
       -1, utf8_string.data(),
       target_length, nullptr, nullptr);
-  if (converted_length == 0) {
+  if (converted_length != target_length) {
     return std::string();
   }
+  utf8_string.resize(Utf8PayloadLength(utf8_string));
   return utf8_string;
 }

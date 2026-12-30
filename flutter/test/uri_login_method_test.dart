@@ -2,9 +2,17 @@ import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart' hide isLinux;
 import 'package:idesk/common.dart'
     show handleUriLink, isLinux, isWeb, listenUniLinks, recentConnectionId,
-        shortcutMatchesScope, urlLinkToCmdArgs;
+        shortcutMatchesScope, terminalLoginMethod, urlLinkToCmdArgs;
 
 void main() {
+  test('admin intent follows only the current terminal request', () {
+    expect(terminalLoginMethod('', true), 'terminal-admin');
+    expect(terminalLoginMethod('', false), '');
+    expect(terminalLoginMethod('request-approval', true),
+        'terminal-admin-request-approval');
+    expect(terminalLoginMethod('request-approval', false), 'request-approval');
+  });
+
   test('desktop shortcuts need the original server, not the original epoch', () {
     final a = 'a' * 64;
     final b = 'b' * 64;

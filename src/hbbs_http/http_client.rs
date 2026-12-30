@@ -2,7 +2,7 @@ use hbb_common::{
     async_recursion::async_recursion,
     bail,
     config::{Config, Socks5Server},
-    log::{self, info},
+    log,
     proxy::{Proxy, ProxyScheme},
     tls::{
         get_cached_tls_accept_invalid_cert, get_cached_tls_type, is_plain, upsert_tls_cache,
@@ -12,8 +12,25 @@ use hbb_common::{
 };
 use reqwest::{blocking::Client as SyncClient, Client as AsyncClient};
 
+pub(crate) fn configured_proxy(conf: &Socks5Server) -> ResultType<reqwest::Proxy> {
+    let invalid = || hbb_common::anyhow::anyhow!("Invalid proxy configuration");
+    let proxy = Proxy::from_conf(conf, None).map_err(|_| invalid())?;
+    let url = match &proxy.intercept {
+        ProxyScheme::Http { host, .. } => format!("http://{host}"),
+        ProxyScheme::Https { host, .. } => format!("https://{host}"),
+        ProxyScheme::Socks5 { addr, .. } => format!("socks5h://{addr}"),
+    };
+    let mut configured = reqwest::Proxy::all(url).map_err(|_| invalid())?;
+    if let Some(auth) = proxy.intercept.maybe_auth() {
+        if !auth.username().is_empty() && !auth.password().is_empty() {
+            configured = configured.basic_auth(auth.username(), auth.password());
+        }
+    }
+    Ok(configured)
+}
+
 macro_rules! configure_http_client {
-    ($builder:expr, $tls_type:expr, $danger_accept_invalid_cert:expr, $Client: ty) => {{
+    ($builder:expr, $tls_type:expr, $danger_accept_invalid_cert:expr) => {{
         // https://github.com/rustdesk/rustdesk/issues/11569
         // https://docs.rs/reqwest/latest/reqwest/struct.ClientBuilder.html#method.no_proxy
         let mut builder = $builder.no_proxy();
@@ -46,69 +63,24 @@ macro_rules! configure_http_client {
             }
         }
 
-        let client = if let Some(conf) = Config::get_socks() {
-            let proxy_result = Proxy::from_conf(&conf, None);
-
-            match proxy_result {
-                Ok(proxy) => {
-                    let proxy_setup = match &proxy.intercept {
-                        ProxyScheme::Http { host, .. } => {
-                            reqwest::Proxy::all(format!("http://{}", host))
-                        }
-                        ProxyScheme::Https { host, .. } => {
-                            reqwest::Proxy::all(format!("https://{}", host))
-                        }
-                        ProxyScheme::Socks5 { addr, .. } => {
-                            reqwest::Proxy::all(&format!("socks5://{}", addr))
-                        }
-                    };
-
-                    match proxy_setup {
-                        Ok(mut p) => {
-                            if let Some(auth) = proxy.intercept.maybe_auth() {
-                                if !auth.username().is_empty() && !auth.password().is_empty() {
-                                    p = p.basic_auth(auth.username(), auth.password());
-                                }
-                            }
-                            builder = builder.proxy(p);
-                            builder.build().unwrap_or_else(|e| {
-                                info!("Failed to create a proxied client: {}", e);
-                                <$Client>::new()
-                            })
-                        }
-                        Err(e) => {
-                            info!("Failed to set up proxy: {}", e);
-                            <$Client>::new()
-                        }
-                    }
-                }
-                Err(e) => {
-                    info!("Failed to configure proxy: {}", e);
-                    <$Client>::new()
-                }
-            }
-        } else {
-            builder.build().unwrap_or_else(|e| {
-                info!("Failed to create a client: {}", e);
-                <$Client>::new()
-            })
-        };
-
-        client
+        if let Some(conf) = Config::get_socks() {
+            builder = builder.proxy(configured_proxy(&conf)?);
+        }
+        Ok(builder.build()?)
     }};
 }
 
-pub fn create_http_client(tls_type: TlsType, danger_accept_invalid_cert: bool) -> SyncClient {
+pub fn create_http_client(tls_type: TlsType, danger_accept_invalid_cert: bool) -> ResultType<SyncClient> {
     let builder = SyncClient::builder();
-    configure_http_client!(builder, tls_type, danger_accept_invalid_cert, SyncClient)
+    configure_http_client!(builder, tls_type, danger_accept_invalid_cert)
 }
 
 pub fn create_http_client_async(
     tls_type: TlsType,
     danger_accept_invalid_cert: bool,
-) -> AsyncClient {
+) -> ResultType<AsyncClient> {
     let builder = AsyncClient::builder();
-    configure_http_client!(builder, tls_type, danger_accept_invalid_cert, AsyncClient)
+    configure_http_client!(builder, tls_type, danger_accept_invalid_cert)
 }
 
 pub fn get_url_for_tls<'a>(url: &'a str, proxy_conf: &'a Option<Socks5Server>) -> &'a str {
@@ -122,7 +94,7 @@ pub fn get_url_for_tls<'a>(url: &'a str, proxy_conf: &'a Option<Socks5Server>) -
     url
 }
 
-pub fn create_http_client_with_url(url: &str) -> SyncClient {
+pub fn create_http_client_with_url(url: &str) -> ResultType<SyncClient> {
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
@@ -155,14 +127,14 @@ pub fn create_http_client_with_url_strict(url: &str) -> ResultType<SyncClient> {
     } else {
         TlsType::Rustls
     };
-    Ok(create_http_client_with_url_(
+    create_http_client_with_url_(
         url,
         tls_url,
         tls_type,
         can_reuse_cached_probe,
         Some(false),
         Some(false),
-    ))
+    )
 }
 
 fn create_http_client_with_url_(
@@ -172,10 +144,10 @@ fn create_http_client_with_url_(
     is_tls_type_cached: bool,
     danger_accept_invalid_cert: Option<bool>,
     original_danger_accept_invalid_cert: Option<bool>,
-) -> SyncClient {
-    let mut client = create_http_client(tls_type, danger_accept_invalid_cert.unwrap_or(false));
+) -> ResultType<SyncClient> {
+    let mut client = create_http_client(tls_type, danger_accept_invalid_cert.unwrap_or(false))?;
     if is_tls_type_cached && original_danger_accept_invalid_cert.is_some() {
-        return client;
+        return Ok(client);
     }
     if let Err(e) = client.head(url).send() {
         if e.is_request() {
@@ -193,7 +165,7 @@ fn create_http_client_with_url_(
                         is_tls_type_cached,
                         Some(true),
                         original_danger_accept_invalid_cert,
-                    );
+                    )?;
                 }
                 (TlsType::Rustls, false, Some(_)) => {
                     log::warn!(
@@ -208,7 +180,7 @@ fn create_http_client_with_url_(
                         is_tls_type_cached,
                         original_danger_accept_invalid_cert,
                         original_danger_accept_invalid_cert,
-                    );
+                    )?;
                 }
                 (TlsType::NativeTls, _, None) => {
                     log::warn!(
@@ -223,7 +195,7 @@ fn create_http_client_with_url_(
                         is_tls_type_cached,
                         Some(true),
                         original_danger_accept_invalid_cert,
-                    );
+                    )?;
                 }
                 _ => {
                     log::error!(
@@ -254,10 +226,10 @@ fn create_http_client_with_url_(
             danger_accept_invalid_cert.unwrap_or(false),
         );
     }
-    client
+    Ok(client)
 }
 
-pub async fn create_http_client_async_with_url(url: &str) -> AsyncClient {
+pub async fn create_http_client_async_with_url(url: &str) -> ResultType<AsyncClient> {
     let proxy_conf = Config::get_socks();
     let tls_url = get_url_for_tls(url, &proxy_conf);
     let tls_type = get_cached_tls_type(tls_url);
@@ -291,7 +263,7 @@ pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<A
     } else {
         TlsType::Rustls
     };
-    Ok(create_http_client_async_with_url_(
+    create_http_client_async_with_url_(
         url,
         tls_url,
         tls_type,
@@ -299,7 +271,7 @@ pub async fn create_http_client_async_with_url_strict(url: &str) -> ResultType<A
         Some(false),
         Some(false),
     )
-    .await)
+    .await
 }
 
 #[async_recursion]
@@ -310,11 +282,11 @@ async fn create_http_client_async_with_url_(
     is_tls_type_cached: bool,
     danger_accept_invalid_cert: Option<bool>,
     original_danger_accept_invalid_cert: Option<bool>,
-) -> AsyncClient {
+) -> ResultType<AsyncClient> {
     let mut client =
-        create_http_client_async(tls_type, danger_accept_invalid_cert.unwrap_or(false));
+        create_http_client_async(tls_type, danger_accept_invalid_cert.unwrap_or(false))?;
     if is_tls_type_cached && original_danger_accept_invalid_cert.is_some() {
-        return client;
+        return Ok(client);
     }
     if let Err(e) = client.head(url).send().await {
         match (tls_type, is_tls_type_cached, danger_accept_invalid_cert) {
@@ -332,7 +304,7 @@ async fn create_http_client_async_with_url_(
                     Some(true),
                     original_danger_accept_invalid_cert,
                 )
-                .await;
+                .await?;
             }
             (TlsType::Rustls, false, Some(_)) => {
                 log::warn!(
@@ -348,7 +320,7 @@ async fn create_http_client_async_with_url_(
                     original_danger_accept_invalid_cert,
                     original_danger_accept_invalid_cert,
                 )
-                .await;
+                .await?;
             }
             (TlsType::NativeTls, _, None) => {
                 log::warn!(
@@ -364,7 +336,7 @@ async fn create_http_client_async_with_url_(
                     Some(true),
                     original_danger_accept_invalid_cert,
                 )
-                .await;
+                .await?;
             }
             _ => {
                 log::error!(
@@ -387,5 +359,22 @@ async fn create_http_client_async_with_url_(
             danger_accept_invalid_cert.unwrap_or(false),
         );
     }
-    client
+    Ok(client)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bad_proxy_cannot_create_a_direct_client_or_expose_credentials() {
+        let mut conf = Socks5Server::default();
+        conf.proxy = "socks5h://example:secret@127.0.0.1:99999".into();
+        let err = configured_proxy(&conf).err().expect("invalid port");
+        assert_eq!(err.to_string(), "Invalid proxy configuration");
+        for proxy in ["socks5h://127.0.0.1:1080", "socks5://127.0.0.1:1080"] {
+            conf.proxy = proxy.into();
+            assert!(configured_proxy(&conf).is_ok());
+        }
+    }
 }

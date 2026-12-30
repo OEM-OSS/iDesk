@@ -112,7 +112,11 @@ bool FlutterWindow::OnCreate() {
   channel.SetMethodCallHandler(
     [](const flutter::MethodCall<>& call, std::unique_ptr<flutter::MethodResult<>> result) {
       if (call.method_name() == "bumpMouse") {
-        auto arguments = call.arguments();
+        const auto* arguments = call.arguments();
+        if (arguments == nullptr) {
+          result->Error("invalid_arguments", "Missing mouse delta");
+          return;
+        }
 
         int dx = 0, dy = 0;
 
@@ -142,6 +146,8 @@ bool FlutterWindow::OnCreate() {
         bool succeeded = Win32Desktop::BumpMouse(dx, dy);
 
         result->Success(succeeded);
+      } else {
+        result->NotImplemented();
       }
     });
 

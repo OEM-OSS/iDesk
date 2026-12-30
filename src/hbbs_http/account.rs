@@ -1,6 +1,9 @@
 use super::HbbHttpResponse;
 use crate::hbbs_http::create_http_client_with_url;
-use hbb_common::{config::LocalConfig, log, ResultType};
+use hbb_common::{
+    config::{Config, LocalConfig},
+    log, ResultType,
+};
 use serde_derive::{Deserialize, Serialize};
 use serde_repr::{Deserialize_repr, Serialize_repr};
 use std::{
@@ -124,6 +127,8 @@ pub struct OidcSession {
     code_url: Option<OidcAuthUrl>,
     auth_body: Option<AuthBody>,
     auth_attempt: u64,
+    server_epoch: u64,
+    peer_epoch: u64,
     running: bool,
     query_timeout: Duration,
 }
@@ -151,6 +156,8 @@ impl OidcSession {
             code_url: None,
             auth_body: None,
             auth_attempt: 0,
+            server_epoch: Config::server_epoch(),
+            peer_epoch: Config::peer_epoch(),
             running: false,
             query_timeout: Duration::from_secs(QUERY_TIMEOUT_SECS),
         }
@@ -163,8 +170,9 @@ impl OidcSession {
         }
         // This URL is used to detect the appropriate TLS implementation for the server.
         let login_option_url = format!("{}/api/login-options", api_server);
-        let _ = create_http_client_with_url(&login_option_url);
-        write_guard.warmed_api_server = Some(api_server.to_owned());
+        if create_http_client_with_url(&login_option_url).is_ok() {
+            write_guard.warmed_api_server = Some(api_server.to_owned());
+        }
     }
 
     fn auth(
@@ -225,7 +233,11 @@ impl OidcSession {
         self.running = false;
     }
 
-    fn start_auth_attempt(&mut self) -> u64 {
+    fn start_auth_attempt(&mut self, server_epoch: u64, peer_epoch: u64) -> u64 {
+        self.server_epoch = server_epoch;
+        self.peer_epoch = peer_epoch;
+        self.auth_body = None;
+        self.code_url = None;
         self.auth_attempt = self.auth_attempt.wrapping_add(1);
         self.auth_attempt
     }
@@ -237,7 +249,7 @@ impl OidcSession {
     }
 
     fn is_current_auth_attempt(&self, auth_attempt: u64) -> bool {
-        self.auth_attempt == auth_attempt
+        self.auth_attempt == auth_attempt && self.server_epoch == Config::server_epoch()
     }
 
     fn auth_attempt_is_current(auth_attempt: u64) -> bool {
@@ -267,6 +279,9 @@ impl OidcSession {
         remember_me: bool,
         auth_attempt: u64,
     ) {
+        if !Self::auth_attempt_is_current(auth_attempt) {
+            return;
+        }
         log::info!("Requesting OIDC authorization");
         let auth_request_res = Self::auth(&api_server, &op, &id, &uuid);
         if !Self::auth_attempt_is_current(auth_attempt) {
@@ -318,10 +333,14 @@ impl OidcSession {
                         session.set_state(WAITING_ACCOUNT_AUTH, "Server changed".to_owned());
                         return;
                     }
-                    let before = hbb_common::config::Config::peer_epoch();
+                    let before = session.peer_epoch;
+                    if Config::peer_epoch() != before {
+                        session.set_state(WAITING_ACCOUNT_AUTH, "Server changed".to_owned());
+                        return;
+                    }
                     if auth_body.r#type == "access_token" && remember_me {
                         LocalConfig::save_account_at(
-                            scope,
+                            scope.clone(),
                             auth_body.access_token.clone(),
                             serde_json::json!({
                                 "name": auth_body.user.name,
@@ -333,6 +352,13 @@ impl OidcSession {
                             .to_string(),
                             before,
                         );
+                        if LocalConfig::account_option(&scope, "access_token") != auth_body.access_token {
+                            session.set_state(WAITING_ACCOUNT_AUTH, "Could not save login".to_owned());
+                            return;
+                        }
+                    }
+                    if !session.is_current_auth_attempt(auth_attempt) {
+                        return;
                     }
                     session.set_state(LOGIN_ACCOUNT_AUTH, "".to_owned());
                     session.auth_body = Some(auth_body);
@@ -391,8 +417,13 @@ impl OidcSession {
         id: String,
         uuid: String,
         remember_me: bool,
+        server_epoch: u64,
+        peer_epoch: u64,
     ) {
-        let auth_attempt = OIDC_SESSION.write().unwrap().start_auth_attempt();
+        let auth_attempt = OIDC_SESSION
+            .write()
+            .unwrap()
+            .start_auth_attempt(server_epoch, peer_epoch);
         Self::wait_stop_querying();
         {
             let mut session = OIDC_SESSION.write().unwrap();
@@ -408,6 +439,14 @@ impl OidcSession {
     }
 
     fn get_result_(&self) -> AuthResult {
+        if self.server_epoch != Config::server_epoch() {
+            return AuthResult {
+                state_msg: WAITING_ACCOUNT_AUTH.to_owned(),
+                failed_msg: "Server changed".to_owned(),
+                url: None,
+                auth_body: None,
+            };
+        }
         AuthResult {
             state_msg: self.state_msg.to_string(),
             failed_msg: self.failed_msg.clone(),
@@ -428,6 +467,21 @@ impl OidcSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oidc_never_publishes_a_stale_server_attempt() {
+        let mut session = OidcSession::new();
+        let stale = Config::server_epoch().wrapping_sub(1);
+        let attempt = session.start_auth_attempt(stale, Config::peer_epoch());
+        session.code_url = Some(OidcAuthUrl {
+            code: String::new(),
+            url: Url::parse("https://issuer.example.invalid").unwrap(),
+        });
+        assert!(!session.is_current_auth_attempt(attempt));
+        let result = session.get_result_();
+        assert!(result.url.is_none() && result.auth_body.is_none());
+        assert!(!result.failed_msg.is_empty());
+    }
 
     #[test]
     fn oidc_login_accepts_only_web_urls() {

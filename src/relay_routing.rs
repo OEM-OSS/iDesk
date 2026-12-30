@@ -4,7 +4,7 @@ use hbb_common::{
     config::{use_ws, Config, RELAY_PORT, RENDEZVOUS_PORT},
     futures::{stream, StreamExt},
     rand, tokio,
-    websocket::check_ws,
+    websocket::check_ws_relay,
 };
 use reqwest::{header, Client, StatusCode};
 use serde::Deserialize;
@@ -27,6 +27,10 @@ static CACHE: Mutex<Option<Snapshot>> = Mutex::new(None);
 lazy_static::lazy_static! {
     static ref CHANGED: tokio::sync::Notify = tokio::sync::Notify::new();
 }
+#[cfg(target_os = "android")]
+lazy_static::lazy_static! {
+    static ref DISCOVERY_GATE: tokio::sync::Mutex<Option<(Scope, Instant)>> = tokio::sync::Mutex::new(None);
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Scope {
@@ -37,9 +41,7 @@ struct Scope {
 }
 
 fn current() -> Option<Scope> {
-    if !FOREGROUND.load(Ordering::Acquire) || Config::is_proxy()
-        || !Config::get_option("relay-server").is_empty()
-    {
+    if !Config::get_option("relay-server").is_empty() {
         return None;
     }
     let epoch = Config::server_epoch();
@@ -81,16 +83,22 @@ impl Candidate {
 
     fn valid(&self) -> bool {
         let Ok(uuid) = Uuid::parse_str(&self.uid) else { return false };
-        if uuid.is_nil() || uuid.to_string() != self.uid || self.port == 0 || self.host.len() > 253 {
+        !uuid.is_nil() && uuid.to_string() == self.uid && self.port != 0 && Self::valid_host(&self.host)
+    }
+
+    fn valid_host(host: &str) -> bool {
+        if host.len() > 253 {
             return false;
         }
-        if let Ok(ip) = self.host.parse() {
+        if let Ok(ip) = host.parse() {
             return permitted(ip);
         }
-        self.host.split('.').all(|s| !s.is_empty() && s.len() <= 63
+        let host = host.to_ascii_lowercase();
+        host.split('.').all(|s| !s.is_empty() && s.len() <= 63
             && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'))
-            && self.host.bytes().any(|b| b.is_ascii_alphabetic())
-            && !self.host.eq_ignore_ascii_case("localhost")
+            && host.bytes().any(|b| b.is_ascii_alphabetic())
+            && host != "localhost" && !host.ends_with(".localhost")
+            && host != "local" && !host.ends_with(".local")
     }
 
     fn target(&self, ws: bool) -> Option<(String, u16)> {
@@ -98,7 +106,7 @@ impl Candidate {
             return Some((self.host.clone(), self.port));
         }
         // Same WS domain, TLS and port override rules as the real dialer.
-        let url = url::Url::parse(&check_ws(&self.endpoint())).ok()?;
+        let url = url::Url::parse(&check_ws_relay(&self.endpoint())).ok()?;
         if !matches!(url.scheme(), "ws" | "wss") || url.path() == "/ws/id" {
             return None;
         }
@@ -164,7 +172,12 @@ fn cached(server: &str) -> Option<Snapshot> {
     if !scope.server.eq_ignore_ascii_case(&crate::check_port(server, RENDEZVOUS_PORT)) {
         return None;
     }
-    CACHE.lock().unwrap().as_ref().filter(|s| s.scope == scope && s.at.elapsed() < TTL).cloned()
+    let mut snapshot = CACHE.lock().unwrap().as_ref()
+        .filter(|s| s.scope == scope && s.at.elapsed() < TTL).cloned()?;
+    if !can_probe() {
+        snapshot.samples.clear();
+    }
+    Some(snapshot)
 }
 
 pub(crate) fn approved(server: &str, address: &str, uid: Option<&str>) -> bool {
@@ -226,9 +239,19 @@ pub(crate) fn punch_hints(server: &str) -> Vec<u8> {
 }
 
 async fn discovery(scope: &Scope, old: Option<&Snapshot>) -> Option<(Pool, Option<String>)> {
-    let client = Client::builder().https_only(true).no_proxy()
+    let mut builder = Client::builder().https_only(true).no_proxy()
         .redirect(reqwest::redirect::Policy::none()).use_rustls_tls()
-        .timeout(Duration::from_secs(4)).build().ok()?;
+        .timeout(Duration::from_secs(4));
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        builder = builder.use_preconfigured_tls(hbb_common::verifier::client_config(false).ok()?);
+    }
+    if let Some(conf) = Config::get_socks() {
+        builder = builder.proxy(crate::hbbs_http::configured_proxy(&conf).ok()?);
+    } else if Config::is_proxy() {
+        return None;
+    }
+    let client = builder.build().ok()?;
     let mut request = client.get(format!("{}/api/relay-candidates", scope.api))
         .header(header::ACCEPT, "application/json");
     if let Some(tag) = old.and_then(|s| s.etag.as_deref()) {
@@ -258,14 +281,89 @@ async fn discovery(scope: &Scope, old: Option<&Snapshot>) -> Option<(Pool, Optio
     Some((pool.filter(scope.ws)?, etag))
 }
 
+// An unsolicited request can only trigger discovery against our configured HTTPS
+// API. Never resolve, probe or send the requested endpoint to discover membership.
+#[cfg(any(target_os = "android", test))]
+fn request_target_valid(address: &str) -> bool {
+    if address.is_empty() || address.len() > 261 {
+        return false;
+    }
+    let endpoint = crate::check_port(address, RELAY_PORT);
+    if let Ok(socket) = endpoint.parse::<SocketAddr>() {
+        return socket.port() != 0 && permitted(socket.ip());
+    }
+    let Some((host, port)) = endpoint.rsplit_once(':') else { return false };
+    port.parse::<u16>().map_or(false, |p| p != 0) && Candidate::valid_host(host)
+}
+
+#[cfg(target_os = "android")]
+pub(crate) async fn refresh_missing(server: &str, epoch: u64, address: &str) {
+    let Some(scope) = current() else { return };
+    if scope.epoch != epoch
+        || !scope.server.eq_ignore_ascii_case(&crate::check_port(server, RENDEZVOUS_PORT))
+        || !request_target_valid(address)
+    {
+        return;
+    }
+    fill_missing(
+        &DISCOVERY_GATE, &CACHE, &scope, || current().as_ref() == Some(&scope),
+        discovery(&scope, None),
+    ).await;
+}
+
+#[cfg(any(target_os = "android", test))]
+async fn fill_missing(
+    gate: &tokio::sync::Mutex<Option<(Scope, Instant)>>,
+    cache: &Mutex<Option<Snapshot>>,
+    scope: &Scope,
+    is_current: impl Fn() -> bool,
+    fetch: impl std::future::Future<Output = Option<(Pool, Option<String>)>>,
+) {
+    const COOLDOWN: Duration = Duration::from_secs(30);
+    let fresh = || cache.lock().unwrap().as_ref()
+        .is_some_and(|s| &s.scope == scope && s.at.elapsed() < TTL);
+    if fresh() {
+        return;
+    }
+    // A waiter sees the leader's published membership, including an empty pool.
+    // Record the attempt before I/O so cancellation and failed GETs also back off.
+    let mut last = gate.lock().await;
+    if !is_current() || fresh()
+        || last.as_ref().is_some_and(|(s, at)| s == scope && at.elapsed() < COOLDOWN)
+    {
+        return;
+    }
+    *last = Some((scope.clone(), Instant::now()));
+    let Some((pool, etag)) = fetch.await else { return };
+    if is_current() {
+        *cache.lock().unwrap() = Some(Snapshot {
+            scope: scope.clone(), pool, etag, at: Instant::now(), samples: Vec::new(),
+        });
+    }
+}
+
 // Resolve once, reject mixed safe/unsafe answers, then connect to those exact
 // socket addresses. No relay packet is sent and no pending pair is created.
+fn probing_allowed(foreground: bool, proxy: bool) -> bool {
+    foreground && !proxy
+}
+
+fn can_probe() -> bool {
+    probing_allowed(FOREGROUND.load(Ordering::Acquire), Config::is_proxy())
+}
+
 async fn measure(node: Candidate, ws: bool) -> Sample {
     let rtt = tokio::time::timeout(PROBE_TIMEOUT, async {
+        if !can_probe() {
+            return None;
+        }
         let target = node.target(ws)?;
         let addresses: Vec<SocketAddr> = tokio::net::lookup_host((target.0.as_str(), target.1))
             .await.ok()?.take(17).collect();
         if addresses.is_empty() || addresses.len() > 16 || addresses.iter().any(|a| !permitted(a.ip())) {
+            return None;
+        }
+        if !can_probe() {
             return None;
         }
         let start = Instant::now();
@@ -277,6 +375,15 @@ async fn measure(node: Candidate, ws: bool) -> Sample {
 }
 
 async fn refresh(scope: &Scope) -> Option<bool> {
+    // Serialize metadata only. Background callers must never wait for RTTs.
+    #[cfg(target_os = "android")]
+    let gate = {
+        let guard = DISCOVERY_GATE.lock().await;
+        if !FOREGROUND.load(Ordering::Acquire) || current().as_ref() != Some(scope) {
+            return None;
+        }
+        guard
+    };
     let old = CACHE.lock().unwrap().clone();
     let old = old.as_ref().filter(|s| &s.scope == scope);
     let (pool, etag) = discovery(scope, old).await?;
@@ -284,7 +391,7 @@ async fn refresh(scope: &Scope) -> Option<bool> {
         return None;
     }
     let now = Instant::now();
-    let samples = old.filter(|s| s.pool.pool_version == pool.pool_version)
+    let samples = old.filter(|s| can_probe() && s.pool.pool_version == pool.pool_version)
         .map(|s| s.samples.iter().filter(|sample| {
             sample.at.elapsed() < TTL && pool.nodes.iter().any(|row| row.uid == sample.uid)
         }).cloned().collect()).unwrap_or_default();
@@ -294,8 +401,11 @@ async fn refresh(scope: &Scope) -> Option<bool> {
     *CACHE.lock().unwrap() = Some(Snapshot {
         scope: scope.clone(), pool, etag, at: now, samples,
     });
-    while let Some(sample) = probes.next().await {
-        if current().as_ref() != Some(scope) {
+    #[cfg(target_os = "android")]
+    drop(gate);
+    while can_probe() {
+        let Some(sample) = probes.next().await else { break };
+        if !can_probe() || current().as_ref() != Some(scope) {
             return None;
         }
         let mut cache = CACHE.lock().unwrap();
@@ -325,19 +435,31 @@ fn network() -> Vec<IpAddr> {
 async fn background() {
     let mut previous = None;
     let mut last_network = Vec::new();
+    let mut was_proxy = false;
     let mut due = Instant::now();
     let mut backoff = 15;
     loop {
         if !FOREGROUND.load(Ordering::Acquire) {
-            *CACHE.lock().unwrap() = None;
             CHANGED.notified().await;
             continue;
         }
         let scope = current();
         let now = Instant::now();
-        let addresses = if scope.is_some() { network() } else { Vec::new() };
-        if scope != previous || addresses != last_network {
-            *CACHE.lock().unwrap() = None;
+        let proxy = Config::is_proxy();
+        let addresses = if scope.is_some() && !proxy { network() } else { Vec::new() };
+        if scope != previous || addresses != last_network || proxy != was_proxy {
+            // Network measurements change with the uplink. Membership is still
+            // authorized by the same service until its TTL expires.
+            if scope != previous {
+                // The first foreground transition may follow an unattended GET.
+                let mut cache = CACHE.lock().unwrap();
+                if cache.as_ref().map(|s| &s.scope) != scope.as_ref() {
+                    *cache = None;
+                }
+            } else if let Some(snapshot) = CACHE.lock().unwrap().as_mut() {
+                snapshot.samples.clear();
+            }
+            was_proxy = proxy;
             due = if previous.is_some() && scope == previous { now + DEBOUNCE } else { now };
             backoff = 15;
             previous = scope.clone();
@@ -393,7 +515,9 @@ pub(crate) fn start() {
 
 pub(crate) fn lifecycle(active: bool) {
     if cfg!(target_os = "android") && FOREGROUND.swap(active, Ordering::AcqRel) != active {
-        *CACHE.lock().unwrap() = None;
+        if let Some(snapshot) = CACHE.lock().unwrap().as_mut() {
+            snapshot.samples.clear();
+        }
         if START.is_completed() {
             CHANGED.notify_one();
         }
@@ -408,14 +532,42 @@ pub(crate) fn lifecycle(active: bool) {
 #[derive(Clone)]
 pub(crate) struct Attempts {
     epoch: u64,
-    state: std::sync::Arc<Mutex<(Option<Instant>, Vec<String>)>>,
+    started: Instant,
+    slots: std::sync::Arc<Mutex<Vec<Slot>>>,
+}
+
+struct Slot {
+    uid: String,
+    committed: bool,
+}
+
+// A cancelled race must release its slot without excluding the endpoint.
+pub(crate) struct Reservation {
+    attempts: Attempts,
+    uid: String,
+}
+
+impl Reservation {
+    pub(crate) fn commit(self) {
+        let mut slots = self.attempts.slots.lock().unwrap();
+        if let Some(slot) = slots.iter_mut().find(|s| s.uid == self.uid) {
+            slot.committed = true;
+        }
+    }
+}
+
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.attempts.slots.lock().unwrap().retain(|s| s.uid != self.uid || s.committed);
+    }
 }
 
 impl Attempts {
     pub(crate) fn new() -> Self {
         Self {
             epoch: Config::server_epoch(),
-            state: std::sync::Arc::new(Mutex::new((None, Vec::new()))),
+            started: Instant::now(),
+            slots: std::sync::Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -423,22 +575,36 @@ impl Attempts {
         if self.epoch != Config::server_epoch() {
             return 0;
         }
-        let mut state = self.state.lock().unwrap();
-        let elapsed = state.0.get_or_insert_with(Instant::now).elapsed();
-        Duration::from_secs(25).saturating_sub(elapsed).as_millis() as u64
+        Duration::from_secs(25).saturating_sub(self.started.elapsed()).as_millis() as u64
+    }
+
+    pub(crate) fn reserve(&self, uid: &str) -> Option<Reservation> {
+        let mut slots = self.slots.lock().unwrap();
+        if self.remaining() == 0 || slots.len() >= 3 || slots.iter().any(|s| s.uid == uid) {
+            return None;
+        }
+        slots.push(Slot { uid: uid.to_owned(), committed: false });
+        Some(Reservation { attempts: self.clone(), uid: uid.to_owned() })
     }
 
     pub(crate) fn claim(&self, uid: &str) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if uid.is_empty() || state.1.len() >= 3 || state.1.iter().any(|v| v == uid) {
-            return false;
-        }
-        state.1.push(uid.to_owned());
+        let Some(reservation) = self.reserve(uid) else { return false };
+        reservation.commit();
         true
     }
 
+    fn alternative(&self, pool: &Pool) -> bool {
+        let slots = self.slots.lock().unwrap();
+        slots.len() < 3 && pool.nodes.iter().any(|n| !slots.iter().any(|s| s.uid == n.uid))
+    }
+
+    pub(crate) fn can_retry(&self, server: &str) -> bool {
+        self.remaining() > 0 && cached(server).is_some_and(|s| self.alternative(&s.pool))
+    }
+
     pub(crate) fn excluded(&self) -> Vec<String> {
-        self.state.lock().unwrap().1.clone()
+        self.slots.lock().unwrap().iter().filter(|s| s.committed && !s.uid.is_empty())
+            .map(|s| s.uid.clone()).collect()
     }
 }
 
@@ -454,6 +620,75 @@ mod tests {
         }
     }
 
+    fn test_scope(epoch: u64) -> Scope {
+        Scope {
+            epoch, api: "https://id.example".into(), server: "id.example:21116".into(), ws: false,
+        }
+    }
+
+    #[test]
+    fn unattended_discovery_only_considers_plausible_relay_targets() {
+        for address in ["relay.example", "relay.example:31117", "[2001:db8::1]:21117"] {
+            assert!(request_target_valid(address));
+        }
+        for address in ["", "127.0.0.1", "[::1]:21117", "relay.local", "x:0", "x:65536", "x/y"] {
+            assert!(!request_target_valid(address));
+        }
+    }
+
+    #[tokio::test]
+    async fn concurrent_unattended_requests_share_metadata_without_rtt_samples() {
+        let scope = test_scope(1);
+        let gate = tokio::sync::Mutex::new(None);
+        let cache = Mutex::new(None);
+        let calls = std::cell::Cell::new(0);
+        let request = || fill_missing(&gate, &cache, &scope, || true, async {
+            calls.set(calls.get() + 1);
+            tokio::task::yield_now().await;
+            Some((Pool { pool_version: 4, nodes: vec![node(1)] }, None))
+        });
+        tokio::join!(request(), request());
+        assert_eq!(calls.get(), 1);
+        // Even if a request names a different relay after cooldown, fresh
+        // membership is authoritative until expiry.
+        *gate.lock().await = None;
+        request().await;
+        assert_eq!(calls.get(), 1);
+        let state = cache.lock().unwrap();
+        let state = state.as_ref().unwrap();
+        assert_eq!(state.pool.nodes[0].uid, node(1).uid);
+        assert!(state.samples.is_empty());
+    }
+
+    #[tokio::test]
+    async fn expired_membership_backs_off_on_failure_and_rejects_late_metadata() {
+        let scope = test_scope(1);
+        let old = Instant::now() - TTL;
+        let cache = Mutex::new(Some(Snapshot {
+            scope: scope.clone(), at: old, etag: None, samples: vec![],
+            pool: Pool { pool_version: 3, nodes: vec![node(2)] },
+        }));
+        let gate = tokio::sync::Mutex::new(None);
+        let empty = || Some((Pool { pool_version: 4, nodes: vec![] }, None));
+        fill_missing(&gate, &cache, &scope, || true, async { None }).await;
+        assert!(gate.lock().await.is_some());
+        fill_missing(&gate, &cache, &scope, || true, async { panic!("cooldown") }).await;
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().at, old);
+        *gate.lock().await = Some((scope.clone(), Instant::now() - Duration::from_secs(30)));
+        let active = std::cell::Cell::new(true);
+        fill_missing(&gate, &cache, &scope, || active.get(), async {
+            active.set(false);
+            empty()
+        }).await;
+        assert!(!active.get());
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().at, old);
+        let next = test_scope(2);
+        fill_missing(&gate, &cache, &next, || true, async { empty() }).await;
+        assert_eq!(cache.lock().unwrap().as_ref().unwrap().scope, next);
+        *gate.lock().await = None;
+        fill_missing(&gate, &cache, &next, || true, async { panic!("fresh empty pool") }).await;
+    }
+
     #[test]
     fn concurrent_punch_legs_share_three_distinct_allocations() {
         let first = Attempts::new();
@@ -464,6 +699,43 @@ mod tests {
         assert!(first.claim("three"));
         assert!(!second.claim("four"));
         assert_eq!(second.excluded(), vec!["one", "two", "three"]);
+    }
+
+    #[test]
+    fn race_loser_releases_only_its_reservation_and_last_candidate_gets_full_timeout() {
+        let attempts = Attempts::new();
+        let mut pool = Pool { pool_version: 1, nodes: vec![node(1)] };
+        let race = attempts.reserve(&node(1).uid).unwrap();
+        assert!(attempts.excluded().is_empty());
+        assert!(!attempts.alternative(&pool));
+        assert!(!attempts.clone().claim(&node(1).uid));
+        drop(race);
+        assert!(attempts.claim(&node(1).uid));
+        pool.nodes.push(node(2));
+        assert!(attempts.alternative(&pool));
+        assert!(attempts.claim(&node(2).uid));
+        assert!(!attempts.alternative(&pool));
+        pool.nodes.extend([node(3), node(4)]);
+        assert!(attempts.claim(&node(3).uid));
+        assert!(!attempts.alternative(&pool));
+        assert!(attempts.reserve(&node(4).uid).is_none());
+        assert!(attempts.reserve("").is_none());
+        let mut expired = Attempts::new();
+        expired.started -= Duration::from_secs(26);
+        assert_eq!(expired.remaining(), 0);
+        assert!(!expired.claim("late"));
+    }
+
+    #[test]
+    fn pause_probing_without_discarding_authorization_and_reject_local_suffixes() {
+        assert!(!probing_allowed(false, false));
+        assert!(!probing_allowed(true, true));
+        assert!(probing_allowed(true, false));
+        for host in ["localhost", "relay.LOCALHOST", "relay.local", "relay.Local."] {
+            let mut row = node(1);
+            row.host = host.into();
+            assert!(!row.valid());
+        }
     }
 
     #[test]

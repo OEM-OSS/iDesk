@@ -16,11 +16,12 @@ use lazy_static::lazy_static;
 use serde::Deserialize;
 use std::ops::Not;
 use std::os::raw::c_void;
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
+static JVM: OnceLock<JavaVM> = OnceLock::new();
+
 lazy_static! {
-    static ref JVM: RwLock<Option<JavaVM>> = RwLock::new(None);
     static ref MAIN_SERVICE_CTX: RwLock<Option<GlobalRef>> = RwLock::new(None); // MainService -> video service / audio service / info
     static ref APPLICATION_CONTEXT: RwLock<Option<GlobalRef>> = RwLock::new(None);
     static ref VIDEO_RAW: Mutex<FrameRaw> = Mutex::new(FrameRaw::new("video", MAX_VIDEO_FRAME_TIMEOUT));
@@ -137,6 +138,22 @@ pub extern "system" fn Java_ffi_FFI_onAudioFrameUpdate(
     }
 }
 
+fn clipboard_update(data: &[u8]) -> Option<(bool, MultiClipboards)> {
+    let (&side, payload) = data.split_first()?;
+    if payload.is_empty() {
+        return None;
+    }
+    Some((side == 1, MultiClipboards::parse_from_bytes(payload).ok()?))
+}
+
+#[test]
+fn rejects_empty_truncated_and_malformed_clipboard_frames() {
+    assert!(clipboard_update(&[]).is_none());
+    assert!(clipboard_update(&[1]).is_none());
+    assert!(clipboard_update(&[0, 0xff]).is_none());
+    assert!(clipboard_update(&[1, 0x0a, 0]).unwrap().0);
+}
+
 #[no_mangle]
 pub extern "system" fn Java_ffi_FFI_onClipboardUpdate(
     env: JNIEnv,
@@ -145,9 +162,11 @@ pub extern "system" fn Java_ffi_FFI_onClipboardUpdate(
 ) {
     if let Ok(data) = env.get_direct_buffer_address(&buffer) {
         if let Ok(len) = env.get_direct_buffer_capacity(&buffer) {
+            if data.is_null() || len < 2 {
+                return;
+            }
             let data = unsafe { std::slice::from_raw_parts(data, len) };
-            if let Ok(clips) = MultiClipboards::parse_from_bytes(&data[1..]) {
-                let is_client = data[0] == 1;
+            if let Some((is_client, clips)) = clipboard_update(data) {
                 if is_client {
                     *CLIPBOARDS_CLIENT.lock().unwrap() = Some(clips);
                 } else {
@@ -179,20 +198,29 @@ pub extern "system" fn Java_ffi_FFI_setFrameRawEnable(
 
 #[no_mangle]
 pub extern "system" fn Java_ffi_FFI_init(env: JNIEnv, _class: JClass, ctx: JObject) {
-    log::debug!("MainService init from java");
-    if let Ok(jvm) = env.get_java_vm() {
-        let java_vm = jvm.get_java_vm_pointer() as *mut c_void;
-        let mut jvm_lock = JVM.write().unwrap();
-        if jvm_lock.is_none() {
-            *jvm_lock = Some(jvm);
-        }
-        drop(jvm_lock);
-        if let Ok(context) = env.new_global_ref(ctx) {
-            let context_jobject = context.as_obj().as_raw() as *mut c_void;
-            *MAIN_SERVICE_CTX.write().unwrap() = Some(context);
-            init_ndk_context(java_vm, context_jobject);
-        }
+    if ctx.is_null() {
+        return;
     }
+    if let Ok(context) = env.new_global_ref(ctx) {
+        *MAIN_SERVICE_CTX.write().unwrap() = Some(context);
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_ffi_FFI_releaseService(env: JNIEnv, _class: JClass, ctx: JObject) {
+    let mut current = MAIN_SERVICE_CTX.write().unwrap();
+    // An old service can finish after the replacement has registered.
+    if current.as_ref().is_some_and(|service| {
+        env.is_same_object(service.as_obj(), &ctx).unwrap_or(false)
+    }) {
+        *current = None;
+    }
+}
+
+// Drop the read lock before calling back into Java. Only an in-flight call may
+// keep the old global reference alive after releaseService.
+fn main_service_context() -> Option<GlobalRef> {
+    MAIN_SERVICE_CTX.read().unwrap().clone()
 }
 
 #[no_mangle]
@@ -203,14 +231,10 @@ pub extern "system" fn Java_ffi_FFI_setClipboardManager(
 ) {
     log::debug!("ClipboardManager init from java");
     if let Ok(jvm) = env.get_java_vm() {
-        let java_vm = jvm.get_java_vm_pointer() as *mut c_void;
-        let mut jvm_lock = JVM.write().unwrap();
-        if jvm_lock.is_none() {
-            *jvm_lock = Some(jvm);
-        }
-        drop(jvm_lock);
+        let _ = JVM.set(jvm);
         if let Ok(manager) = env.new_global_ref(clipboard_manager) {
-            *CLIPBOARD_MANAGER.write().unwrap() = Some(manager);
+            let old = CLIPBOARD_MANAGER.write().unwrap().replace(manager);
+            drop(old);
         }
     }
 }
@@ -261,6 +285,47 @@ pub fn clear_codec_info() {
     *MEDIA_CODEC_INFOS.write().unwrap() = None;
 }
 
+// A Java exception must not survive a callback on a persistent native thread.
+// Capture the result first, including errors from creating the local frame.
+macro_rules! finish_callback {
+    ($env:ident, $result:expr) => {{
+        let result = $result;
+        if $env.exception_check()? {
+            $env.exception_clear()?;
+        }
+        result
+    }};
+}
+
+#[test]
+fn callback_clears_java_exceptions_before_propagating_the_result() -> JniResult<()> {
+    struct Thread {
+        pending: bool,
+        clears: usize,
+    }
+    impl Thread {
+        fn exception_check(&self) -> JniResult<bool> {
+            Ok(self.pending)
+        }
+
+        fn exception_clear(&mut self) -> JniResult<()> {
+            self.pending = false;
+            self.clears += 1;
+            Ok(())
+        }
+    }
+    let mut env = Thread { pending: true, clears: 0 };
+    let error: JniResult<()> = finish_callback!(env, Err(JniError::JavaException));
+    assert!(matches!(error, Err(JniError::JavaException)));
+    assert!(!env.pending);
+    assert_eq!(finish_callback!(env, Ok::<_, JniError>("next"))?, "next");
+    assert_eq!(env.clears, 1);
+    env.pending = true;
+    finish_callback!(env, Ok::<_, JniError>(()))?;
+    assert_eq!(env.clears, 2);
+    Ok(())
+}
+
 // another way to fix "reference table overflow" error caused by new_string and call_main_service_pointer_input frequently called
 // is below, but here I change kind from string to int for performance
 /*
@@ -282,13 +347,13 @@ pub fn clear_codec_info() {
 */
 pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
-        JVM.read().unwrap().as_ref(),
-        MAIN_SERVICE_CTX.read().unwrap().as_ref(),
+        JVM.get(),
+        main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
         let kind = if kind == "touch" { 0 } else { 1 };
-        env.call_method(
-            ctx,
+        let result = env.call_method(
+            &ctx,
             "rustPointerInput",
             "(IIII)V",
             &[
@@ -297,8 +362,8 @@ pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) ->
                 JValue::Int(x),
                 JValue::Int(y),
             ],
-        )?;
-        return Ok(());
+        ).map(|_| ());
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -306,24 +371,39 @@ pub fn call_main_service_pointer_input(kind: &str, mask: i32, x: i32, y: i32) ->
 
 pub fn call_main_service_key_event(data: &[u8]) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
-        JVM.read().unwrap().as_ref(),
-        MAIN_SERVICE_CTX.read().unwrap().as_ref(),
+        JVM.get(),
+        main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
         // This thread remains attached across key events.
-        return env.with_local_frame(2, |env| -> JniResult<()> {
+        let result = env.with_local_frame(2, |env| -> JniResult<()> {
             let data = env.byte_array_from_slice(data)?;
             env.call_method(
-                ctx,
+                &ctx,
                 "rustKeyEventInput",
                 "([B)V",
                 &[JValue::Object(&JObject::from(data))],
             )?;
             Ok(())
         });
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
+}
+
+// The Java callback may replace the manager synchronously.
+fn callback_target<T: Clone>(slot: &RwLock<Option<T>>) -> Option<T> {
+    slot.read().unwrap().clone()
+}
+
+#[test]
+fn clipboard_callback_keeps_a_snapshot_without_locking_replacement() {
+    let slot = RwLock::new(Some(String::from("first")));
+    let target = callback_target(&slot);
+    *slot.try_write().unwrap() = Some(String::from("second"));
+    assert_eq!(target.as_deref(), Some("first"));
+    assert_eq!(callback_target(&slot).as_deref(), Some("second"));
 }
 
 fn _call_clipboard_manager<S, T>(name: S, sig: T, args: &[JValue]) -> JniResult<()>
@@ -332,12 +412,12 @@ where
     T: Into<JNIString> + AsRef<str>,
 {
     if let (Some(jvm), Some(cm)) = (
-        JVM.read().unwrap().as_ref(),
-        CLIPBOARD_MANAGER.read().unwrap().as_ref(),
+        JVM.get(),
+        callback_target(&CLIPBOARD_MANAGER),
     ) {
         let mut env = jvm.attach_current_thread()?;
-        env.call_method(cm, name, sig, args)?;
-        return Ok(());
+        let result = env.call_method(&cm, name, sig, args).map(|_| ());
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -345,25 +425,21 @@ where
 
 pub fn call_clipboard_manager_update_clipboard(data: &[u8]) -> JniResult<()> {
     if let (Some(jvm), Some(cm)) = (
-        JVM.read().unwrap().as_ref(),
-        CLIPBOARD_MANAGER.read().unwrap().as_ref(),
+        JVM.get(),
+        callback_target(&CLIPBOARD_MANAGER),
     ) {
         let mut env = jvm.attach_current_thread()?;
         let result = env.with_local_frame(2, |env| -> JniResult<()> {
             let data = env.byte_array_from_slice(data)?;
             env.call_method(
-                cm,
+                &cm,
                 "rustUpdateClipboard",
                 "([B)V",
                 &[JValue::Object(&JObject::from(data))],
             )?;
             Ok(())
         });
-        // Preserve the error for the caller and allow the next clipboard update.
-        if env.exception_check()? {
-            env.exception_clear()?;
-        }
-        return result;
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -379,15 +455,15 @@ pub fn call_clipboard_manager_enable_client_clipboard(enable: bool) -> JniResult
 
 pub fn call_main_service_get_by_name(name: &str) -> JniResult<String> {
     if let (Some(jvm), Some(ctx)) = (
-        JVM.read().unwrap().as_ref(),
-        MAIN_SERVICE_CTX.read().unwrap().as_ref(),
+        JVM.get(),
+        main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
         let res = env.with_local_frame(10, |env| -> JniResult<String> {
             let name = env.new_string(name)?;
             let res = env
                 .call_method(
-                    ctx,
+                    &ctx,
                     "rustGetByName",
                     "(Ljava/lang/String;)Ljava/lang/String;",
                     &[JValue::Object(&JObject::from(name))],
@@ -397,8 +473,8 @@ pub fn call_main_service_get_by_name(name: &str) -> JniResult<String> {
             let res = env.get_string(&res)?;
             let res = res.to_string_lossy().to_string();
             Ok(res)
-        })?;
-        Ok(res)
+        });
+        finish_callback!(env, res)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
@@ -410,17 +486,17 @@ pub fn call_main_service_set_by_name(
     arg2: Option<&str>,
 ) -> JniResult<()> {
     if let (Some(jvm), Some(ctx)) = (
-        JVM.read().unwrap().as_ref(),
-        MAIN_SERVICE_CTX.read().unwrap().as_ref(),
+        JVM.get(),
+        main_service_context(),
     ) {
         let mut env = jvm.attach_current_thread_as_daemon()?;
-        env.with_local_frame(10, |env| -> JniResult<()> {
+        let result = env.with_local_frame(10, |env| -> JniResult<()> {
             let name = env.new_string(name)?;
             let arg1 = env.new_string(arg1.unwrap_or(""))?;
             let arg2 = env.new_string(arg2.unwrap_or(""))?;
 
             env.call_method(
-                ctx,
+                &ctx,
                 "rustSetByName",
                 "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
                 &[
@@ -430,20 +506,15 @@ pub fn call_main_service_set_by_name(
                 ],
             )?;
             Ok(())
-        })?;
-        return Ok(());
+        });
+        finish_callback!(env, result)
     } else {
         return Err(JniError::ThrowFailed(-1));
     }
 }
 
-// Difference between MainService, MainActivity, JNI_OnLoad:
-//  jvm is the same, ctx is different and ctx of JNI_OnLoad is null.
-//  cpal: all three works
-//  Service(GetByName, ...): only ctx from MainService works, so use 2 init context functions
-// On app start: JNI_OnLoad or MainActivity init context
-// On service start first time: MainService replace the context
-
+// JNI_OnLoad has no Context. MainApplication replaces that placeholder once.
+// NDK consumers must never keep a pointer into a destructible service.
 fn init_ndk_context(java_vm: *mut c_void, context_jobject: *mut c_void) {
     let mut lock = NDK_CONTEXT_INITED.lock().unwrap();
     if *lock {
@@ -502,7 +573,8 @@ pub extern "system" fn Java_ffi_FFI_onAppStart(mut env: JNIEnv, _class: JClass, 
             let java_vm = jvm.get_java_vm_pointer() as *mut c_void;
             let context_jobject = context.as_obj().as_raw() as *mut c_void;
             *APPLICATION_CONTEXT.write().unwrap() = Some(context);
-            *JVM.write().unwrap() = Some(jvm);
+            let _ = JVM.set(jvm);
+            init_ndk_context(java_vm, context_jobject);
             if let Err(error) = base::fs::android::initialize(call_document_storage) {
                 log::error!("Unable to initialize document storage: {}", error);
             }
@@ -520,8 +592,7 @@ fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {
         .unwrap()
         .clone()
         .ok_or(anyhow!("Android application context is unavailable"))?;
-    let jvm = JVM.read().unwrap();
-    let jvm = jvm.as_ref().ok_or(anyhow!("Android VM is unavailable"))?;
+    let jvm = JVM.get().ok_or(anyhow!("Android VM is unavailable"))?;
     let mut env = jvm.attach_current_thread_as_daemon()?;
     let result = env.with_local_frame(LOCAL_REFS, |env| -> JniResult<String> {
         let request = env.new_string(request)?;
@@ -537,8 +608,5 @@ fn call_document_storage(request: &str) -> hbb_common::ResultType<String> {
         let value = env.get_string(&value)?;
         Ok(value.into())
     });
-    if result.is_err() && env.exception_check()? {
-        env.exception_clear()?;
-    }
-    Ok(result?)
+    Ok(finish_callback!(env, result)?)
 }

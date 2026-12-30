@@ -1475,31 +1475,26 @@ impl<T: InvokeUiSession> Session<T> {
         let is_reconnected = self.reconnect_count.load(Ordering::SeqCst) > reconnect_count_thr;
         // TODO: can add a confirm dialog
         let mut cnt = 1;
-        for job_str in pc.transfer.read_jobs.iter() {
-            if !job_str.is_empty() {
-                self.load_last_job(
-                    cnt,
-                    Self::try_auto_start_job_str(is_reconnected, job_str)
-                        .as_deref()
-                        .unwrap_or(job_str),
-                    is_reconnected,
-                );
-                cnt += 1;
-                log::info!("restore read_job: {:?}", job_str);
-            }
-        }
-        for job_str in pc.transfer.write_jobs.iter() {
-            if !job_str.is_empty() {
-                self.load_last_job(
-                    cnt,
-                    Self::try_auto_start_job_str(is_reconnected, job_str)
-                        .as_deref()
-                        .unwrap_or(job_str),
-                    is_reconnected,
-                );
-                cnt += 1;
-                log::info!("restore write_job: {:?}", job_str);
-            }
+        for job_str in pc.transfer.read_jobs.iter().chain(&pc.transfer.write_jobs) {
+            let Ok(mut value) = serde_json::from_str::<serde_json::Value>(job_str) else {
+                continue;
+            };
+            // Keep the manifest local. The UI reassigns IDs and returns only
+            // the endpoint fields used to find the saved transfer.
+            let Some(job) = value.as_object_mut() else {
+                continue;
+            };
+            job.remove("manifest");
+            job.remove("upload_hashes");
+            let visible = value.to_string();
+            self.load_last_job(
+                cnt,
+                Self::try_auto_start_job_str(is_reconnected, &visible)
+                    .as_deref()
+                    .unwrap_or(&visible),
+                is_reconnected,
+            );
+            cnt += 1;
         }
         self.update_transfer_list();
     }
@@ -1887,7 +1882,8 @@ impl<T: InvokeUiSession> Interface for Session<T> {
             let id = self.get_id();
             // A recent item is a marker, never a path or a place to store connection keys.
             // Append the extension so dotted IDs and IPv4 addresses keep their last component.
-            if id.chars().next().is_some_and(char::is_alphanumeric)
+            if self.lc.read().unwrap().may_add_recent_document()
+                && id.chars().next().is_some_and(char::is_alphanumeric)
                 && id.chars().all(|c| c.is_alphanumeric() || "-_.@".contains(c))
             {
                 let ext = crate::get_app_name().to_lowercase();
@@ -1929,7 +1925,7 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         remember: bool,
         trust: &mut crate::trusted_devices::client::Session,
         peer: &mut Stream,
-    ) {
+    ) -> bool {
         if let Err(error) = handle_login_from_ui(
             self.lc.clone(),
             os_username,
@@ -1941,7 +1937,9 @@ impl<T: InvokeUiSession> Interface for Session<T> {
         )
         .await {
             self.on_error(&error.to_string());
+            return false;
         }
+        true
     }
 
     async fn handle_test_delay(&self, t: TestDelay, peer: &mut Stream) {
@@ -2005,14 +2003,6 @@ pub async fn io_loop<T: InvokeUiSession>(handler: Session<T>, round: u32) {
                 .get_option("rdp_port".to_owned())
                 .parse::<i32>()
                 .unwrap_or(3389);
-            std::env::set_var(
-                "rdp_username",
-                handler.get_option("rdp_username".to_owned()),
-            );
-            std::env::set_var(
-                "rdp_password",
-                handler.get_option("rdp_password".to_owned()),
-            );
             log::info!("Remote rdp port: {}", port);
             start_one_port_forward(handler, 0, "".to_owned(), port, receiver, &key, &token).await;
         } else if handler.args.len() == 0 {

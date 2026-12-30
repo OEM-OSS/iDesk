@@ -41,6 +41,9 @@ class _Binding extends Fake implements IDeskImpl {
   int failedPeerPage = 0;
   bool failTags = false;
   int currentUserStatus = 200;
+  String? deniedPath;
+  Completer<void>? legacyStarted;
+  Completer<void>? legacyContinue;
   final cleared = <String>[];
   String? checkedScope;
   Completer<String>? pendingId;
@@ -218,6 +221,18 @@ class _Binding extends Fake implements IDeskImpl {
       });
       return;
     }
+    if (path == '/api/ab' && legacyContinue != null) {
+      legacyStarted!.complete();
+      await legacyContinue!.future;
+    }
+    if (path == deniedPath || path == '/api/ab') {
+      yield jsonEncode({
+        'body': 'null',
+        'headers': {},
+        'status_code': path == deniedPath ? 401 : 200,
+      });
+      return;
+    }
     final key = uri.queryParameters['ab'];
     final profiles = [
       if (splitPages)
@@ -299,6 +314,9 @@ void main() {
       ..failedPeerPage = 0
       ..failTags = false
       ..currentUserStatus = 200
+      ..deniedPath = null
+      ..legacyStarted = null
+      ..legacyContinue = null
       ..saveCache = true
       ..canForget = true
       ..localHash = 'previous'
@@ -728,6 +746,35 @@ void main() {
     await binding.mainSetLocalOption(key: 'account-logout', value: 'first');
     expect(binding.token, 'second');
   });
+
+  for (final path in ['/api/ab/peers', '/api/ab/tags/mine', '/api/ab']) {
+    test('quiet 401 invalidates only the active owner for $path', () async {
+      await refresh();
+      binding.deniedPath = path;
+      final book = path == '/api/ab' ? LegacyAb() : gFFI.abModel.addressbooks['mine']!;
+      expect(await book.pullAbImpl(quiet: true), isFalse);
+      expect(binding.token, isEmpty);
+      expect(gFFI.userModel.isLogin, isFalse);
+    });
+  }
+
+  for (final denied in [false, true]) {
+    test('a late legacy reply cannot clear another session (denied=$denied)', () async {
+      binding.legacyStarted = Completer<void>();
+      binding.legacyContinue = Completer<void>();
+      if (denied) binding.deniedPath = '/api/ab';
+      final book = LegacyAb()..tags.add('kept');
+      final pulling = book.pullAbImpl(quiet: true);
+      await binding.legacyStarted!.future;
+      binding
+        ..token = 'second'
+        ..scope = '2:server';
+      binding.legacyContinue!.complete();
+      expect(await pulling, isFalse);
+      expect(book.tags, ['kept']);
+      expect(binding.token, 'second');
+    });
+  }
 
   for (final status in [400, 401, 403]) {
     test('currentUser $status clears account lists and both caches', () async {

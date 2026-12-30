@@ -77,6 +77,8 @@ class Peer {
   Map<String, dynamic> toCustomJson({required bool includingHash}) {
     var res = <String, dynamic>{
       "id": id,
+      if (hasCredential) 'has_credential': true,
+      if (hasOverride) 'has_override': true,
       "username": username,
       "hostname": hostname,
       "platform": platform,

@@ -17,16 +17,18 @@ import hbb.MessageOuterClass.MultiClipboards
 
 import ffi.FFI
 
+internal fun ClipDescription.supportedText(item: ClipData.Item): Pair<CharSequence?, String?> {
+    val plain = if (hasMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)) item.text else null
+    val html = if (hasMimeType(ClipDescription.MIMETYPE_TEXT_HTML)) item.htmlText else null
+    return plain to html
+}
+
 class RdClipboardManager(private val clipboardManager: ClipboardManager) {
     companion object {
         private const val MAX_CLIPBOARD_PARCEL_BYTES = 800 * 1024
     }
 
     private val logTag = "RdClipboardManager"
-    private val supportedMimeTypes = arrayOf(
-        ClipDescription.MIMETYPE_TEXT_PLAIN,
-        ClipDescription.MIMETYPE_TEXT_HTML
-    )
 
     // 1. Avoid listening to the same clipboard data updated by `rustUpdateClipboard`.
     // 2. Avoid sending the clipboard data before enabling client clipboard.
@@ -59,20 +61,7 @@ class RdClipboardManager(private val clipboardManager: ClipboardManager) {
                     return
                 }
             }
-            val mimeTypeCount = clipData.description.getMimeTypeCount()
-            val mimeTypes = mutableListOf<String>()
-            for (i in 0 until mimeTypeCount) {
-                mimeTypes.add(clipData.description.getMimeType(i))
-            }
-            var text: CharSequence? = null;
-            var html: String? = null;
-            if (isSupportedMimeType(ClipDescription.MIMETYPE_TEXT_PLAIN)) {
-                text = clip?.text
-            }
-            if (isSupportedMimeType(ClipDescription.MIMETYPE_TEXT_HTML)) {
-                text = clip?.text
-                html = clip?.htmlText
-            }
+            val (text, html) = clipData.description.supportedText(clip)
             var count = 0
             val clips = MultiClipboards.newBuilder()
             if (text != null) {
@@ -100,10 +89,6 @@ class RdClipboardManager(private val clipboardManager: ClipboardManager) {
         }
     }
 
-    private fun isSupportedMimeType(mimeType: String): Boolean {
-        return supportedMimeTypes.contains(mimeType)
-    }
-
     private fun isClipboardDataEqual(left: ClipData, right: ClipData): Boolean {
         if (left.description.getMimeTypeCount() != right.description.getMimeTypeCount()) {
             return false
@@ -119,16 +104,10 @@ class RdClipboardManager(private val clipboardManager: ClipboardManager) {
             return false
         }
         for (i in 0 until left.itemCount) {
-            val mimeType = left.description.getMimeType(i)
-            if (!isSupportedMimeType(mimeType)) {
-                continue
-            }
-            val leftItem = left.getItemAt(i)
-            val rightItem = right.getItemAt(i)
-            if (mimeType == ClipDescription.MIMETYPE_TEXT_PLAIN || mimeType == ClipDescription.MIMETYPE_TEXT_HTML) {
-                if (leftItem.text != rightItem.text || leftItem.htmlText != rightItem.htmlText) {
-                    return false
-                }
+            // MIME types describe the whole clip, not individual item indices.
+            if (left.description.supportedText(left.getItemAt(i)) !=
+                right.description.supportedText(right.getItemAt(i))) {
+                return false
             }
         }
         return true

@@ -55,6 +55,7 @@ fn initialize(app_dir: &str, custom_client_config: &str) {
     } else {
         crate::read_custom_client(custom_client_config);
     }
+    base::fs::download::cleanup_staging();
     #[cfg(target_os = "android")]
     {
         // flexi_logger can't work when android_logger initialized.
@@ -178,6 +179,8 @@ pub fn session_add_sync(
     login_method: String,
     peer_scope: Option<String>,
 ) -> SyncReturn<String> {
+    // Discard legacy process state before any possible early return.
+    std::env::remove_var("IS_TERMINAL_ADMIN");
     let add_res = session_add(
         &session_id,
         &id,
@@ -195,12 +198,6 @@ pub fn session_add_sync(
         &login_method,
         peer_scope.as_deref(),
     );
-    // We can't put the remove call together with `std::env::var("IS_TERMINAL_ADMIN")`.
-    // Because there are some `bail!` in `session_add()`, we must make sure `IS_TERMINAL_ADMIN` is removed at last.
-    if is_terminal {
-        std::env::remove_var("IS_TERMINAL_ADMIN");
-    }
-
     if let Err(e) = add_res {
         SyncReturn(format!("Failed to add session with id {}, {}", &id, e))
     } else {
@@ -3228,6 +3225,8 @@ pub fn session_get_common(
         } else if key == "port_forwards" {
             // Match add/remove even if the main window has since switched servers.
             serde_json::to_string(&s.load_config().port_forwards).ok()?
+        } else if matches!(key.as_str(), "book_selector" | "address_book_relay" | "peer_scope") {
+            s.lc.read().unwrap().side_session_option(&key)?
         } else if key == "login_method" {
             s.lc.read().unwrap().get_login_method().to_owned()
         } else {
@@ -3277,6 +3276,7 @@ pub mod server_side {
                 crate::read_custom_client(&custom_client_config);
             }
         }
+        base::fs::download::cleanup_staging();
         // MainService can be recreated while the Rust registration loop is
         // still alive. Refresh the service context and paths on each creation.
         static SERVER: std::sync::Once = std::sync::Once::new();

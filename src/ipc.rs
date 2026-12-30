@@ -227,6 +227,8 @@ pub enum FS {
         last_modified: u64,
         is_upload: bool,
         is_resume: bool,
+        #[serde(default)]
+        content_sha256: Bytes,
     },
     SendConfirm(Vec<u8>),
     Rename {
@@ -445,6 +447,13 @@ pub enum Data {
     #[cfg(windows)]
     ControlledSessionCount(usize),
     CmErr(String),
+    /// Terminal acknowledgement for one CM upload. A cancelled write has no
+    /// peer reply. Ordinary file operations can use the same ID independently.
+    WriteJobFinished {
+        conn_id: i32,
+        id: i32,
+        reply: Option<Vec<u8>>,
+    },
     // CM-side file reading responses (Windows only)
     // These are sent from CM back to Connection when CM handles file reading
     /// Response to ReadFile: contains initial file list or error
@@ -501,6 +510,8 @@ pub enum Data {
         last_modified: u64,
         file_size: u64,
         is_resume: bool,
+        #[serde(default)]
+        content_sha256: Bytes,
         conn_id: i32,
     },
     /// Response to ReadAllFiles: recursive directory listing
@@ -2705,6 +2716,37 @@ pub async fn set_install_option(k: String, v: String) -> ResultType<()> {
 mod test {
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     use super::*;
+
+    #[test]
+    fn both_file_digest_directions_accept_legacy_ipc_and_preserve_sha256() {
+        use super::{Data, FS};
+        use serde_json::json;
+
+        let upload = json!({"t": "FS", "c": {"t": "CheckDigest", "c": {
+            "id": 5, "file_num": 2, "file_size": 120, "last_modified": 77,
+            "is_upload": true, "is_resume": true
+        }}});
+        let download = json!({"t": "FileDigestFromCM", "c": {
+            "id": 5, "file_num": 2, "file_size": 120, "last_modified": 77,
+            "is_resume": true, "conn_id": 9
+        }});
+        for (mut frame, path) in [(upload, "/c/c"), (download, "/c")] {
+            for expected in [Vec::new(), (0u8..32).collect::<Vec<_>>()] {
+                if !expected.is_empty() {
+                    frame.pointer_mut(path).unwrap()["content_sha256"] = json!(expected);
+                }
+                let packet = serde_json::from_value::<Data>(frame.clone()).unwrap();
+                let raw = serde_json::to_vec(&packet).unwrap();
+                match serde_json::from_slice::<Data>(&raw).unwrap() {
+                    Data::FS(FS::CheckDigest { is_upload: true, is_resume: true, content_sha256, .. })
+                    | Data::FileDigestFromCM { conn_id: 9, is_resume: true, content_sha256, .. } => {
+                        assert_eq!(content_sha256.as_ref(), expected.as_slice());
+                    }
+                    _ => panic!("unexpected digest packet"),
+                }
+            }
+        }
+    }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]

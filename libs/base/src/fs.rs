@@ -11,7 +11,7 @@ use std::{
 use serde_derive::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::{
-    fs::{File, OpenOptions},
+    fs::File,
     io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufStream as TokioBufStream},
 };
 
@@ -22,7 +22,7 @@ use hbb_common::{
     bail,
     compress::{compress, decompress},
     config::Config,
-    get_version_number, ResultType, Stream,
+    get_version_number, ResultType,
 };
 
 static NEXT_JOB_ID: AtomicI32 = AtomicI32::new(1);
@@ -37,6 +37,22 @@ mod android_transfer;
 mod android_descriptor;
 
 pub mod download;
+mod finish;
+pub use finish::{FinishBoundary, FinishQueue};
+use finish::FinishCancel;
+
+pub fn parse_content_sha256(bytes: &[u8]) -> ResultType<Option<[u8; 32]>> {
+    use std::convert::TryInto;
+    if bytes.is_empty() {
+        return Ok(None);
+    }
+    bytes.try_into().map(Some).map_err(|_| anyhow!(RESCAN))
+}
+
+mod upload;
+#[cfg(test)]
+mod upload_tests;
+
 
 #[cfg(test)]
 #[path = "fs/download_tests.rs"]
@@ -51,6 +67,11 @@ pub fn update_next_job_id(id: i32) {
 }
 
 pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> {
+    list_dir(path, include_hidden, false)
+}
+
+// Browsing can skip an unreadable entry. A transfer needs the complete list.
+fn list_dir(path: &Path, include_hidden: bool, strict: bool) -> ResultType<FileDirectory> {
     #[cfg(any(target_os = "android", test))]
     if android::is_path(path) {
         return android::read_dir(&get_string(path), include_hidden);
@@ -77,23 +98,29 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
         }
         return Ok(dir);
     }
-    for entry in path.read_dir()?.flatten() {
-        let p = entry.path();
+    for entry in path.read_dir()? {
+        let p = match entry {
+            Ok(entry) => entry.path(),
+            Err(err) if strict => return Err(err.into()),
+            Err(_) => continue,
+        };
         let name = p
             .file_name()
             .map(|p| p.to_str().unwrap_or(""))
             .unwrap_or("")
             .to_owned();
         if name.is_empty() {
+            if strict {
+                bail!("unrepresentable file name");
+            }
             continue;
         }
         let mut is_hidden = false;
-        let meta;
-        if let Ok(tmp) = std::fs::symlink_metadata(&p) {
-            meta = tmp;
-        } else {
-            continue;
-        }
+        let meta = match std::fs::symlink_metadata(&p) {
+            Ok(meta) => meta,
+            Err(err) if strict => return Err(err.into()),
+            Err(_) => continue,
+        };
         // docs.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
         #[cfg(windows)]
         if meta.file_attributes() & 0x2 != 0 {
@@ -107,7 +134,7 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
             continue;
         }
         let (entry_type, size) = {
-            if p.is_dir() {
+            if meta.is_dir() || (meta.file_type().is_symlink() && p.is_dir()) {
                 if meta.file_type().is_symlink() {
                     (FileType::DirLink.into(), 0)
                 } else {
@@ -119,14 +146,11 @@ pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> 
                 (FileType::File.into(), meta.len())
             }
         };
-        let modified_time = meta
-            .modified()
-            .map(|x| {
-                x.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                    .map(|x| x.as_secs())
-                    .unwrap_or(0)
-            })
-            .unwrap_or(0);
+        let modified_time = match meta.modified() {
+            Ok(time) => time.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs(),
+            Err(err) if strict && meta.is_file() => return Err(err.into()),
+            Err(_) => 0,
+        };
         dir.entries.push(FileEntry {
             name: get_file_name(&p),
             entry_type,
@@ -180,7 +204,7 @@ fn read_dir_recursive(
     if path.is_dir() {
         // to-do: symbol link handling, cp the link rather than the content
         // to-do: file mode, for unix
-        let fd = read_dir(path, include_hidden)?;
+        let fd = list_dir(path, include_hidden, true)?;
         for entry in fd.entries.iter() {
             match entry.entry_type.enum_value() {
                 Ok(FileType::File) => {
@@ -189,35 +213,20 @@ fn read_dir_recursive(
                     files.push(entry);
                 }
                 Ok(FileType::Dir) => {
-                    if let Ok(mut tmp) = read_dir_recursive(
+                    files.extend(read_dir_recursive(
                         &path.join(&entry.name),
                         &prefix.join(&entry.name),
                         include_hidden,
-                    ) {
-                        for entry in tmp.drain(0..) {
-                            files.push(entry);
-                        }
-                    }
+                    )?);
                 }
                 _ => {}
             }
         }
         Ok(files)
-    } else if path.is_file() {
-        let (size, modified_time) = if let Ok(meta) = std::fs::metadata(path) {
-            (
-                meta.len(),
-                meta.modified()
-                    .map(|x| {
-                        x.duration_since(std::time::SystemTime::UNIX_EPOCH)
-                            .map(|x| x.as_secs())
-                            .unwrap_or(0)
-                    })
-                    .unwrap_or(0),
-            )
-        } else {
-            (0, 0)
-        };
+    } else if prefix.as_os_str().is_empty() && path.is_file() {
+        let meta = std::fs::metadata(path)?;
+        let size = meta.len();
+        let modified_time = meta.modified()?.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
         files.push(FileEntry {
             entry_type: FileType::File.into(),
             size,
@@ -230,12 +239,19 @@ fn read_dir_recursive(
     }
 }
 
+const RESCAN: &str = "Cannot verify file list. Please rescan the directory and restart the transfer.";
+
 pub fn get_recursive_files(path: &str, include_hidden: bool) -> ResultType<Vec<FileEntry>> {
-    #[cfg(any(target_os = "android", test))]
-    if android::is_path(Path::new(path)) {
-        return android::recursive_files(path, include_hidden);
-    }
-    read_dir_recursive(&get_path(path), &get_path(""), include_hidden)
+    let scan = || {
+        #[cfg(any(target_os = "android", test))]
+        if android::is_path(Path::new(path)) {
+            return android::recursive_files(path, include_hidden);
+        }
+        read_dir_recursive(&get_path(path), &get_path(""), include_hidden)
+    };
+    let mut files = scan().map_err(|err| anyhow!("{RESCAN} {err}"))?;
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(files)
 }
 
 fn read_empty_dirs_recursive(
@@ -247,22 +263,18 @@ fn read_empty_dirs_recursive(
     if path.is_dir() {
         // to-do: symbol link handling, cp the link rather than the content
         // to-do: file mode, for unix
-        let fd = read_dir(path, include_hidden)?;
+        let fd = list_dir(path, include_hidden, true)?;
         if fd.entries.is_empty() {
             dirs.push(fd);
         } else {
             for entry in fd.entries.iter() {
                 match entry.entry_type.enum_value() {
                     Ok(FileType::Dir) => {
-                        if let Ok(mut tmp) = read_empty_dirs_recursive(
+                        dirs.extend(read_empty_dirs_recursive(
                             &path.join(&entry.name),
                             &prefix.join(&entry.name),
                             include_hidden,
-                        ) {
-                            for entry in tmp.drain(0..) {
-                                dirs.push(entry);
-                            }
-                        }
+                        )?);
                     }
                     _ => {}
                 }
@@ -422,6 +434,10 @@ impl DataStream {
 pub struct FileDigest {
     pub size: u64,
     pub modified: u64,
+    #[serde(default)]
+    staging_id: Option<(u64, u64)>,
+    #[serde(default)]
+    content_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Default, Serialize, Debug)]
@@ -452,16 +468,56 @@ pub struct TransferJob {
     file_confirmed: bool,
     // indicating the last file is skipped
     file_skipped: bool,
+    // A peer's bare Skip is not a local overwrite decision or proof of content.
+    // Keep the first affected index even after later file confirmations.
+    #[serde(skip)]
+    unverified_skip: Option<i32>,
     file_is_waiting: bool,
     default_overwrite_strategy: Option<bool>,
-    #[serde(skip_serializing)]
-    digest: FileDigest,
     #[serde(skip)]
     download: Option<download::DownloadState>,
+    #[serde(skip)]
+    background_finish: bool,
+    #[serde(skip)]
+    saved_manifest: Option<TransferManifest>,
+    #[serde(skip)]
+    resume_verified: bool,
+    #[serde(skip)]
+    resume_failed: bool,
+    // Only client uploads have a peer publication acknowledgement.
+    #[serde(skip)]
+    upload_cursor: Option<i32>,
+    #[serde(skip)]
+    upload_hashes: upload::SourceHashes,
+    #[serde(skip)]
+    hashed_handle: Option<i32>,
+    // Keep the live offer separate: computing it cannot authorize an old cursor.
+    #[serde(skip)]
+    offered_hash: Option<(i32, [u8; 32])>,
+    #[serde(skip)]
+    pending_upload_offset: Option<(i32, u64)>,
+    #[serde(skip)]
+    upload_check: Option<upload::Check<[u8; 32]>>,
+    #[serde(skip)]
+    upload_scan: Option<upload::Check<Vec<FileEntry>>>,
+    // Last file with a payload, not just EOF, a resume offset or a skip.
+    #[serde(skip)]
+    upload_payload: Option<i32>,
+    #[serde(skip)]
+    awaiting_upload_done: bool,
 }
+
+// The index has meaning only within this ordered, complete snapshot.
+type TransferManifest = Vec<(String, u64, u64)>;
 
 #[derive(Debug, Default, Serialize, Deserialize, Clone)]
 pub struct TransferJobMeta {
+    #[serde(default)]
+    cursor_version: u8,
+    #[serde(default, skip_serializing_if = "upload::SourceHashes::is_empty")]
+    upload_hashes: upload::SourceHashes,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    manifest: Option<TransferManifest>,
     #[serde(default)]
     pub id: i32,
     #[serde(default)]
@@ -622,11 +678,15 @@ impl TransferJob {
         enable_overwrite_detection: bool,
     ) -> Self {
         log::info!("new write {}", data_source);
-        let is_download = is_remote && r#type == JobType::Generic;
+        // A generic file receiver owns staging files regardless of transfer direction.
+        let is_file_receiver = r#type == JobType::Generic
+            && matches!(&data_source, DataSource::FilePath(_));
         #[cfg(any(target_os = "android", all(test, unix)))]
-        let is_download = is_download
+        let is_file_receiver = is_file_receiver
             && !matches!(&data_source, DataSource::FilePath(path) if android::is_path(path));
         Self {
+            #[cfg(any(target_os = "android", all(test, unix)))]
+            document_transfer: android_transfer::DocumentTransfer::receiver(),
             id,
             r#type,
             remote,
@@ -637,7 +697,7 @@ impl TransferJob {
             files: Vec::new(),
             total_size: 0,
             enable_overwrite_detection,
-            download: is_download.then(Default::default),
+            download: is_file_receiver.then(Default::default),
             ..Default::default()
         }
     }
@@ -662,7 +722,8 @@ impl TransferJob {
             DataSource::FilePath(p) => {
                 let p = p.to_str().ok_or(anyhow!("Invalid path"))?;
                 let files = get_recursive_files(p, show_hidden)?;
-                let total_size = files.iter().map(|x| x.size).sum();
+                let total_size = files.iter().try_fold(0_u64, |sum, x| sum.checked_add(x.size))
+                    .ok_or_else(|| anyhow!("Transfer size overflow"))?;
                 (files, total_size)
             }
             DataSource::MemoryCursor(c) => (Vec::new(), c.get_ref().len() as u64),
@@ -699,7 +760,7 @@ impl TransferJob {
 
     #[inline]
     pub fn set_files(&mut self, files: Vec<FileEntry>) -> ResultType<()> {
-        if self.is_download() && !self.files.is_empty() {
+        if self.is_file_receiver() && !self.files.is_empty() {
             bail!("cannot replace an accepted download file list");
         }
         #[cfg(any(target_os = "android", all(test, unix)))]
@@ -710,21 +771,20 @@ impl TransferJob {
         {
             bail!("cannot replace an accepted download file list");
         }
+        if self.is_remote && self.is_resume {
+            self.verify_manifest(&files)?;
+        }
         validate_transfer_file_names(&files)?;
         if let DataSource::FilePath(base) = &self.data_source {
             for file in &files {
                 validate_no_symlink_components(base, &file.name)?;
             }
         }
-        self.total_size = files.iter().map(|x| x.size).sum();
+        self.total_size = files.iter().try_fold(0_u64, |sum, x| sum.checked_add(x.size))
+            .ok_or_else(|| anyhow!("Transfer size overflow"))?;
+        self.resume_verified = self.is_resume;
         self.files = files;
         Ok(())
-    }
-
-    #[inline]
-    pub fn set_digest(&mut self, size: u64, modified: u64) {
-        self.digest.size = size;
-        self.digest.modified = modified;
     }
 
     #[inline]
@@ -754,7 +814,7 @@ impl TransferJob {
 
     fn resolve_entry_path(&self, base: &PathBuf, name: &str) -> Option<PathBuf> {
         if self.r#type == JobType::Generic {
-            let result = if self.is_download() {
+            let result = if self.is_file_receiver() {
                 download::validated_target(base, name)
             } else {
                 join_validated_path(base, name)
@@ -771,84 +831,24 @@ impl TransferJob {
         }
     }
 
-    pub fn modify_time(&self) {
-        let result = if self.is_download() {
-            self.finish_download()
-        } else {
-            self.publish_upload()
-        };
-        if let Err(err) = result {
+    pub async fn modify_time(&mut self) {
+        if let Err(err) = self.finish_download().await {
             log::error!("Failed to finish file transfer {}: {}", self.id, err);
         }
     }
 
-    /// Only publish an upload this job actually opened. A skipped file can have
-    /// an unrelated .download left over from a previous transfer.
-    fn publish_upload(&self) -> ResultType<()> {
-        if self.r#type == JobType::Printer || self.data_stream.is_none() {
-            return Ok(());
-        }
-        #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() {
-            return Ok(());
-        }
-        let DataSource::FilePath(base) = &self.data_source else {
-            return Ok(());
-        };
-        let entry = self.files.get(self.file_num as usize)
-            .ok_or_else(|| anyhow!("Wrong file number"))?;
-        let path = self.resolve_entry_path(base, &entry.name)
-            .ok_or_else(|| anyhow!("Invalid upload path"))?;
-        let staging = format!("{}.download", get_string(&path));
-        std::fs::rename(staging, &path)
-            .map_err(|err| anyhow!("Failed to save {}: {}", get_string(&path), err))?;
-        // Keep the digest with the temporary file when publication fails.
-        std::fs::remove_file(format!("{}.digest", get_string(&path))).ok();
-        filetime::set_file_mtime(
-            &path,
-            filetime::FileTime::from_unix_time(entry.modified_time as _, 0),
-        )
-        .ok();
-        Ok(())
-    }
-
     pub async fn finish_upload_file(&mut self) -> ResultType<()> {
-        #[cfg(target_os = "android")]
+        #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             return self.finish_document().await;
         }
-        if self.is_download() {
-            return self.finish_download();
-        }
-        if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
-            file.flush().await?;
-        }
-        self.publish_upload()
+        self.finish_download().await
     }
 
-    pub fn remove_download_file(&self) {
-        #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() {
-            return;
-        }
-        if self.is_download() && self.data_stream.is_none() {
-            return;
-        }
-        if self.r#type == JobType::Printer {
-            return;
-        }
-        if let DataSource::FilePath(p) = &self.data_source {
-            let file_num = self.file_num as usize;
-            if file_num < self.files.len() {
-                let entry = &self.files[file_num];
-                let Some(path) = self.resolve_entry_path(p, &entry.name) else {
-                    return;
-                };
-                let download_path = format!("{}.download", get_string(&path));
-                let digest_path = format!("{}.digest", get_string(&path));
-                std::fs::remove_file(download_path).ok();
-                std::fs::remove_file(digest_path).ok();
-            }
+    pub fn remove_download_file(&mut self) {
+        if let Some(state) = self.download.as_mut() {
+            drop(self.data_stream.take());
+            state.cancel();
         }
     }
 
@@ -866,7 +866,7 @@ impl TransferJob {
     }
 
     pub async fn write(&mut self, block: FileTransferBlock) -> ResultType<()> {
-        if self.is_download() {
+        if self.is_file_receiver() {
             return self.write_download(block).await;
         }
         if block.id != self.id {
@@ -883,39 +883,11 @@ impl TransferJob {
                     bail!("Wrong file number");
                 }
                 if file_num != self.file_num as usize || self.data_stream.is_none() {
-                    if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
-                        file.flush().await?;
-                        file.sync_all().await?;
-                        self.publish_upload()?;
+                    if self.r#type != JobType::Printer {
+                        bail!("Missing file receiver state");
                     }
                     self.file_num = block.file_num;
-                    let entry = &self.files[file_num];
-                    let (path, digest_path) = if self.r#type == JobType::Printer {
-                        (p.to_string_lossy().to_string(), None)
-                    } else {
-                        let path = join_validated_path(p, &entry.name)?;
-                        // NOTE: We intentionally keep path-based validation + regular file open here.
-                        // This still has a known TOCTOU window for symlink races, but avoids a large
-                        // cross-platform rewrite for now.
-                        // Revisit with descriptor/handle-based no-follow open in future hardening.
-                        if let Some(pp) = path.parent() {
-                            std::fs::create_dir_all(pp).ok();
-                        }
-                        let file_path = get_string(&path);
-                        (
-                            format!("{}.download", &file_path),
-                            Some(format!("{}.digest", &file_path)),
-                        )
-                    };
-                    if let Some(dp) = digest_path.as_ref() {
-                        if Path::new(dp).exists() {
-                            std::fs::remove_file(dp)?;
-                        }
-                    }
-                    self.data_stream = Some(DataStream::FileStream(File::create(&path).await?));
-                    if let Some(dp) = digest_path.as_ref() {
-                        std::fs::write(dp, json!(self.digest).to_string()).ok();
-                    }
+                    self.data_stream = Some(DataStream::FileStream(File::create(p).await?));
                 }
             }
             DataSource::MemoryCursor(c) => {
@@ -956,6 +928,9 @@ impl TransferJob {
     /// Open the data stream for the current file.
     /// Returns Ok(true) if job is done, Ok(false) otherwise.
     async fn open_data_stream(&mut self) -> ResultType<bool> {
+        if self.resume_failed {
+            bail!(RESCAN);
+        }
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             return self.open_document_stream().await;
@@ -999,68 +974,107 @@ impl TransferJob {
 
     /// Get current file's digest (last_modified, file_size) for overwrite detection.
     async fn get_current_digest(&self) -> ResultType<(u64, u64)> {
-        #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() {
-            let entry = self
-                .files
-                .get(self.file_num as usize)
-                .ok_or(anyhow!("Wrong file number"))?;
-            return Ok((entry.modified_time, entry.size));
-        }
         let meta = match self.data_stream.as_ref().ok_or(anyhow!("file is None"))? {
             DataStream::FileStream(file) => file.metadata().await?,
             DataStream::BufStream(_) => bail!("No digest for buf stream"),
         };
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() && !meta.is_file() {
+            // A pipe has no seekable content or usable stat size.
+            let entry = self.files.get(self.file_num as usize).ok_or_else(|| anyhow!(RESCAN))?;
+            return Ok((0, entry.size));
+        }
         let last_modified = meta
             .modified()?
-            .duration_since(SystemTime::UNIX_EPOCH)?
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
             .as_secs();
         Ok((last_modified, meta.len()))
     }
 
     async fn init_data_stream(&mut self, stream: &mut hbb_common::Stream) -> ResultType<()> {
-        if self.open_data_stream().await? {
-            return Ok(());
-        }
-        if self.r#type == JobType::Generic
-            && self.enable_overwrite_detection
-            && !self.file_confirmed()
-            && !self.file_is_waiting()
-        {
-            self.send_current_digest(stream).await?;
-            self.set_file_is_waiting(true);
+        if let Some(digest) = self.poll_read_digest().await? {
+            let mut msg = Message::new();
+            let mut resp = FileResponse::new();
+            resp.set_digest(digest);
+            msg.set_file_response(resp);
+            stream.send(&msg).await?;
         }
         Ok(())
     }
 
-    /// Initialize data stream for CM (Connection Manager) scenario.
-    /// Returns digest info (last_modified, file_size) if overwrite detection is enabled,
-    /// so caller can send it via IPC instead of network stream.
-    /// Returns Ok(None) if job is done or already initialized.
-    pub async fn init_data_stream_for_cm(&mut self) -> ResultType<Option<(u64, u64)>> {
+    // Network and CM timers both poll without waiting for a whole-file hash.
+    // No caller may read the shared handle until its worker has rewound it.
+    pub async fn poll_read_digest(&mut self) -> ResultType<Option<FileTransferDigest>> {
         if self.open_data_stream().await? {
             return Ok(None);
         }
-        // For overwrite detection, return digest info instead of sending via stream
-        if self.r#type == JobType::Generic
-            && self.enable_overwrite_detection
-            && !self.file_confirmed()
-            && !self.file_is_waiting()
-        {
-            let digest = self.get_current_digest().await?;
-            self.set_file_is_waiting(true);
-            return Ok(Some(digest));
+        let detect = self.r#type == JobType::Generic && self.enable_overwrite_detection;
+        if (detect || self.upload_cursor.is_some()) && !self.prepare_upload_handle().await? {
+            return Ok(None);
         }
-        Ok(None)
+        if !detect || self.file_confirmed() || self.file_is_waiting() {
+            return Ok(None);
+        }
+        let (last_modified, file_size) = self.get_current_digest().await?;
+        let entry = self.files.get(self.file_num as usize).ok_or_else(|| anyhow!(RESCAN))?;
+        if (last_modified, file_size) != (entry.modified_time, entry.size) {
+            bail!(RESCAN);
+        }
+        let hash = self.current_source_hash();
+        let digest = FileTransferDigest {
+            id: self.id,
+            file_num: self.file_num,
+            last_modified,
+            file_size,
+            content_sha256: hash.map(|bytes| bytes.to_vec().into()).unwrap_or_default(),
+            is_resume: self.is_resume && hash.is_some()
+                && (self.upload_cursor.is_none() || self.can_resume_upload(self.file_num)),
+            ..Default::default()
+        };
+        self.set_file_is_waiting(true);
+        Ok(Some(digest))
+    }
+
+    // Existing unit fixtures wait for one complete offer rather than ticking
+    // the network or connection manager timer themselves.
+    #[cfg(test)]
+    async fn init_data_stream_for_cm(&mut self) -> ResultType<Option<(u64, u64)>> {
+        loop {
+            let digest = self.poll_read_digest().await?;
+            if !self.upload_check_pending() {
+                return Ok(digest.map(|d| (d.last_modified, d.file_size)));
+            }
+            self.finish_upload_check().await?;
+        }
     }
 
     pub async fn read(&mut self) -> ResultType<Option<FileTransferBlock>> {
+        if self.resume_failed {
+            bail!(RESCAN);
+        }
         if self.r#type == JobType::Generic {
             if self.enable_overwrite_detection && !self.file_confirmed() {
                 return Ok(None);
             }
         }
 
+        if (self.upload_cursor.is_some() || self.pending_upload_offset.is_some())
+            && self.hashed_handle != Some(self.file_num) && self.data_stream.is_some()
+        {
+            if self.bind_upload_handle().await.is_err() {
+                self.resume_failed = true;
+                bail!(RESCAN);
+            }
+        }
+        if let Some((number, offset)) = self.pending_upload_offset.take() {
+            if number != self.file_num || self.hashed_handle != Some(number)
+                || self.seek_stream(number as usize, offset).await.is_err()
+            {
+                self.resume_failed = true;
+                bail!(RESCAN);
+            }
+        }
         let file_num = self.file_num as usize;
         let name = match &self.data_source {
             DataSource::FilePath(p) => {
@@ -1124,6 +1138,9 @@ impl TransferJob {
             self.file_confirmed = false;
             self.file_is_waiting = false;
         } else {
+            if self.upload_cursor.is_some() {
+                self.upload_payload = Some(self.file_num);
+            }
             self.finished_size += offset as u64;
             if matches!(self.data_source, DataSource::FilePath(_)) && !is_compressed_file(name) {
                 let tmp = compress(&buf);
@@ -1141,30 +1158,6 @@ impl TransferJob {
             compressed,
             ..Default::default()
         }))
-    }
-
-    // Only for generic job and file stream
-    async fn send_current_digest(&mut self, stream: &mut Stream) -> ResultType<()> {
-        let (last_modified, file_size) = self.get_current_digest().await?;
-        let mut msg = Message::new();
-        let mut resp = FileResponse::new();
-        resp.set_digest(FileTransferDigest {
-            id: self.id,
-            file_num: self.file_num,
-            last_modified,
-            file_size,
-            is_resume: self.is_resume,
-            ..Default::default()
-        });
-        msg.set_file_response(resp);
-        stream.send(&msg).await?;
-        log::info!(
-            "id: {}, file_num: {}, digest message is sent. waiting for confirm. msg: {:?}",
-            self.id,
-            self.file_num,
-            msg
-        );
-        Ok(())
     }
 
     pub fn set_overwrite_strategy(&mut self, overwrite_strategy: Option<bool>) {
@@ -1217,11 +1210,23 @@ impl TransferJob {
     #[inline]
     pub fn job_completed(&self) -> bool {
         // has no error, Condition 2
-        !self.enable_overwrite_detection || (!self.file_confirmed && !self.file_is_waiting)
+        !self.upload_check_pending()
+            && (!self.enable_overwrite_detection || (!self.file_confirmed && !self.file_is_waiting))
+    }
+
+    /// At completion the cursor can be past the end of the list. Report the
+    /// first unverified peer skip even if later files were sent successfully.
+    pub fn terminal_error_file_num(&self) -> i32 {
+        self.unverified_skip.unwrap_or(self.file_num())
     }
 
     /// Get job error message, useful for getting status when job had finished
     pub fn job_error(&self) -> Option<String> {
+        if self.unverified_skip.is_some() || self.resume_failed
+            || (self.is_resume && self.is_remote && !self.resume_verified)
+        {
+            return Some(RESCAN.to_owned());
+        }
         #[cfg(any(target_os = "android", all(test, unix)))]
         if let Some(error) = &self.document_transfer.error {
             return Some(error.clone());
@@ -1234,6 +1239,8 @@ impl TransferJob {
 
     pub fn set_file_skipped(&mut self) -> bool {
         log::debug!("skip file {} in job {}", self.file_num, self.id);
+        self.upload_check.take();
+        self.pending_upload_offset = None;
         self.data_stream.take();
         self.set_file_confirmed(false);
         self.set_file_is_waiting(false);
@@ -1242,78 +1249,78 @@ impl TransferJob {
         true
     }
 
-    async fn set_stream_offset(&mut self, file_num: usize, offset: u64) {
+    async fn set_stream_offset(&mut self, file_num: usize, offset: u64) -> ResultType<()> {
+        if !self.enable_overwrite_detection {
+            bail!(RESCAN);
+        }
+        let entry = self.files.get(file_num).ok_or_else(|| anyhow!(RESCAN))?;
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() && entry.modified_time == 0 {
+            // The SAF implementation reports the provider-specific reason.
+            return self.seek_stream(file_num, offset).await;
+        }
+        if !self.file_is_waiting() || self.file_confirmed()
+            || self.current_source_hash().is_none()
+            || (self.upload_cursor.is_some() && !self.can_resume_upload(self.file_num))
+            || entry.size > u64::from(u32::MAX)
+            || offset > entry.size || self.get_current_digest().await? != (entry.modified_time, entry.size)
+        {
+            bail!(RESCAN);
+        }
+        // A second hash on this same handle detects edits made while the peer
+        // was choosing its offset, even when size and mtime were preserved.
+        self.hashed_handle = None;
+        self.pending_upload_offset = Some((self.file_num, offset));
+        Ok(())
+    }
+
+    async fn seek_stream(&mut self, file_num: usize, offset: u64) -> ResultType<()> {
         #[cfg(any(target_os = "android", all(test, unix)))]
         if self.is_document() {
             if let Err(error) = self.seek_document(offset).await {
                 self.fail_document_read(error.to_string());
+                return Err(error);
             }
-            return;
+            return Ok(());
         }
-        if file_num >= self.files.len() {
-            return;
+        let entry = self.files.get(file_num).ok_or_else(|| anyhow!(RESCAN))?;
+        let DataSource::FilePath(base) = &self.data_source else { bail!(RESCAN) };
+        self.resolve_entry_path(base, &entry.name).ok_or_else(|| anyhow!(RESCAN))?;
+        if !self.file_is_waiting() || offset > entry.size
+            || self.get_current_digest().await? != (entry.modified_time, entry.size)
+        {
+            bail!(RESCAN);
         }
-        if let DataSource::FilePath(p) = &self.data_source {
-            let entry = &self.files[file_num];
-            let Some(path) = self.resolve_entry_path(p, &entry.name) else {
-                return;
-            };
-            let file_path = get_string(&path);
-            let download_path = format!("{}.download", &file_path);
-            let digest_path = format!("{}.digest", &file_path);
-
-            let mut f = if Path::new(&download_path).exists() && Path::new(&digest_path).exists() {
-                // If both download and digest files exist, seek (writer) to the offset
-                // NOTE: same as write path: best-effort symlink validation happened earlier,
-                // but this reopen remains TOCTOU-prone by design for now.
-                match OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(&download_path)
-                    .await
-                {
-                    Ok(f) => f,
-                    Err(e) => {
-                        log::warn!("Failed to open file {}: {}", download_path, e);
-                        return;
-                    }
-                }
-            } else if Path::new(&file_path).exists() {
-                // If `file_path` exists, seek (reader) to the offset
-                match File::open(&file_path).await {
-                    Ok(f) => f,
-                    Err(e) => {
-                        log::warn!("Failed to open file {}: {}", file_path, e);
-                        return;
-                    }
-                }
-            } else {
-                log::warn!(
-                    "File {} not found, cannot seek to offset {}",
-                    file_path,
-                    offset
-                );
-                return;
-            };
-            if f.seek(std::io::SeekFrom::Start(offset)).await.is_ok() {
-                self.data_stream = Some(DataStream::FileStream(f));
-                self.transferred += offset;
-                self.finished_size += offset;
-            }
+        // Seek the same handle that supplied the digest. Reopening a path can
+        // switch to a different file between the offer and its confirmation.
+        let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() else {
+            bail!(RESCAN);
+        };
+        if file.seek(std::io::SeekFrom::Start(offset)).await? != offset {
+            bail!(RESCAN);
         }
+        self.transferred += offset;
+        self.finished_size += offset;
+        Ok(())
     }
 
     pub async fn confirm(&mut self, r: &FileTransferSendConfirmRequest) -> bool {
-        #[cfg(any(target_os = "android", all(test, unix)))]
-        if self.is_document() && self.is_remote {
-            self.confirm_document(r);
+        if self.resume_failed {
+            return false;
         }
-        if self.is_download() {
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() && self.document_transfer.receiver {
+            return self.confirm_document(r);
+        }
+        if self.is_file_receiver() {
             self.confirm_download(r);
-            // Open receiver resume streams in write() so validation errors reach the caller.
-            if matches!(r.union, Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) if offset > 0) {
-                return true;
-            }
+            return true;
+        }
+        if self.r#type == JobType::Generic && self.enable_overwrite_detection
+            && (!self.file_is_waiting() || self.file_confirmed())
+        {
+            // Ignore duplicate or early confirmations, including during hashing.
+            return true;
         }
         if self.file_num() != r.file_num {
             // This branch will always be hit if:
@@ -1332,26 +1339,164 @@ impl TransferJob {
                     }
                 }
                 Some(file_transfer_send_confirm_request::Union::OffsetBlk(offset)) => {
-                    self.set_file_confirmed(true);
-                    // If offset is greater than 0, we need to seek to the offset
-                    if offset > 0 {
-                        self.set_stream_offset(r.file_num as usize, offset as u64)
-                            .await;
+                    if offset > 0 && self.set_stream_offset(r.file_num as usize, u64::from(offset)).await.is_err() {
+                        self.resume_failed = true;
+                        return false;
                     }
+                    self.set_file_confirmed(true);
                 }
                 _ => {}
+            }
+            if self.enable_overwrite_detection && self.file_confirmed() && self.upload_cursor.is_some() {
+                if let Some(hash) = self.current_source_hash() {
+                    self.upload_hashes.insert(self.file_num, hash);
+                }
             }
         }
         true
     }
 
+    // Flutter and Sciter can both reassign job IDs. Match the original
+    // endpoints and direction, and fail closed on ambiguous saved state.
+    pub fn stage_resume(&mut self, saved: &[String]) -> ResultType<()> {
+        let local = self.data_source.to_meta();
+        let mut matches = saved.iter()
+            .filter_map(|s| serde_json::from_str::<TransferJobMeta>(s).ok())
+            .filter(|m| m.remote == self.remote && m.to == local
+                && m.is_remote == self.is_remote && m.show_hidden == self.show_hidden
+                && m.file_num == self.file_num);
+        let meta = matches.next().ok_or_else(|| anyhow!(RESCAN))?;
+        if self.file_num < 0 || matches.next().is_some() {
+            bail!(RESCAN);
+        }
+        // Old upload cursors could advance past an unpublished file. Never
+        // upgrade an unsafe saved row just because the UI saved it again.
+        if !self.is_remote && meta.cursor_version < 2 && self.file_num > 0 {
+            bail!(RESCAN);
+        }
+        if !self.is_remote && meta.cursor_version == 2 {
+            self.upload_hashes = meta.upload_hashes;
+        }
+        self.saved_manifest = meta.manifest;
+        self.is_last_job = true;
+        Ok(())
+    }
+
+    fn verify_manifest(&self, files: &[FileEntry]) -> ResultType<()> {
+        let Some(saved) = &self.saved_manifest else {
+            // Old single-file jobs have no directory cursor to skip.
+            if self.file_num == 0 && files.len() == 1 && files[0].name.is_empty() {
+                return Ok(());
+            }
+            bail!(RESCAN);
+        };
+        if self.file_num as usize > files.len() || saved.len() != files.len()
+            || !saved.iter().zip(files).all(|((path, size, mtime), file)| {
+                path == &file.name && *size == file.size && *mtime == file.modified_time
+            })
+        {
+            bail!(RESCAN);
+        }
+        Ok(())
+    }
+
+    pub fn track_upload(mut self) -> Self {
+        if self.r#type == JobType::Generic {
+            self.upload_cursor = Some(self.file_num);
+        }
+        self
+    }
+
+    // Older receivers can answer B's digest while A is still staged. Only
+    // after B's data and EOF precede a reply to C can we forget A. Keep B
+    // itself for replay, even across any number of skipped or empty files.
+    // A failed send stops the read loop before it can offer the next digest.
+    pub fn acknowledge_upload_digest(&mut self, file_num: i32) -> bool {
+        if self.upload_cursor.is_some() {
+            if !self.file_is_waiting || self.file_confirmed || file_num != self.file_num {
+                return false;
+            }
+            if let Some(sent) = self.upload_payload {
+                if sent < file_num {
+                    self.upload_cursor = Some(sent);
+                    self.upload_hashes.retain(|number, _| *number >= sent);
+                }
+            }
+        }
+        true
+    }
+
+    /// Ignore stale responses, but stop the transfer if an accepted seek fails.
+    pub async fn confirm_upload_response(&mut self, response: &FileTransferSendConfirmRequest) -> bool {
+        if response.id != self.id || response.union.is_none()
+            || !self.acknowledge_upload_digest(response.file_num)
+        {
+            return true;
+        }
+        if !self.confirm(response).await {
+            return false;
+        }
+        if matches!(response.union, Some(file_transfer_send_confirm_request::Union::Skip(true)))
+            && self.file_skipped() && self.file_num == response.file_num.saturating_add(1)
+        {
+            self.unverified_skip.get_or_insert(response.file_num);
+        }
+        true
+    }
+
+    pub fn awaiting_upload_done(&self) -> bool {
+        self.awaiting_upload_done
+    }
+
+    fn mark_done_sent(&mut self) {
+        self.awaiting_upload_done = self.upload_cursor.is_some();
+    }
+
+    pub fn accepts_upload_done(&self, file_num: i32) -> bool {
+        self.awaiting_upload_done && self.file_num == file_num
+    }
+
+    pub async fn resume_upload(&mut self) -> ResultType<()> {
+        let files = match self.upload_scan.take() {
+            Some(check) => check.finish().await?,
+            None => self.rescan_upload().await?,
+        };
+        // Older saved jobs may already point past the unacknowledged last file.
+        if self.upload_cursor.is_some() && self.file_num > 0 && self.file_num as usize == files.len() {
+            self.file_num -= 1;
+            self.upload_cursor = Some(self.file_num);
+        }
+        self.total_size = files.iter().try_fold(0_u64, |sum, x| sum.checked_add(x.size))
+            .ok_or_else(|| anyhow!("Transfer size overflow"))?;
+        self.files = files;
+        self.is_last_job = false;
+        self.is_resume = true;
+        self.resume_verified = true;
+        self.set_finished_size_on_resume();
+        Ok(())
+    }
+
     #[inline]
     pub fn gen_meta(&self) -> TransferJobMeta {
         TransferJobMeta {
+            cursor_version: 2,
+            upload_hashes: self.upload_hashes.clone(),
+            manifest: if self.is_last_job || (self.is_resume && !self.resume_verified) {
+                self.saved_manifest.clone()
+            } else if self.files.is_empty() {
+                None
+            } else {
+                Some(self.files.iter().map(|file| {
+                    (file.name.clone(), file.size, file.modified_time)
+                }).collect())
+            },
             id: self.id,
             remote: self.remote.to_string(),
             to: self.data_source.to_meta(),
-            file_num: self.file_num,
+            file_num: match (self.upload_cursor, self.unverified_skip) {
+                (Some(cursor), Some(skipped)) => cursor.min(skipped),
+                (cursor, _) => cursor.unwrap_or(self.file_num),
+            },
             show_hidden: self.show_hidden,
             is_remote: self.is_remote,
         }
@@ -1480,18 +1625,74 @@ pub fn get_job_immutable(id: i32, jobs: &[TransferJob]) -> Option<&TransferJob> 
     jobs.iter().find(|x| x.id() == id)
 }
 
-async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream) -> ResultType<()> {
+/// A rejected SAF seek can advance the cursor to the end. Retire the failed
+/// direct read before the next tick and use the original index in both replies.
+pub async fn confirm_direct_read(
+    jobs: &mut Vec<TransferJob>,
+    request: &FileTransferSendConfirmRequest,
+) -> Option<(String, Message)> {
+    let index = jobs.iter().position(|job| job.id() == request.id)?;
+    let job = &mut jobs[index];
+    let number = job.file_num();
+    if job.confirm(request).await {
+        return None;
+    }
+    let job = jobs.remove(index);
+    let number = if job.files().get(number as usize).is_some() { number } else { -1 };
+    let error = job.job_error().unwrap_or_else(|| RESCAN.to_owned());
+    Some((
+        serialize_read_error(&job, number, &error),
+        new_error(job.id(), error, number),
+    ))
+}
+
+/// A Done belongs to at most one direction. Uploads have priority even if
+/// a stale peer response arrives while another job is using the same ID.
+pub enum TransferDone {
+    Ignore,
+    Notify,
+    Receive(TransferJob),
+}
+
+pub fn take_transfer_done(
+    id: i32,
+    file_num: i32,
+    reads: &mut Vec<TransferJob>,
+    writes: &mut Vec<TransferJob>,
+) -> TransferDone {
+    if let Some(upload) = get_job_immutable(id, reads) {
+        if !upload.accepts_upload_done(file_num) {
+            return TransferDone::Ignore;
+        }
+        let _ = remove_job(id, reads);
+        return TransferDone::Notify;
+    }
+
+    // Other operations (e.g. remove file) also use Done without a write job.
+    match remove_job(id, writes) {
+        Some(job) => TransferDone::Receive(job),
+        None => TransferDone::Notify,
+    }
+}
+
+async fn init_jobs(
+    jobs: &mut Vec<TransferJob>,
+    stream: &mut hbb_common::Stream,
+    mut on_error: impl FnMut(&TransferJob, i32, String),
+) -> ResultType<()> {
     let mut failed = Vec::new();
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || job.awaiting_upload_done() {
             continue;
         }
+        // Both direct reads and uploads may advance on error. A failed
+        // document reader can even move straight to the end of the list.
+        let number = job.file_num();
         if let Err(err) = job.init_data_stream(stream).await {
             // The peer drops the job on this error, so it would never confirm the next file.
             failed.push(job.id());
-            stream
-                .send(&new_error(job.id(), err, job.file_num()))
-                .await?;
+            on_error(job, number, err.to_string());
+            stream.send(&new_error(job.id(), err, number)).await?;
         }
     }
     for id in failed {
@@ -1500,42 +1701,81 @@ async fn init_jobs(jobs: &mut Vec<TransferJob>, stream: &mut hbb_common::Stream)
     Ok(())
 }
 
+// Direct reads can lose several jobs during initialization before the
+// single read below. Report each terminal row to CM before it disappears.
 pub async fn handle_read_jobs(
     jobs: &mut Vec<TransferJob>,
     stream: &mut hbb_common::Stream,
-) -> ResultType<String> {
-    init_jobs(jobs, stream).await?;
+    mut on_log: impl FnMut(String),
+) -> ResultType<()> {
+    init_jobs(jobs, stream, |job, number, error| {
+        on_log(serialize_read_error(job, number, &error));
+    }).await?;
+    let log = read_one_job(jobs, stream, |_, _, _| {}).await?;
+    if !log.is_empty() {
+        on_log(log);
+    }
+    Ok(())
+}
 
+// A legacy peer need not echo a terminal error. Notify the sender in
+// the same tick that emits Error instead of Done.
+pub async fn handle_read_jobs_with_errors(
+    jobs: &mut Vec<TransferJob>,
+    stream: &mut hbb_common::Stream,
+    mut on_error: impl FnMut(i32, i32, String),
+) -> ResultType<String> {
+    init_jobs(jobs, stream, |job, number, error| {
+        on_error(job.id(), number, error);
+    }).await?;
+    read_one_job(jobs, stream, on_error).await
+}
+
+async fn read_one_job(
+    jobs: &mut Vec<TransferJob>,
+    stream: &mut hbb_common::Stream,
+    mut on_error: impl FnMut(i32, i32, String),
+) -> ResultType<String> {
     let mut job_log = Default::default();
     let mut finished = Vec::new();
     for job in jobs.iter_mut() {
-        if job.is_last_job {
+        if job.is_last_job || job.awaiting_upload_done() {
             continue;
         }
+        if job.upload_check_pending() {
+            continue;
+        }
+        let number = job.file_num();
         match job.read().await {
             Err(err) => {
                 // The peer drops the job on this error, so it would never confirm the next file.
                 finished.push(job.id());
-                job_log = serialize_transfer_job(job, false, false, &err.to_string());
-                stream
-                    .send(&new_error(job.id(), err, job.file_num()))
-                    .await?;
+                let message = err.to_string();
+                job_log = serialize_read_error(job, number, &message);
+                on_error(job.id(), number, message);
+                stream.send(&new_error(job.id(), err, number)).await?;
             }
             Ok(Some(block)) => {
                 stream.send(&new_block(block)).await?;
             }
             Ok(None) => {
                 if job.job_completed() {
-                    job_log = serialize_transfer_job(job, true, false, "");
-                    finished.push(job.id());
                     match job.job_error() {
                         Some(err) => {
-                            job_log = serialize_transfer_job(job, false, false, &err);
-                            stream
-                                .send(&new_error(job.id(), err, job.file_num()))
-                                .await?
+                            finished.push(job.id());
+                            let number = job.terminal_error_file_num();
+                            on_error(job.id(), number, err.clone());
+                            job_log = serialize_read_error(job, number, &err);
+                            stream.send(&new_error(job.id(), err, number)).await?
                         }
-                        None => stream.send(&new_done(job.id(), job.file_num())).await?,
+                        None => {
+                            job_log = serialize_transfer_job(job, true, false, "");
+                            stream.send(&new_done(job.id(), job.file_num())).await?;
+                            job.mark_done_sent();
+                            if !job.awaiting_upload_done() {
+                                finished.push(job.id());
+                            }
+                        }
                     }
                 } else {
                     // waiting confirmation.
@@ -1658,34 +1898,19 @@ pub fn is_write_need_confirmation(
         };
     }
     let path = Path::new(file_path);
-    let digest_file = format!("{}.digest", file_path);
-    let download_file = format!("{}.download", file_path);
-    if is_resume && Path::new(&digest_file).exists() && Path::new(&download_file).exists() {
-        // If the digest file exists, it means the file was transferred before.
-        // We can use the digest file to check whether the file is the same.
-        if let Ok(content) = std::fs::read_to_string(digest_file) {
-            if let Ok(local_digest) = serde_json::from_str::<FileDigest>(&content) {
-                let is_identical = local_digest.modified == digest.last_modified
-                    && local_digest.size == digest.file_size;
-                if is_identical {
-                    if let Ok(download_metadata) = std::fs::metadata(download_file) {
-                        // Get the file size of the local file
-                        // Only send confirmation if the file is not empty.
-                        let transferred_size = download_metadata.len();
-                        if transferred_size > 0 {
-                            return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
-                                id: digest.id,
-                                file_num: digest.file_num,
-                                last_modified: digest.last_modified,
-                                file_size: digest.file_size,
-                                is_identical,
-                                transferred_size,
-                                ..Default::default()
-                            }));
-                        }
-                    }
-                }
-            }
+    if is_resume && !path.try_exists()? {
+        if let Some(transferred_size) = download::resume_size(path, digest)? {
+            return Ok(DigestCheckResult::NeedConfirm(FileTransferDigest {
+                id: digest.id,
+                file_num: digest.file_num,
+                last_modified: digest.last_modified,
+                file_size: digest.file_size,
+                is_identical: true,
+                transferred_size,
+                // resume_size already matched the hash against the owned sidecar.
+                content_sha256: digest.content_sha256.clone(),
+                ..Default::default()
+            }));
         }
     }
 
@@ -1726,11 +1951,21 @@ pub fn serialize_transfer_jobs(jobs: &[TransferJob]) -> String {
 }
 
 pub fn serialize_transfer_job(job: &TransferJob, done: bool, cancel: bool, error: &str) -> String {
+    transfer_row(job, done, cancel, error).to_string()
+}
+
+pub fn serialize_read_error(job: &TransferJob, number: i32, error: &str) -> String {
+    let mut row = transfer_row(job, false, false, error);
+    row["fileNum"] = json!(number);
+    row.to_string()
+}
+
+fn transfer_row(job: &TransferJob, done: bool, cancel: bool, error: &str) -> serde_json::Value {
     let mut value = serde_json::to_value(job).unwrap_or_default();
     value["done"] = json!(done);
     value["cancel"] = json!(cancel);
     value["error"] = json!(error);
-    serde_json::to_string(&value).unwrap_or_default()
+    value
 }
 
 #[cfg(test)]
@@ -1976,6 +2211,193 @@ mod tests {
         assert!(is_compressed_file("Backup.ZIP"));
     }
 
+    fn read_failures(prefix: &str) -> (TestTempDir, Vec<TransferJob>) {
+        let root = TestTempDir::new(prefix);
+        std::fs::create_dir_all(&root.path).unwrap();
+        let source = |id, name: &str| {
+            let path = root.join(name);
+            std::fs::write(&path, b"bytes").unwrap();
+            TransferJob::new_read(
+                id, JobType::Generic, String::new(), DataSource::FilePath(path),
+                0, false, false, false,
+            ).unwrap()
+        };
+        let mut jobs = vec![source(1, "one"), source(2, "two"), source(3, "three")];
+        // The last two jobs fail in init_jobs. A write-only handle makes the
+        // first job reach the actual read error path on both Windows and Unix.
+        std::fs::remove_file(root.join("two")).unwrap();
+        std::fs::remove_file(root.join("three")).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(root.join("one")).unwrap();
+        jobs[0].data_stream = Some(DataStream::FileStream(File::from_std(file)));
+        (root, jobs)
+    }
+
+    async fn transfer_pair() -> (hbb_common::Stream, hbb_common::Stream) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (server, other) = listener.accept().await.unwrap();
+        let host = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(server, other));
+        let peer = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr));
+        (host, peer)
+    }
+
+    #[tokio::test]
+    async fn direct_reads_log_every_init_failure_and_the_same_tick_read_error() {
+        let (_root, mut jobs) = read_failures("idesk_direct_errors");
+        let (mut host, _peer) = transfer_pair().await;
+        let mut rows = Vec::new();
+        handle_read_jobs(&mut jobs, &mut host, |log| {
+            rows.push(serde_json::from_str::<serde_json::Value>(&log).unwrap());
+        }).await.unwrap();
+        assert!(jobs.is_empty());
+        assert_eq!(rows.len(), 3);
+        for (row, id) in rows.iter().zip([2, 3, 1]) {
+            assert_eq!(row["id"], id);
+            assert_eq!(row["fileNum"], 0);
+            assert_eq!(row["done"], false);
+            assert_eq!(row["cancel"], false);
+            assert!(!row["error"].as_str().unwrap().is_empty());
+        }
+    }
+
+    async fn check_direct_read_error(mut job: TransferJob, number: i32) {
+        assert!(job.upload_cursor.is_none());
+        job.is_remote = true;
+        let id = job.id();
+        let mut jobs = vec![job];
+        let (mut host, mut peer) = transfer_pair().await;
+        let mut logs = Vec::new();
+        handle_read_jobs(&mut jobs, &mut host, |log| logs.push(log)).await.unwrap();
+        assert!(jobs.is_empty());
+        assert_eq!(logs.len(), 1);
+        let row: serde_json::Value = serde_json::from_str(&logs[0]).unwrap();
+        assert_eq!(row["fileNum"], number);
+        assert_eq!(row["done"], false);
+        let bytes = peer.next_timeout(1000).await.unwrap().unwrap();
+        let msg = <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
+        let Some(message::Union::FileResponse(response)) = msg.union else { panic!() };
+        let Some(file_response::Union::Error(remote)) = response.union else { panic!() };
+        assert_eq!((remote.id, remote.file_num), (id, number));
+        assert!(!remote.error.is_empty());
+        assert_eq!(row["error"], remote.error);
+    }
+
+    #[tokio::test]
+    async fn direct_directory_errors_preserve_first_middle_and_last_indices() {
+        for number in [0, 1, 4] {
+            let root = TestTempDir::new("idesk_direct_index");
+            std::fs::create_dir_all(&root.path).unwrap();
+            for name in ["a", "b", "c", "d", "e"] {
+                std::fs::write(root.join(name), b"bytes").unwrap();
+            }
+            let mut job = TransferJob::new_read(
+                8, JobType::Generic, String::new(), DataSource::FilePath(root.path.clone()),
+                number, false, true, false,
+            ).unwrap();
+            assert_eq!(job.files.len(), 5);
+            let path = root.join(&job.files[number as usize].name);
+            if number == 1 {
+                let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                job.data_stream = Some(DataStream::FileStream(File::from_std(file)));
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+            check_direct_read_error(job, number).await;
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_document_read_reports_the_file_before_the_end_cursor() {
+        // Inject a write-only handle without replacing the shared SAF backend.
+        let root = TestTempDir::new("idesk_document_index");
+        std::fs::create_dir_all(&root.path).unwrap();
+        let file = std::fs::File::create(root.join("write-only")).unwrap();
+        let job = TransferJob {
+            id: 9,
+            r#type: JobType::Generic,
+            data_source: DataSource::FilePath("/@idesk/tree/selected/Documents".into()),
+            data_stream: Some(DataStream::FileStream(File::from_std(file))),
+            files: ["a", "b", "c"].map(|name| FileEntry {
+                name: name.into(), ..Default::default()
+            }).to_vec(),
+            file_num: 1,
+            ..Default::default()
+        };
+        assert!(job.is_document());
+        check_direct_read_error(job, 1).await;
+    }
+
+    #[tokio::test]
+    async fn upload_errors_keep_the_failing_index_locally_and_on_the_wire() {
+        let (mut host, mut peer) = transfer_pair().await;
+        for (number, read_error) in [(0, false), (1, true), (4, false)] {
+            let root = TestTempDir::new("idesk_upload_index");
+            std::fs::create_dir_all(&root.path).unwrap();
+            for name in ["one", "two", "three", "four", "five"] {
+                std::fs::write(root.join(name), b"bytes").unwrap();
+            }
+            let mut job = TransferJob::new_read(
+                7, JobType::Generic, String::new(), DataSource::FilePath(root.path.clone()),
+                0, false, false, false,
+            ).unwrap().track_upload();
+            assert_eq!(job.files.len(), 5);
+            // The replay cursor can still point at the first file.
+            job.file_num = number;
+            let path = root.join(&job.files[number as usize].name);
+            if read_error {
+                let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+                job.data_stream = Some(DataStream::FileStream(File::from_std(file)));
+                // Simulate an already checked handle so the failure occurs in read().
+                job.hashed_handle = Some(number);
+            } else {
+                std::fs::remove_file(path).unwrap();
+            }
+            let mut jobs = vec![job];
+            let mut failures = Vec::new();
+            handle_read_jobs_with_errors(&mut jobs, &mut host, |id, index, error| {
+                failures.push((id, index, error));
+            }).await.unwrap();
+            assert!(jobs.is_empty());
+            assert_eq!(failures.len(), 1);
+            let bytes = peer.next_timeout(1000).await.unwrap().unwrap();
+            let msg = <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
+            let Some(message::Union::FileResponse(response)) = msg.union else { panic!() };
+            let Some(file_response::Union::Error(remote)) = response.union else { panic!() };
+            assert_eq!((remote.id, remote.file_num), (7, number));
+            assert!(!remote.error.is_empty());
+            assert_eq!(failures, [(7, number, remote.error)]);
+        }
+    }
+
+    #[tokio::test]
+    async fn one_tick_reports_every_open_and_read_failure_without_a_peer_reply() {
+        let (_root, mut jobs) = read_failures("idesk_upload_errors");
+        let (mut host, mut peer) = transfer_pair().await;
+        let mut failures = Vec::new();
+        let log = handle_read_jobs_with_errors(&mut jobs, &mut host, |id, number, error| {
+            failures.push((id, number, error));
+        }).await.unwrap();
+        assert!(jobs.is_empty());
+        assert_eq!(
+            failures.iter().map(|(id, number, _)| (*id, *number)).collect::<Vec<_>>(),
+            [(2, 0), (3, 0), (1, 0)]
+        );
+        let row: serde_json::Value = serde_json::from_str(&log).unwrap();
+        assert_eq!(row["id"], 1);
+        assert_eq!(row["done"], false);
+        assert_eq!(row["error"], failures[2].2.as_str());
+        for (id, number, error) in failures {
+            assert!(!error.is_empty());
+            let bytes = peer.next_timeout(1000).await.unwrap().unwrap();
+            let msg = <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();
+            let Some(message::Union::FileResponse(response)) = msg.union else { panic!() };
+            let Some(file_response::Union::Error(remote)) = response.union else { panic!() };
+            assert_eq!((remote.id, remote.file_num, remote.error), (id, number, error));
+        }
+    }
+
     // After the listing, a file of job 1 is replaced by a directory, which opens on unix and
     // fails to read, and the first files of jobs 2 and 3 are removed, so they fail to open.
     #[cfg(unix)]
@@ -2017,7 +2439,7 @@ mod tests {
         let mut peer = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr));
         let mut ended = Vec::new();
         for _ in 0..50 {
-            handle_read_jobs(&mut jobs, &mut host).await.unwrap();
+            handle_read_jobs(&mut jobs, &mut host, |_| {}).await.unwrap();
             while let Some(Ok(bytes)) = peer.next_timeout(5).await {
                 let msg =
                     <Message as hbb_common::protobuf::Message>::parse_from_bytes(&bytes).unwrap();

@@ -817,8 +817,11 @@ _connectDialog(
   bool waitForAccept = false,
 }) async {
   final errUsername = ''.obs;
+  final canRemember = passwordController != null &&
+      (isWeb || bind.sessionGetCommonSync(
+          sessionId: sessionId, key: 'book_selector', param: '') == '');
   var rememberPassword = false;
-  if (passwordController != null) {
+  if (canRemember) {
     rememberPassword =
         await bind.sessionGetRemember(sessionId: sessionId) ?? false;
   }
@@ -949,15 +952,16 @@ _connectDialog(
             controller: passwordController,
             autoFocus: osUsernameController == null,
           ),
-          rememberWidget(
-            translate('Remember password'),
-            rememberPassword,
-            (v) {
-              if (v != null) {
-                setState(() => rememberPassword = v);
-              }
-            },
-          ),
+          if (canRemember)
+            rememberWidget(
+              translate('Remember password'),
+              rememberPassword,
+              (v) {
+                if (v != null) {
+                  setState(() => rememberPassword = v);
+                }
+              },
+            ),
         ],
       );
     }

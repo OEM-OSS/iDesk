@@ -12,7 +12,8 @@ use std::convert::TryInto;
 
 #[derive(Default)]
 pub struct Session {
-    pub(crate) book_grant: Option<crate::client::book_access::Grant>,
+    pub(crate) book_pending: Option<crate::client::book_access::Pending>,
+    pub(crate) terminal_login: crate::client::book_access::TerminalLogin,
     pub(crate) book_authorized: bool,
     credentials: Option<Credentials>,
     supported: bool,
@@ -130,6 +131,9 @@ impl Session {
     }
 
     pub async fn response(&mut self, response: &LoginResponse) -> ResultType<bool> {
+        if matches!(&response.union, Some(login_response::Union::PeerInfo(_))) {
+            self.terminal_login.clear();
+        }
         self.supported = response.trusted_device_v2_supported && self.credentials.is_some();
         let Some(credentials) = self.credentials.clone() else {
             return Ok(false);

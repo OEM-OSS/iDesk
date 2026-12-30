@@ -206,6 +206,7 @@ class WebHomePage extends StatelessWidget {
     bool isFileTransfer = false;
     bool isViewCamera = false;
     bool isTerminal = false;
+    bool terminalAdmin = false;
     String? id;
     String? password;
     var loginMethod = '';
@@ -232,7 +233,7 @@ class WebHomePage extends StatelessWidget {
           i++;
           break;
         case '--terminal-admin':
-          setEnvTerminalAdmin();
+          terminalAdmin = true;
           isTerminal = true;
           id = args[i + 1];
           i++;
@@ -253,7 +254,7 @@ class WebHomePage extends StatelessWidget {
         isFileTransfer: isFileTransfer, 
         isViewCamera: isViewCamera, 
         isTerminal: isTerminal,
-        loginMethod: loginMethod,
+        loginMethod: terminalLoginMethod(loginMethod, terminalAdmin),
         password: password);
     }
   }

@@ -264,7 +264,15 @@ pub fn set_local_option(key: String, value: String) {
                     Some((scope, token, user))
                 }
                 // The legacy desktop login and a token-bound profile refresh use three fields.
-                Err(_) => serde_json::from_str::<(String, String, String)>(&value).ok(),
+                Err(_) => serde_json::from_str::<(String, String, String)>(&value)
+                    .ok()
+                    .and_then(|(scope, token, user)| {
+                        if key == "account-profile" {
+                            return Some((scope, token, user));
+                        }
+                        let issuer = legacy_login_issuer(&scope, Config::server_epoch(), before)?;
+                        Some((issuer, token, user))
+                    }),
             };
             if let Some((scope, token, user)) = payload {
                 if scope == account_scope() {
@@ -282,12 +290,21 @@ pub fn set_local_option(key: String, value: String) {
         }
         "account-logout" | "access_token" => {
             let before = Config::peer_epoch();
-            let removed = if key == "account-logout" {
+            let result = if key == "account-logout" {
                 LocalConfig::sign_out(&value)
             } else if value.is_empty() {
                 LocalConfig::clear_other_account("")
             } else {
-                None
+                Ok(None)
+            };
+            let removed = match result {
+                Ok(value) => value,
+                Err(_) => {
+                    // The existing bridge is void. Both UIs confirm removal by
+                    // re-reading the token before discarding signed-in state.
+                    log::error!("Local logout could not be persisted");
+                    return;
+                }
             };
             if let Some((issuer, token)) = removed {
                 #[cfg(feature = "flutter")]
@@ -299,7 +316,7 @@ pub fn set_local_option(key: String, value: String) {
             }
             return;
         }
-        "account-scope" | "account-server" | "user_info" => return,
+        "account-scope" | "account-login-scope" | "account-server" | "user_info" => return,
         _ => {}
     }
     #[cfg(windows)]
@@ -1223,6 +1240,23 @@ fn scope_for(api: &str, id: &str) -> String {
     serde_json::json!([api, id]).to_string()
 }
 
+// The legacy UI returns a three-field login payload. Carry the starting
+// generation inside its opaque scope, keeping the persisted issuer stable.
+pub(crate) fn login_scope() -> String {
+    let server = Config::server_epoch();
+    let peer = Config::peer_epoch();
+    let issuer = account_scope();
+    if issuer.is_empty() || server != Config::server_epoch() || peer != Config::peer_epoch() {
+        return String::new();
+    }
+    serde_json::json!([server, peer, issuer]).to_string()
+}
+
+fn legacy_login_issuer(scope: &str, server: u64, peer: u64) -> Option<String> {
+    let (started, original, issuer) = serde_json::from_str::<(u64, u64, String)>(scope).ok()?;
+    (started == server && original == peer && !issuer.is_empty()).then_some(issuer)
+}
+
 pub(crate) fn account_scope() -> String {
     let (api, id) = account_destination();
     scope_for(&api, &id)
@@ -1276,9 +1310,12 @@ pub(crate) fn reconcile_account() {
 
 // Never call this while holding a login, OIDC, IPC or local settings lock.
 pub(crate) fn notify_login_change(before: u64) {
+    std::env::remove_var("IS_TERMINAL_ADMIN");
     if before == Config::peer_epoch() {
         return;
     }
+    #[cfg(windows)]
+    crate::port_forward::rdp::retire_old_accounts();
     #[cfg(feature = "flutter")]
     {
         crate::flutter::sessions::retire_old_accounts();
@@ -1291,7 +1328,22 @@ pub(crate) fn notify_login_change(before: u64) {
 
 fn reconcile_account_inner(wait_for_logout: bool) {
     let before = Config::peer_epoch();
-    let removed = LocalConfig::clear_other_account(&account_scope());
+    let removed = match LocalConfig::clear_other_account(&account_scope()) {
+        Ok(value) => value,
+        Err(_) => {
+            log::error!("Could not remove the previous local login");
+            #[cfg(feature = "flutter")]
+            {
+                crate::hbbs_http::account::OidcSession::auth_cancel();
+                let _ = crate::flutter::push_global_event(
+                    crate::flutter::APP_TYPE_MAIN,
+                    r#"{"name":"account_logout_failed"}"#.to_owned(),
+                );
+            }
+            // A mismatched issuer still cannot read the cached account.
+            None
+        }
+    };
     #[cfg(feature = "flutter")]
     {
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -1372,16 +1424,7 @@ fn logout_previous_account(url: url::Url, token: String) -> hbb_common::ResultTy
         builder = builder.use_preconfigured_tls(hbb_common::verifier::client_config(false)?);
     }
     if let Some(conf) = Config::get_socks() {
-        let address = if conf.proxy.contains("://") {
-            conf.proxy
-        } else {
-            format!("socks5://{}", conf.proxy)
-        };
-        let mut proxy = reqwest::Proxy::all(address)?;
-        if !conf.username.is_empty() && !conf.password.is_empty() {
-            proxy = proxy.basic_auth(&conf.username, &conf.password);
-        }
-        builder = builder.proxy(proxy);
+        builder = builder.proxy(crate::hbbs_http::configured_proxy(&conf)?);
     }
     let response = builder
         .build()?
@@ -1621,9 +1664,13 @@ fn check_connect_status(reconnect: bool) -> mpsc::UnboundedSender<ipc::Data> {
 
 #[cfg(feature = "flutter")]
 pub fn account_auth(op: String, id: String, uuid: String, remember_me: bool) {
+    let server_epoch = Config::server_epoch();
+    let peer_epoch = Config::peer_epoch();
     let (api, host) = account_destination();
     let scope = scope_for(&api, &host);
-    account::OidcSession::account_auth(api, scope, op, id, uuid, remember_me);
+    account::OidcSession::account_auth(
+        api, scope, op, id, uuid, remember_me, server_epoch, peer_epoch,
+    );
 }
 
 #[cfg(feature = "flutter")]
@@ -1981,6 +2028,16 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::validate_windows_service_video_save_directory;
+
+    #[test]
+    fn legacy_login_binds_its_original_epoch_even_after_switching_back() {
+        let issuer = super::scope_for("https://api.invalid", "id.invalid");
+        let start = serde_json::json!([4, 10, issuer]).to_string();
+        assert_eq!(super::legacy_login_issuer(&start, 4, 10), Some(issuer.clone()));
+        assert!(super::legacy_login_issuer(&start, 6, 12).is_none());
+        assert!(super::legacy_login_issuer(&start, 4, 11).is_none());
+        assert!(super::legacy_login_issuer(&issuer, 4, 10).is_none());
+    }
 
     #[test]
     fn account_scope_follows_the_effective_api_and_id_server() {
