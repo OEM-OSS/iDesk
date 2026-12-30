@@ -224,6 +224,70 @@ impl Drop for TargetLock {
     }
 }
 
+// Keep the flock on the same inode. In particular, Android must never
+// attempt link(2), even if the kernel rejects the exclusive rename.
+#[cfg(unix)]
+fn publish_registration(pending: &OwnedFile, path: &Path) -> ResultType<()> {
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos", target_os = "ios"))]
+    {
+        use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+        let src = CString::new(pending.path.as_os_str().as_bytes())?;
+        let dst = CString::new(path.as_os_str().as_bytes())?;
+        // Both NUL-terminated paths live through the call. The source is
+        // locked and verified, and the destination must not be replaced.
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        let result = unsafe {
+            const RENAME_NOREPLACE: libc::c_uint = 1;
+            libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                src.as_ptr(),
+                libc::AT_FDCWD,
+                dst.as_ptr(),
+                RENAME_NOREPLACE,
+            )
+        };
+        #[cfg(any(target_os = "macos", target_os = "ios"))]
+        let result = unsafe {
+            const RENAME_EXCL: libc::c_uint = 0x0000_0004;
+            libc::renamex_np(src.as_ptr(), dst.as_ptr(), RENAME_EXCL)
+        };
+        if result == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        #[cfg(not(target_os = "linux"))]
+        return Err(err.into());
+        #[cfg(target_os = "linux")]
+        if !matches!(err.raw_os_error(), Some(libc::ENOSYS | libc::EINVAL)) {
+            return Err(err.into());
+        }
+    }
+
+    // Other Unix systems and Linux without exclusive rename support.
+    #[cfg(not(any(target_os = "android", target_os = "macos", target_os = "ios")))]
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        fs::hard_link(&pending.path, path)?;
+        if let Err(err) = fs::remove_file(&pending.path) {
+            // Restore a single link for Drop only if both names still
+            // identify our locked inode. Never remove a replacement.
+            let ours = |name: &Path| {
+                name.symlink_metadata().is_ok_and(|m| {
+                    m.is_file() && m.nlink() == 2 && (m.dev(), m.ino()) == pending.id
+                })
+            };
+            if ours(&pending.path) && ours(path) {
+                let _ = fs::remove_file(path);
+            }
+            return Err(err.into());
+        }
+        Ok(())
+    }
+}
+
 impl Registration {
     pub(super) fn create(id: Uuid, pair: &StagingPair) -> ResultType<Self> {
         let root = ensure_registry()?;
@@ -250,9 +314,7 @@ impl Registration {
         #[cfg(unix)]
         {
             registration.0.verify()?;
-            // A hard link installs the full record without replacing a stranger.
-            fs::hard_link(&registration.0.path, &path)?;
-            fs::remove_file(&registration.0.path)?;
+            publish_registration(&registration.0, &path)?;
             registration.0.path = path;
             registration.0.verify()?;
         }
@@ -548,12 +610,34 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn registration_publishes_the_locked_record_with_a_single_name() {
+        use std::os::unix::fs::MetadataExt;
+
+        let (fixture, pair) = Fixture::new();
+        let owned = &pair.ownership.as_ref().unwrap().0;
+        let record: Record = serde_json::from_slice(&fs::read(&fixture.record).unwrap()).unwrap();
+        assert_eq!(fixture.record, registry().join(&record.nonce));
+        assert_eq!((record.staging_id, record.digest_id), (pair.data.id, pair.digest.id));
+        assert!(!registry().join(format!(".pending-{}", record.nonce)).exists());
+        let published = fixture.record.symlink_metadata().unwrap();
+        assert_eq!(published.nlink(), 1);
+        assert_eq!((published.dev(), published.ino()), owned.id);
+        assert!(locked(fixture.record.clone(), false).is_err());
+        drop(DownloadState::holding(pair));
+        assert!(!fixture.record.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn registration_never_replaces_a_preexisting_record_or_exposes_a_pending_name_to_recovery() {
         let (fixture, pair) = Fixture::new();
         let id = Uuid::new_v4();
         let path = registry().join(id.to_string());
         fs::write(&path, b"other").unwrap();
-        assert!(Registration::create(id, &pair).is_err());
+        let result = Registration::create(id, &pair);
+        assert!(result.is_err());
+        let err = result.unwrap_err();
+        assert_eq!(err.downcast_ref::<std::io::Error>().unwrap().raw_os_error(), Some(libc::EEXIST));
         assert_eq!(fs::read(&path).unwrap(), b"other");
         let pending = registry().join(format!(".pending-{id}"));
         assert!(!pending.exists());
