@@ -2,8 +2,10 @@ import 'dart:ui' show Offset;
 
 /// Collects partial wheel events as fractions of a notch, independent of DPI.
 class WheelNotchAccumulator {
+  WheelNotchAccumulator({double maxNotches = 10}) : _maxNotches = maxNotches;
+
   static const double _epsilon = 1e-6;
-  static const double _maxNotches = 10;
+  final double _maxNotches;
   var _pending = Offset.zero;
   var _last = Offset.zero;
 

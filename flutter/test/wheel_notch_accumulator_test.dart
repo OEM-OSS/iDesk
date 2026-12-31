@@ -28,6 +28,13 @@ void main() {
     expect(acc.add(const Offset(0, -2147483648), 100), isNull);
   });
 
+  test('accelerated Android wheel events retain single-step handling', () {
+    final acc = WheelNotchAccumulator(maxNotches: 1);
+    final steps = List.generate(8, (_) => acc.add(const Offset(0, 8), 64));
+    expect(steps.map((step) => step!.y), [0, 0, 0, 1, 0, 0, 0, 0]);
+    expect(acc.add(const Offset(0, 256), 64), isNull);
+  });
+
   test('each event moves only its dominant axis', () {
     final acc = WheelNotchAccumulator();
     final steps =

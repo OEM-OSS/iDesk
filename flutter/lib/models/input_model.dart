@@ -464,9 +464,13 @@ class InputModel {
   int _pressedMouseButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
-  final _wheelNotchParts = WheelNotchAccumulator();
+  // Android already accelerates fast turns. Keep its full events at one step.
+  final _wheelNotchParts =
+      WheelNotchAccumulator(maxNotches: isAndroid ? 1 : 10);
   static final _windowsWheelScrollLines = getWindowsWheelScrollLines();
   static final _linuxGdkX11 = isLinuxGdkX11();
+  static Future<void>? _androidScrollFactorRead;
+  static double? _androidScrollFactor;
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -529,6 +533,7 @@ class InputModel {
     if (isWindows && kWindowType == WindowType.RemoteDesktop) {
       _windowsWheelScrollLines;
     }
+    if (isAndroid) _androidWheelScrollFactor();
 
     // Sync relative mouse mode state to global state for UI components (e.g., tab bar hint).
     _relativeMouseModeDisposer = ever(relativeMouseMode, (bool value) {
@@ -2058,7 +2063,20 @@ class InputModel {
       if (lines < 1 || lines > 100 || ratio == null || ratio <= 0) return null;
       return (lines * 100 / 3).truncate() / ratio;
     }
+    if (isAndroid) return _androidWheelScrollFactor();
     return null;
+  }
+
+  // Below Android 8 the platform returns null. Retry only on a channel error.
+  static double? _androidWheelScrollFactor() {
+    _androidScrollFactorRead ??= platformFFI
+        .invokeMethodWithResult<double>('get_scroll_factor')
+        .then<void>((factor) {
+      _androidScrollFactor = factor;
+    }, onError: (_) {
+      _androidScrollFactorRead = null;
+    });
+    return _androidScrollFactor;
   }
 
   void refreshMousePos() => handleMouse({

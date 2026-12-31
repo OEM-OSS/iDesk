@@ -404,6 +404,16 @@ class MainActivity : FlutterActivity() {
                     result.success(true)
 
                 }
+                "get_scroll_factor" -> {
+                    // Flutter converts AXIS_VSCROLL to physical pixels before applying density.
+                    val factor = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        android.view.ViewConfiguration.get(this).scaledVerticalScrollFactor.toDouble() /
+                            resources.displayMetrics.density
+                    } else {
+                        null
+                    }
+                    result.success(factor)
+                }
                 "try_sync_clipboard" -> {
                     rdClipboardManager?.syncClipboard(true)
                     result.success(true)
