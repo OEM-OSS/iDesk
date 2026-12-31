@@ -31,6 +31,14 @@ final Color _kTapDownColor = Colors.blue.withOpacity(0.7);
 final Color _kWidgetHighlightColor = Colors.white.withOpacity(0.9);
 const int _kInputTimerIntervalMillis = 100;
 
+// SafeArea consumes these insets but keeps the full MediaQuery size.
+// The scaffold already accounts for the bottom bar.
+Size _mouseArea(BuildContext context) {
+  final size = MediaQuery.sizeOf(context);
+  final padding = MediaQueryData.fromView(View.of(context)).padding;
+  return Size(size.width - padding.horizontal, size.height - padding.top);
+}
+
 class FloatingMouseWidgets extends StatefulWidget {
   final FFI ffi;
   const FloatingMouseWidgets({
@@ -137,7 +145,7 @@ class _FloatingWheelState extends State<FloatingWheel> {
   }
 
   void _resetPosition() {
-    final size = MediaQuery.of(context).size;
+    final size = _mouseArea(context);
     setState(() {
       _position = Offset(
         size.width - _wheelWidth - _kSpaceToHorizontalEdge,
@@ -467,14 +475,19 @@ class _FloatingLeftRightButtonState extends State<FloatingLeftRightButton> {
   void _restorePosition(Orientation ori) {
     final ps = bind.getLocalFlutterOption(k: _getPositionKey(ori));
     final pos = _loadPositionFromString(ps);
-    if (pos == null) {
-      final size = MediaQuery.of(context).size;
-      _position = Offset(_getOffsetX(size.width),
-          size.height - _kSpaceToVerticalEdge - _kLeftRightButtonHeight);
-    } else {
-      _position = pos;
-      _preSavedPos = pos;
-    }
+    final size = _mouseArea(context);
+    // Reset each invalid coordinate separately. Clamping both buttons to
+    // the same edge can leave one underneath the other.
+    _position = Offset(
+      pos != null && pos.dx >= 0 && pos.dx + _kLeftRightButtonWidth <= size.width
+          ? pos.dx
+          : _getOffsetX(size.width),
+      pos != null && pos.dy >= 0 && pos.dy + _kLeftRightButtonHeight <= size.height
+          ? pos.dy
+          : size.height - _kSpaceToVerticalEdge - _kLeftRightButtonHeight,
+    );
+    // Temporary insets must not overwrite a saved position on close.
+    if (pos != null) _preSavedPos = _position;
   }
 
   void _resetPosition(Orientation ori) {
@@ -498,8 +511,7 @@ class _FloatingLeftRightButtonState extends State<FloatingLeftRightButton> {
   }
 
   void _onMoveUpdateDelta(Offset delta) {
-    final context = this.context;
-    final size = MediaQuery.of(context).size;
+    final size = _mouseArea(context);
     Offset newPosition = _position + delta;
     double minX = _kSpaceToHorizontalEdge;
     double minY = _kSpaceToVerticalEdge;
