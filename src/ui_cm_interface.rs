@@ -20,8 +20,8 @@ use hbb_common::tokio::sync::mpsc::unbounded_channel;
 #[cfg(target_os = "windows")]
 use hbb_common::tokio::sync::Mutex as TokioMutex;
 use hbb_common::{
-    allow_err, bail,
-    config::{option2bool, Config},
+    allow_err,
+    config::option2bool,
     log,
     protobuf::Message as _,
     tokio::{
@@ -1844,7 +1844,7 @@ async fn read_dir(dir: &str, include_hidden: bool, tx: &UnboundedSender<Data>) {
             #[cfg(target_os = "android")]
             let home = fs::get_path(&fs::get_home_as_string());
             #[cfg(not(target_os = "android"))]
-            let home = Config::get_home();
+            let home = hbb_common::config::Config::get_home();
             home
         } else {
             fs::get_path(dir)
