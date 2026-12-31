@@ -143,6 +143,99 @@ fn decode_display_name(name: &[WCHAR]) -> Result<String, std::string::FromUtf16E
     String::from_utf16(&name[..end])
 }
 
+// Windows can restore a different physical mode when the virtual monitor is attached.
+// Some(None) records that preparation already ruled out matching the primary display.
+static NATIVE_RESOLUTION: std::sync::Mutex<Option<Option<(usize, usize)>>> =
+    std::sync::Mutex::new(None);
+
+pub(super) fn record_native_resolution() {
+    *NATIVE_RESOLUTION.lock().unwrap() = Some(native_resolution());
+}
+
+fn native_resolution() -> Option<(usize, usize)> {
+    use winapi::{
+        shared::windef::POINT,
+        um::winuser::{
+            GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY,
+            USER_DEFAULT_SCREEN_DPI,
+        },
+    };
+    const LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+    let mut info: MONITORINFO = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<MONITORINFO>() as _;
+    let monitor = unsafe { MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY) };
+    if unsafe { GetMonitorInfoW(monitor, &mut info) } == FALSE {
+        let error = Error::last_os_error();
+        hbb_common::throttled_log!(LOG_INTERVAL, warn, "Primary display query failed: {}", error);
+        return None;
+    }
+    let dpi = match monitor_dpi(monitor) {
+        Ok(dpi) => dpi,
+        Err(error) => {
+            hbb_common::throttled_log!(LOG_INTERVAL, warn, "Primary DPI query failed: {}", error);
+            return None;
+        }
+    };
+    let width = info.rcMonitor.right - info.rcMonitor.left;
+    let height = info.rcMonitor.bottom - info.rcMonitor.top;
+    hbb_common::throttled_log!(
+        LOG_INTERVAL,
+        info,
+        "Primary display: {}x{}, dpi {}",
+        width,
+        height,
+        dpi
+    );
+    // Only match unscaled displays. Keep the existing 1080p minimum for smaller screens.
+    (dpi == USER_DEFAULT_SCREEN_DPI as u32 && width >= 1920 && height >= 1080)
+        .then_some((width as usize, height as usize))
+}
+
+fn closest_mode(
+    modes: impl IntoIterator<Item = (usize, usize)>,
+    (width, height): (usize, usize),
+) -> Option<(usize, usize)> {
+    modes
+        .into_iter()
+        .filter(|&(w, h)| w >= 1920 && h >= 1080)
+        .min_by_key(|&(w, h)| {
+            (
+                (w * h).abs_diff(width * height),
+                w.abs_diff(width) + h.abs_diff(height),
+            )
+        })
+}
+
+// Resolve this at runtime so iDesk still starts on older systems without shcore.dll.
+fn monitor_dpi(monitor: winapi::shared::windef::HMONITOR) -> ResultType<u32> {
+    use hbb_common::libloading::os::windows::Library;
+    use winapi::{
+        shared::{
+            minwindef::UINT,
+            windef::HMONITOR,
+            winerror::{HRESULT, S_OK},
+        },
+        um::{
+            libloaderapi::LOAD_LIBRARY_SEARCH_SYSTEM32,
+            shellscalingapi::{MDT_EFFECTIVE_DPI, MONITOR_DPI_TYPE},
+        },
+    };
+    type GetDpiForMonitor =
+        unsafe extern "system" fn(HMONITOR, MONITOR_DPI_TYPE, *mut UINT, *mut UINT) -> HRESULT;
+
+    let (mut dpi_x, mut dpi_y) = (0, 0);
+    let hr = unsafe {
+        let shcore = Library::load_with_flags("shcore.dll", LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let get_dpi = shcore.get::<GetDpiForMonitor>(b"GetDpiForMonitor\0")?;
+        get_dpi(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y)
+    };
+    if hr != S_OK {
+        bail!("GetDpiForMonitor failed: {:#x}", hr);
+    }
+    Ok(dpi_x)
+}
+
 pub struct PrivacyModeImpl {
     impl_key: String,
     conn_id: i32,
@@ -581,6 +674,12 @@ impl PrivacyMode for PrivacyModeImpl {
         if virtual_display_manager::is_amyuni_idd() {
             virtual_display_manager::amyuni_idd::check_privacy_displays()?;
         }
+        let physical_mode = NATIVE_RESOLUTION
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap_or_else(native_resolution)
+            .filter(|_| self.displays.iter().any(|display| display.primary));
         let is_async_mode = self.is_async_privacy_mode();
         let mut guard = TurnOnGuard {
             privacy_mode: self,
@@ -600,12 +699,28 @@ impl PrivacyMode for PrivacyModeImpl {
         let primary_display_name = guard.set_primary_display()?;
         guard.disable_physical_displays()?;
         Self::commit_change_display(CDS_RESET)?;
-        // Explicitly set the resolution(virtual display) to 1920x1080.
-        allow_err!(crate::platform::change_resolution(
-            &primary_display_name,
-            1920,
-            1080
-        ));
+        let matching_mode = physical_mode.and_then(|target| {
+            let modes = crate::platform::resolutions(&primary_display_name)
+                .into_iter()
+                .map(|mode| (mode.width as usize, mode.height as usize));
+            closest_mode(modes, target)
+        });
+        let matched = matching_mode.map_or(false, |(width, height)| {
+            match crate::platform::change_resolution(&primary_display_name, width, height) {
+                Ok(()) => true,
+                Err(error) => {
+                    log::warn!("Failed to set virtual display to {width}x{height}: {error}");
+                    false
+                }
+            }
+        });
+        if !matched {
+            allow_err!(crate::platform::change_resolution(
+                &primary_display_name,
+                1920,
+                1080
+            ));
+        }
         let reg_connectivity_2 = reg_display_settings::read_reg_connectivity()?;
 
         let registry =
@@ -737,6 +852,33 @@ pub fn restore_reg_connectivity(plug_out_monitors: bool, force: bool) {
 mod tests {
     use super::*;
     use hbb_common::tokio::sync::mpsc::{error::TryRecvError, unbounded_channel};
+
+    #[test]
+    fn privacy_display_prefers_the_closest_mode_at_least_1080p() {
+        let modes = [
+            (1024, 768),
+            (1360, 768),
+            (1440, 900),
+            (1600, 900),
+            (1600, 1200),
+            (1920, 1080),
+            (1920, 1200),
+            (2560, 1440),
+            (3840, 2160),
+        ];
+        for (physical, expected) in [
+            ((2560, 1440), (2560, 1440)),
+            ((2560, 1400), (2560, 1440)),
+            ((2560, 1080), (1920, 1200)),
+        ] {
+            assert_eq!(closest_mode(modes, physical), Some(expected), "{physical:?}");
+        }
+        assert_eq!(closest_mode(modes[..5].iter().copied(), (1920, 1080)), None);
+        assert_eq!(
+            closest_mode([(1920, 1440), (2560, 1080)], (2560, 1440)),
+            Some((2560, 1080))
+        );
+    }
 
     #[test]
     fn display_name_ends_at_the_first_nul() {
