@@ -224,6 +224,35 @@ pub fn msg_2_clip(msg: Cliprdr) -> Option<ClipboardFile> {
     }
 }
 
+/// Older Windows peers use a zero-length stream when FD_FILESIZE is set.
+/// Clearing that bit makes them request each size separately.
+#[cfg(any(target_os = "windows", test))]
+pub fn clear_file_size_flags_for_old_peer(
+    mut clip: ClipboardFile,
+    peer_version: i64,
+) -> ClipboardFile {
+    const FD_FILESIZE: u8 = 0x40;
+    const FILE_DESCRIPTOR_SIZE: usize = 592; // sizeof(FILEDESCRIPTORW)
+    if peer_version >= hbb_common::get_version_number("1.3.8") {
+        return clip;
+    }
+    let ClipboardFile::FormatDataResponse { format_data, .. } = &mut clip else {
+        return clip;
+    };
+    // Only touch a complete FILEGROUPDESCRIPTORW with an exact count.
+    let len = format_data.len().saturating_sub(4);
+    if len > 0
+        && len % FILE_DESCRIPTOR_SIZE == 0
+        && format_data[..4] == ((len / FILE_DESCRIPTOR_SIZE) as u32).to_le_bytes()
+    {
+        for descriptor in format_data[4..].chunks_exact_mut(FILE_DESCRIPTOR_SIZE) {
+            // FD_FILESIZE is in the low byte of the little-endian flags.
+            descriptor[0] &= !FD_FILESIZE;
+        }
+    }
+    clip
+}
+
 pub fn is_file_data_request(msg: &Cliprdr) -> bool {
     matches!(
         msg.union,
@@ -494,5 +523,53 @@ mod tests {
         }));
         assert!(!is_request(ClipboardFile::TryEmpty));
         assert!(!is_request(ClipboardFile::Files { files: vec![] }));
+    }
+
+    fn sent_descriptors(version: &str, format_data: Vec<u8>) -> Vec<u8> {
+        let clip = clear_file_size_flags_for_old_peer(
+            ClipboardFile::FormatDataResponse {
+                msg_flags: 1,
+                format_data,
+            },
+            hbb_common::get_version_number(version),
+        );
+        match clip_2_msg(clip).union {
+            Some(message::Union::Cliprdr(Cliprdr {
+                union: Some(cliprdr::Union::FormatDataResponse(response)),
+                ..
+            })) => {
+                assert_eq!(response.msg_flags, 1);
+                response.format_data.to_vec()
+            }
+            _ => panic!("expected a clipboard format response"),
+        }
+    }
+
+    #[test]
+    fn file_size_flag_cleared_for_each_descriptor_only_before_1_3_8() {
+        let mut data = 2u32.to_le_bytes().to_vec();
+        for size in [5u32, 17] {
+            let mut fd = [0u8; 592];
+            fd[..4].copy_from_slice(&0x8000_0044u32.to_le_bytes());
+            fd[68..72].copy_from_slice(&size.to_le_bytes());
+            data.extend_from_slice(&fd);
+        }
+        let mut expected = data.clone();
+        expected[4] = 4;
+        expected[4 + 592] = 4;
+        assert_eq!(sent_descriptors("1.3.7", data.clone()), expected);
+        assert_eq!(sent_descriptors("1.3.8", data.clone()), data);
+        assert_eq!(sent_descriptors("1.5.7", data.clone()), data);
+    }
+
+    #[test]
+    fn old_peer_preserves_unrelated_or_truncated_format_responses() {
+        let mut mismatch = vec![0x40; 4 + 592];
+        mismatch[..4].copy_from_slice(&2u32.to_le_bytes());
+        let mut trailing = vec![0x40; 4 + 592 + 1];
+        trailing[..4].copy_from_slice(&1u32.to_le_bytes());
+        for data in [vec![], vec![0x40; 3], mismatch, trailing] {
+            assert_eq!(sent_descriptors("1.2.3", data.clone()), data);
+        }
     }
 }

@@ -627,6 +627,16 @@ impl<T: InvokeUiSession> Remote<T> {
                         if matches!(&clip, clipboard::ClipboardFile::FormatList { .. }) {
                             self.initial_clipboard_pending = false;
                         }
+                        #[cfg(target_os = "windows")]
+                        let clip = match clip {
+                            clipboard::ClipboardFile::FormatDataResponse { .. } => {
+                                crate::clipboard_file::clear_file_size_flags_for_old_peer(
+                                    clip,
+                                    self.handler.lc.read().unwrap().version,
+                                )
+                            }
+                            other => other,
+                        };
                         let msg = crate::clipboard_file::clip_2_msg(clip);
                         allow_err!(peer.send(&msg).await);
                     }

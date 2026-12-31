@@ -1029,6 +1029,15 @@ impl Connection<'_> {
                                     );
                                 }
                                 _ => {
+                                    let clip = match clip {
+                                        clipboard::ClipboardFile::FormatDataResponse { .. } => {
+                                            crate::clipboard_file::clear_file_size_flags_for_old_peer(
+                                                clip,
+                                                get_version_number(&conn.lr.version),
+                                            )
+                                        }
+                                        other => other,
+                                    };
                                     allow_err!(conn.stream.send(&clip_2_msg(clip)).await);
                                 }
                             }
