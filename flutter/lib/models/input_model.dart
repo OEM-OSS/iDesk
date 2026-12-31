@@ -21,6 +21,7 @@ import '../common/widgets/keyboard_shortcuts/shortcut_utils.dart';
 import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
+import 'wheel_notch_accumulator.dart';
 import '../common.dart';
 import '../consts.dart';
 
@@ -462,6 +463,9 @@ class InputModel {
   int _pressedMouseButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
+  final _wheelNotchParts = WheelNotchAccumulator();
+  static final _windowsWheelScrollLines = getWindowsWheelScrollLines();
+  static final _linuxGdkX11 = isLinuxGdkX11();
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -520,6 +524,10 @@ class InputModel {
       setPointerInsideImage: (inside) => _pointerInsideImage = inside,
     );
     _relativeMouse.onDisabled = () => onRelativeMouseModeDisabled?.call();
+    // Match the lines per notch Flutter caches when the window is created.
+    if (isWindows && kWindowType == WindowType.RemoteDesktop) {
+      _windowsWheelScrollLines;
+    }
 
     // Sync relative mouse mode state to global state for UI components (e.g., tab bar hint).
     _relativeMouseModeDisposer = ever(relativeMouseMode, (bool value) {
@@ -1459,6 +1467,7 @@ class InputModel {
     _pointerMovedAfterEnter = false;
     _pointerInsideImage = enter;
     _lastWheelTsUs = 0;
+    _wheelNotchParts.reset();
 
     // Track active model for side button events (Linux).
     if (enter) {
@@ -1976,8 +1985,10 @@ class InputModel {
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
-      final rawDx = e.scrollDelta.dx;
-      final rawDy = e.scrollDelta.dy;
+      final delta = e.scrollDelta;
+      if (_sendWheelNotchParts(delta)) return;
+      final rawDx = delta.dx;
+      final rawDy = delta.dy;
       final dominantDelta = rawDx.abs() > rawDy.abs() ? rawDx.abs() : rawDy.abs();
       final isSmooth = dominantDelta < 1;
       final nowUs = DateTime.now().microsecondsSinceEpoch;
@@ -2019,6 +2030,34 @@ class InputModel {
           sessionId: sessionId,
           msg: '{"type": "wheel", "x": "$dx", "y": "$dy"}');
     }
+  }
+
+  bool _sendWheelNotchParts(Offset delta) {
+    final notch = _wheelNotchDelta();
+    if (notch == null) return false;
+    final steps = _wheelNotchParts.add(delta, notch);
+    if (steps == null) return false;
+    // Android peers apply one swipe per message, regardless of its magnitude.
+    for (var i = 0; i < steps.x.abs() + steps.y.abs(); i++) {
+      bind.sessionSendMouse(
+          sessionId: sessionId,
+          msg:
+              '{"type": "wheel", "x": "${-steps.x.sign}", "y": "${-steps.y.sign}"}');
+    }
+    return true;
+  }
+
+  double? _wheelNotchDelta() {
+    // Only GTK on X uses a fixed 53 logical pixels per notch.
+    if (isLinux) return _linuxGdkX11 ? 53 : null;
+    if (isWindows) {
+      final lines = _windowsWheelScrollLines;
+      final ratio =
+          ui.PlatformDispatcher.instance.implicitView?.devicePixelRatio;
+      if (lines < 1 || lines > 100 || ratio == null || ratio <= 0) return null;
+      return (lines * 100 / 3).truncate() / ratio;
+    }
+    return null;
   }
 
   void refreshMousePos() => handleMouse({

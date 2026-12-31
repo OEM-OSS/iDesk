@@ -19,6 +19,17 @@ int getWindowsTargetBuildNumber_() {
   return buildNumber;
 }
 
+int getWheelScrollLines_() {
+  const spiGetWheelScrollLines = 0x0068;
+  final lines = calloc<Uint32>()..value = 3;
+  try {
+    win32.SystemParametersInfo(spiGetWheelScrollLines, 0, lines.cast<Void>(), 0);
+    return lines.value;
+  } finally {
+    calloc.free(lines);
+  }
+}
+
 /// Get Windows OS version pointer
 ///
 /// [Note]

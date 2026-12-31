@@ -3049,6 +3049,10 @@ int getWindowsTargetBuildNumber() {
   return getWindowsTargetBuildNumber_();
 }
 
+int getWindowsWheelScrollLines() => getWheelScrollLines_();
+
+bool isLinuxGdkX11() => isGdkX11Display_();
+
 /// Indicating we need to use compatible ui mode.
 ///
 /// [Conditions]
