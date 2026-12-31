@@ -1040,9 +1040,12 @@ impl TransferJob {
     }
 
     pub fn note_unreadable_download(&mut self, number: i32) -> Option<&str> {
+        let active = self.pending_download_number();
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        let active = active.or_else(|| self.pending_document_number());
         if !self.is_remote || self.r#type != JobType::Generic || number < 0
             || self.download_error_number(number, false) != number
-            || self.pending_download_number() == Some(number)
+            || active == Some(number)
             || (self.enable_overwrite_detection && self.download_error_number(number, true) == number)
         {
             return None;

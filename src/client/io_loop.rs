@@ -127,7 +127,8 @@ impl SkippedFiles {
 
     fn summary(self) -> String {
         let names: Vec<_> = self.details.iter().map(|(name, _)| name.as_str()).collect();
-        let mut text = format!("Failed to read {} files: {}", self.count, names.join(", "));
+        let noun = if self.count == 1 { "file" } else { "files" };
+        let mut text = format!("Failed to read {} {noun}: {}", self.count, names.join(", "));
         if self.count > self.details.len() {
             text.push_str(", ...");
         }
@@ -3654,6 +3655,10 @@ mod tests {
 #[cfg(test)]
 #[test]
 fn skipped_summary_survives_stale_done_and_drains_for_notify_and_receive() {
+    let mut single = SkippedFiles::default();
+    single.note(0, "file-0", "locked");
+    assert!(single.summary().starts_with("Failed to read 1 file: file-0"));
+
     for done in [fs::TransferDone::Notify, fs::TransferDone::Receive(fs::TransferJob::default())] {
         let mut jobs = HashMap::<i32, SkippedFiles>::new();
         for number in 0..12 {

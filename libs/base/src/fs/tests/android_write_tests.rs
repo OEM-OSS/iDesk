@@ -16,7 +16,20 @@ fn digest(number: i32, size: u64) -> FileTransferDigest {
     FileTransferDigest { id: 1, file_num: number, file_size: size, ..Default::default() }
 }
 
+async fn active_document_cannot_be_skipped_without_overwrite_detection(path: &str) {
+    let mut job = document_receiver(&format!("{path}/verified/skip"), true);
+    job.enable_overwrite_detection = false;
+    confirm_overwrite(&mut job, 0).await;
+    job.write(block(0, b"abcd")).await.unwrap();
+    assert_eq!(job.pending_download_number(), None);
+    assert_eq!(job.pending_document_number(), Some(0));
+    assert_eq!(job.note_unreadable_download(0), None);
+    assert_eq!(job.note_unreadable_download(1), Some("new.txt"));
+    job.cancel_document().await.unwrap();
+}
+
 pub(super) async fn upload_offers_are_single_use_and_file_specific(path: &str, output: &Path) {
+    active_document_cannot_be_skipped_without_overwrite_detection(path).await;
     for download in [false, true] {
         for announced in [false, true] {
             std::fs::write(output, b"original").unwrap();
