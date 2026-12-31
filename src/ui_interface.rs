@@ -171,6 +171,10 @@ pub fn refresh_options() {
 pub fn get_option<T: AsRef<str>>(key: T) -> String {
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     {
+        // IPC updates Config directly in the standalone service.
+        if crate::is_server() {
+            return Config::get_option(key.as_ref());
+        }
         let map = OPTIONS.lock().unwrap();
         if let Some(v) = map.get(key.as_ref()) {
             v.to_owned()
@@ -1204,16 +1208,22 @@ pub fn video_save_directory(root: bool) -> String {
 // Read the two endpoints from one settings snapshot. A CLI or service
 // update may arrive between any two individual option reads.
 pub(crate) fn account_destination() -> (String, String) {
+    let endpoints = |options: &HashMap<String, String>| {
+        let api = options.get(OPTION_API_SERVER).cloned().unwrap_or_default();
+        let custom = options
+            .get(OPTION_CUSTOM_RENDEZVOUS_SERVER)
+            .cloned()
+            .unwrap_or_default();
+        (api, custom)
+    };
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
-    let options = OPTIONS.lock().unwrap();
+    let (api, custom) = if crate::is_server() {
+        endpoints(&Config::get_options())
+    } else {
+        endpoints(&OPTIONS.lock().unwrap())
+    };
     #[cfg(any(target_os = "android", target_os = "ios"))]
-    let options = Config::get_options();
-    let api = options.get(OPTION_API_SERVER).cloned().unwrap_or_default();
-    let custom = options
-        .get(OPTION_CUSTOM_RENDEZVOUS_SERVER)
-        .cloned()
-        .unwrap_or_default();
-    drop(options);
+    let (api, custom) = endpoints(&Config::get_options());
     resolve_account_destination(api, custom)
 }
 
