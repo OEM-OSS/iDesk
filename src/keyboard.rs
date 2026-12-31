@@ -960,23 +960,30 @@ fn is_numpad_key(event: &Event) -> bool {
     matches!(event.event_type, EventType::KeyPress(key) | EventType::KeyRelease(key) if is_numpad_rdev_key(&key))
 }
 
-// Check is letter key for lock modes.
-// Only letter keys need to check and send Lock key state.
+// A Mac keeps Caps Lock down until an event omits it. In map mode the
+// lock key itself is replayed raw, so it must not carry its own modifier.
 #[inline]
-fn is_letter_key_4_lock_modes(event: &Event) -> bool {
-    matches!(event.event_type, EventType::KeyPress(key) | EventType::KeyRelease(key) if (is_letter_rdev_key(&key) || is_letter_rdev_key_ex(&key)))
+fn carries_caps_lock(event: &EventType, mode: KeyboardMode, peer: &str) -> bool {
+    match event {
+        EventType::KeyPress(key) | EventType::KeyRelease(key) => {
+            is_letter_rdev_key(key)
+                || is_letter_rdev_key_ex(key)
+                || (mode == KeyboardMode::Map && peer == OS_LOWER_MACOS && *key != Key::CapsLock)
+        }
+        _ => false,
+    }
 }
 
 fn parse_add_lock_modes_modifiers(
     key_event: &mut KeyEvent,
     lock_modes: i32,
     is_numpad_key: bool,
-    is_letter_key: bool,
+    send_caps: bool,
 ) {
     const CAPS_LOCK: i32 = 1;
     const NUM_LOCK: i32 = 2;
     // const SCROLL_LOCK: i32 = 3;
-    if is_letter_key && (lock_modes & (1 << CAPS_LOCK) != 0) {
+    if send_caps && (lock_modes & (1 << CAPS_LOCK) != 0) {
         key_event.modifiers.push(ControlKey::CapsLock.into());
     }
     if is_numpad_key && lock_modes & (1 << NUM_LOCK) != 0 {
@@ -988,8 +995,8 @@ fn parse_add_lock_modes_modifiers(
 }
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-fn add_lock_modes_modifiers(key_event: &mut KeyEvent, is_numpad_key: bool, is_letter_key: bool) {
-    if is_letter_key && get_key_state(enigo::Key::CapsLock) {
+fn add_lock_modes_modifiers(key_event: &mut KeyEvent, is_numpad_key: bool, send_caps: bool) {
+    if send_caps && get_key_state(enigo::Key::CapsLock) {
         key_event.modifiers.push(ControlKey::CapsLock.into());
     }
     if is_numpad_key && get_key_state(enigo::Key::NumLock) {
@@ -1076,13 +1083,13 @@ pub fn event_to_key_events(
 
     let is_numpad_key = is_numpad_key(&event);
     if keyboard_mode != KeyboardMode::Translate || is_numpad_key {
-        let is_letter_key = is_letter_key_4_lock_modes(&event);
+        let send_caps = carries_caps_lock(&event.event_type, keyboard_mode, &peer);
         for key_event in &mut key_events {
             if let Some(lock_modes) = _lock_modes {
-                parse_add_lock_modes_modifiers(key_event, lock_modes, is_numpad_key, is_letter_key);
+                parse_add_lock_modes_modifiers(key_event, lock_modes, is_numpad_key, send_caps);
             } else {
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
-                add_lock_modes_modifiers(key_event, is_numpad_key, is_letter_key);
+                add_lock_modes_modifiers(key_event, is_numpad_key, send_caps);
             }
         }
     }
@@ -1786,6 +1793,31 @@ impl UnicodePacket {
 #[cfg(test)]
 mod tests {
     use super::UnicodePacket;
+
+    #[test]
+    fn mapped_mac_keys_keep_caps_lock_except_the_lock_key_itself() {
+        use super::{carries_caps_lock, parse_add_lock_modes_modifiers};
+        use base::message_proto::{ControlKey, KeyEvent, KeyboardMode};
+        use rdev::{EventType::*, Key};
+
+        let sends_caps = |peer, mode, event, locks| {
+            let mut message = KeyEvent::new();
+            let send = carries_caps_lock(&event, mode, peer);
+            parse_add_lock_modes_modifiers(&mut message, locks, false, send);
+            message.modifiers.contains(&ControlKey::CapsLock.into())
+        };
+        let map = KeyboardMode::Map;
+        let on = 1 << 1;
+        for event in [KeyPress(Key::Num1), KeyRelease(Key::Num1)] {
+            assert!(sends_caps("macos", map, event, on));
+        }
+        assert!(!sends_caps("macos", map, KeyPress(Key::Num1), 0));
+        assert!(!sends_caps("macos", map, KeyPress(Key::CapsLock), on));
+        assert!(!sends_caps("macos", map, KeyRelease(Key::CapsLock), on));
+        assert!(!sends_caps("windows", map, KeyPress(Key::Num1), on));
+        assert!(sends_caps("windows", map, KeyPress(Key::KeyA), on));
+        assert!(!sends_caps("macos", KeyboardMode::Legacy, KeyPress(Key::Num1), on));
+    }
 
     #[test]
     fn unicode_packets_preserve_bmp_and_surrogate_pairs() {
