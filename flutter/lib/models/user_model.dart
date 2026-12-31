@@ -279,13 +279,13 @@ class UserModel {
     final Map<String, dynamic> body;
     try {
       body = jsonDecode(decode_http_response(resp));
-    } catch (e) {
-      debugPrint("login: jsonDecode resp body failed: ${e.toString()}");
+    } catch (_) {
+      debugPrint("Invalid login response");
       if (resp.statusCode != 200) {
         BotToast.showText(
             contentColor: Colors.red, text: 'HTTP ${resp.statusCode}');
       }
-      rethrow;
+      throw RequestException(resp.statusCode, 'Invalid login response');
     }
     if (resp.statusCode != 200) {
       throw RequestException(resp.statusCode, body['error'] ?? '');
@@ -306,7 +306,14 @@ class UserModel {
         await bind.mainSetLocalOption(key: 'user_info', value: user);
       } else {
         await bind.mainSetLocalOption(
-            key: 'account-session', value: jsonEncode([scope, token, user, context]));
+            key: 'account-session',
+            value: jsonEncode([
+              scope, token, user, context,
+              if (body['device_ticket'] is String) ...[
+                body['device_ticket'],
+                body['device_ticket_exp'] is int ? body['device_ticket_exp'] : null,
+              ],
+            ]));
         if (scope != accountScope || revision != _loginRevision ||
             bind.mainGetLocalOption(key: 'access_token') != token) {
           throw RequestException(0, 'Invalid server configuration');

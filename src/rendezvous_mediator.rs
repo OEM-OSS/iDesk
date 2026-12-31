@@ -9,8 +9,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-use uuid::Uuid;
-
 use hbb_common::{
     allow_err,
     anyhow::{self, bail},
@@ -345,6 +343,7 @@ pub struct RendezvousMediator {
     host: String,
     host_prefix: String,
     keep_alive: i32,
+    registration: Option<crate::tickets::Attempt>,
 }
 
 impl RendezvousMediator {
@@ -484,6 +483,7 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            registration: None,
         };
 
         let mut timer = crate::idesk_interval(interval(crate::TIMER_OUT));
@@ -543,7 +543,7 @@ impl RendezvousMediator {
                             if let Ok(msg) = Message::parse_from_bytes(&bytes) {
                                 rz.handle_resp(msg.union, Sink::Framed(&mut socket, &addr), &server, &mut update_latency).await?;
                             } else {
-                                log::debug!("Non-protobuf message bytes received: {:?}", bytes);
+                                log::debug!("Invalid rendezvous message ({} bytes)", bytes.len());
                             }
                         },
                         Some(Err(e)) => bail!("Failed to receive next: {}", e),  // maybe socks5 tcp disconnected
@@ -625,12 +625,19 @@ impl RendezvousMediator {
                 }
             }
             Some(rendezvous_message::Union::RegisterPkResponse(rpr)) => {
+                if !self.reported_relays.is_current() {
+                    return Ok(());
+                }
+                let registration = self.registration.take();
                 if !registration_ready(&rpr) {
                     Config::set_host_key_confirmed(&self.host_prefix, false);
                     update_latency(false);
                 }
                 match rpr.result.enum_value() {
                     Ok(register_pk_response::Result::OK) => {
+                        if let Some(attempt) = registration {
+                            attempt.finish(true);
+                        }
                         Config::set_key_confirmed(true);
                         Config::set_host_key_confirmed(&self.host_prefix, true);
                         *SOLVING_PK_MISMATCH.lock().await = "".to_owned();
@@ -643,16 +650,14 @@ impl RendezvousMediator {
                         self.handle_uuid_mismatch(sink).await?;
                     }
                     Ok(register_pk_response::Result::NOT_DEPLOYED) => {
-                        if !NEEDS_DEPLOY.load(Ordering::SeqCst) {
-                            log::warn!("Server requires deployment. Run `idesk --deploy --token <api_token>` on this device.");
-                        }
-                        NEEDS_DEPLOY.store(true, Ordering::SeqCst);
-                        // Clear key_confirmed so the UI reflects the truth: this device is
-                        // not currently registered. Covers the case where an online device
-                        // was deleted by an admin while running.
                         Config::set_key_confirmed(false);
-                        #[cfg(target_os = "android")]
-                        notify_android_needs_deploy();
+                        if !registration.is_some_and(|attempt| attempt.finish(false)) {
+                            if !NEEDS_DEPLOY.swap(true, Ordering::SeqCst) {
+                                log::warn!("Device registration refused. Check approval and registration settings.");
+                            }
+                            #[cfg(target_os = "android")]
+                            notify_android_needs_deploy();
+                        }
                     }
                     result => {
                         log::warn!("Registration rejected by {}: {:?}", self.host, result);
@@ -729,6 +734,7 @@ impl RendezvousMediator {
             host: host.clone(),
             host_prefix: Self::get_host_prefix(&host),
             keep_alive: crate::DEFAULT_KEEP_ALIVE,
+            registration: None,
         };
         let mut timer = crate::idesk_interval(interval(crate::TIMER_OUT));
         let mut last_register_sent: Option<Instant> = None;
@@ -848,6 +854,7 @@ impl RendezvousMediator {
             rr.socket_addr.into(),
             rr.relay_server,
             rr.uuid,
+            rr.relay_ticket,
             server,
             rr.secure,
             false,
@@ -863,6 +870,7 @@ impl RendezvousMediator {
         socket_addr: Vec<u8>,
         relay_server: String,
         uuid: String,
+        relay_ticket: String,
         server: ServerPtr,
         secure: bool,
         initiate: bool,
@@ -923,6 +931,7 @@ impl RendezvousMediator {
             server,
             relay_server,
             uuid,
+            relay_ticket,
             peer_addr,
             secure,
             is_ipv4(&self.addr),
@@ -978,11 +987,12 @@ impl RendezvousMediator {
                 return Ok(());
             }
         }
-        let uuid = Uuid::new_v4().to_string();
+        let (uuid, relay_ticket) = crate::tickets::relay_pair(fla.relay_ticket);
         self.create_relay(
             fla.socket_addr.into(),
             relay_server,
             uuid,
+            relay_ticket,
             server,
             true,
             true,
@@ -1305,12 +1315,13 @@ impl RendezvousMediator {
         // connection this branch has already called relay-only. Do not gate the answerer on
         // nat_type to make the two agree.
         if relay_v4 {
-            let uuid = Uuid::new_v4().to_string();
+            let (uuid, relay_ticket) = crate::tickets::relay_pair(ph.relay_ticket);
             return self
                 .create_relay(
                     ph.socket_addr.into(),
                     relay_server,
                     uuid,
+                    relay_ticket,
                     server,
                     true,
                     true,
@@ -1451,8 +1462,18 @@ impl RendezvousMediator {
         let pk = Config::get_key_pair().1;
         let uuid = hbb_common::get_uuid();
         let id = Config::get_id();
+        let device = crate::tickets::Device::new(
+            self.reported_relays.scope.clone(), self.reported_relays.epoch, &id, &uuid,
+        );
+        let device_ticket = device.for_host(&self.host);
+        if !self.reported_relays.is_current() {
+            return Ok(());
+        }
+        self.registration = device_ticket.as_ref()
+            .map(|sent| crate::tickets::Attempt::new(device, sent));
         msg_out.set_register_pk(RegisterPk {
             id,
+            device_ticket: device_ticket.unwrap_or_default(),
             uuid: uuid.into(),
             pk: pk.into(),
             no_register_device: Config::no_register_device(),
@@ -2029,6 +2050,7 @@ mod tests {
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,
+            registration: None,
         };
         let msg_punch = PunchHoleSent {
             webrtc_sdp_answer: "answer".to_owned(),
@@ -2096,6 +2118,7 @@ mod tests {
             host: host.to_string(),
             host_prefix: String::new(),
             keep_alive: 0,
+            registration: None,
         };
         let now = Instant::now();
         mediator.reported_relays.remember("reported-relay.example", now);

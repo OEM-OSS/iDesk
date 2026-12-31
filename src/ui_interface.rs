@@ -255,37 +255,47 @@ pub fn get_builtin_option(key: &str) -> String {
     crate::get_builtin_option(key)
 }
 
+// Legacy logins and profile updates have three fields. Flutter also binds the
+// peer context. Optional device credentials are consumed here, never in user_info.
+#[derive(serde::Deserialize)]
+struct AccountUpdate(
+    String,
+    String,
+    String,
+    #[serde(default)] Option<String>,
+    #[serde(default)] Option<String>,
+    #[serde(default)] Option<u64>,
+);
+
 #[inline]
 pub fn set_local_option(key: String, value: String) {
     match key.as_str() {
         "account-session" | "account-profile" => {
             let before = Config::peer_epoch();
-            let payload = match serde_json::from_str::<(String, String, String, String)>(&value) {
-                Ok((scope, token, user, context)) => {
-                    if checked_peer_scope(&context).is_none() {
-                        return;
-                    }
-                    Some((scope, token, user))
+            let Ok(AccountUpdate(scope, token, user, context, ticket, expiry)) =
+                serde_json::from_str(&value) else { return };
+            let scope = match context {
+                Some(context) if checked_peer_scope(&context).is_some() => scope,
+                Some(_) => return,
+                None if key == "account-profile" => scope,
+                None => {
+                    let Some(issuer) = legacy_login_issuer(&scope, Config::server_epoch(), before)
+                        else { return };
+                    issuer
                 }
-                // The legacy desktop login and a token-bound profile refresh use three fields.
-                Err(_) => serde_json::from_str::<(String, String, String)>(&value)
-                    .ok()
-                    .and_then(|(scope, token, user)| {
-                        if key == "account-profile" {
-                            return Some((scope, token, user));
-                        }
-                        let issuer = legacy_login_issuer(&scope, Config::server_epoch(), before)?;
-                        Some((issuer, token, user))
-                    }),
             };
-            if let Some((scope, token, user)) = payload {
-                if scope == account_scope() {
-                    if key == "account-profile" {
-                        LocalConfig::update_account_user(&scope, &token, user);
-                    } else {
-                        #[cfg(feature = "flutter")]
-                        crate::hbbs_http::account::OidcSession::auth_cancel();
-                        LocalConfig::save_account_at(scope, token, user, before);
+            if scope == account_scope() {
+                if key == "account-profile" {
+                    LocalConfig::update_account_user(&scope, &token, user);
+                } else {
+                    let device = ticket.as_ref().and_then(|_| login_device(before));
+                    #[cfg(feature = "flutter")]
+                    crate::hbbs_http::account::OidcSession::auth_cancel();
+                    LocalConfig::save_account_at(scope.clone(), token.clone(), user, before);
+                    if let (Some(device), Some(ticket)) = (device, ticket) {
+                        if !token.is_empty() && LocalConfig::account_option(&scope, "access_token") == token {
+                            device.save(&ticket, expiry);
+                        }
                     }
                 }
             }
@@ -1267,6 +1277,12 @@ fn legacy_login_issuer(scope: &str, server: u64, peer: u64) -> Option<String> {
     (started == server && original == peer && !issuer.is_empty()).then_some(issuer)
 }
 
+pub(crate) fn login_device(before: u64) -> Option<crate::tickets::Device> {
+    peer_snapshot()?;
+    let device = crate::tickets::Device::current();
+    (before == Config::peer_epoch()).then_some(device)
+}
+
 pub(crate) fn account_scope() -> String {
     let (api, id) = account_destination();
     scope_for(&api, &id)
@@ -2038,6 +2054,23 @@ pub fn is_remote_modify_enabled_by_control_permissions() -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::validate_windows_service_video_save_directory;
+
+    #[test]
+    fn login_bridge_keeps_old_payloads_and_separates_tickets_from_profiles() {
+        for payload in [r#"["s","t","u"]"#, r#"["s","t","u","ctx"]"#] {
+            let update: super::AccountUpdate = serde_json::from_str(payload).unwrap();
+            assert!(update.4.is_none() && update.5.is_none());
+        }
+        for payload in [
+            r#"["s","t","u",null,"credential",123]"#,
+            r#"["s","t","u","ctx","credential",123]"#,
+        ] {
+            let update: super::AccountUpdate = serde_json::from_str(payload).unwrap();
+            assert_eq!(update.2, "u");
+            assert!(update.4.is_some());
+            assert_eq!(update.5, Some(123));
+        }
+    }
 
     #[test]
     fn legacy_login_binds_its_original_epoch_even_after_switching_back() {

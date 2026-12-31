@@ -15,6 +15,7 @@ mod server;
 pub use self::server::*;
 mod client;
 mod relay_routing;
+mod tickets;
 mod lan;
 #[cfg(not(any(target_os = "ios")))]
 mod rendezvous_mediator;

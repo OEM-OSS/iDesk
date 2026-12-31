@@ -1183,6 +1183,7 @@ impl Client {
                         let fut = Self::create_relay(
                             &peer,
                             rr.uuid,
+                            rr.relay_ticket,
                             rr.relay_server,
                             &key,
                             conn_type,
@@ -1358,7 +1359,7 @@ impl Client {
                         }
                     }
                     _ => {
-                        log::error!("Unexpected protobuf msg received: {:?}", msg_in);
+                        log::error!("Unexpected rendezvous response");
                     }
                 }
             }
@@ -1945,7 +1946,7 @@ impl Client {
                     }
                     drop(socket);
                     let stream = Self::create_relay(
-                        peer, uuid, address.clone(), key, conn_type, ipv4, smart,
+                        peer, uuid, reply.relay_ticket, address.clone(), key, conn_type, ipv4, smart,
                     ).await;
                     (stream, smart)
                 };
@@ -1974,6 +1975,7 @@ impl Client {
     async fn create_relay(
         peer: &str,
         uuid: String,
+        relay_ticket: String,
         relay_server: String,
         key: &str,
         conn_type: ConnType,
@@ -1995,6 +1997,7 @@ impl Client {
             licence_key: key.to_owned(),
             id: peer.to_owned(),
             uuid,
+            relay_ticket,
             conn_type: conn_type.into(),
             ..Default::default()
         });
@@ -5909,8 +5912,13 @@ pub mod peer_online {
             }
         };
         let mut msg_out = RendezvousMessage::new();
+        let id = Config::get_id();
+        let device = crate::tickets::Device::new(
+            Config::server_scope(), Config::server_epoch(), &id, &hbb_common::get_uuid(),
+        );
         msg_out.set_online_request(OnlineRequest {
-            id: Config::get_id(),
+            id,
+            device_ticket: device.for_host(&server).unwrap_or_default(),
             peers: ids.to_vec(),
             ..Default::default()
         });

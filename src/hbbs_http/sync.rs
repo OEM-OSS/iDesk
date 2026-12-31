@@ -304,13 +304,18 @@ async fn start_hbbs_sync_async() {
                         }
                     }
                 }
-                if conns.is_empty() && !idle_heartbeat_due(&url, last_sent.as_ref()) {
+                let uuid = hbb_common::get_uuid();
+                let device = crate::tickets::Device::new(target.scope.clone(), target.epoch, id, &uuid);
+                if !crate::tickets::take_retry(&device)
+                    && conns.is_empty() && !idle_heartbeat_due(&url, last_sent.as_ref())
+                {
                     continue;
                 }
                 last_sent = Some((url.clone(), Instant::now()));
                 let mut v = Value::default();
                 v["id"] = json!(id);
-                v["uuid"] = json!(crate::encode64(hbb_common::get_uuid()));
+                v["uuid"] = json!(crate::encode64(uuid));
+                v["dt_exp"] = json!(device.expiry());
                 v["ver"] = json!(hbb_common::get_version_number(crate::VERSION));
                 if !conns.is_empty() {
                     v["conns"] = json!(conns);
@@ -328,6 +333,9 @@ async fn start_hbbs_sync_async() {
                 }
                 if let Ok(s) = response {
                     if let Ok(mut rsp) = serde_json::from_str::<HashMap::<&str, Value>>(&s) {
+                        if let Some(ticket) = rsp.get("device_ticket").and_then(Value::as_str) {
+                            device.save(ticket, rsp.get("device_ticket_exp").and_then(Value::as_u64));
+                        }
                         if rsp.remove("sysinfo").is_some() {
                             info_uploaded.uploaded = false;
                             config::Status::set("sysinfo_hash", "".to_owned());

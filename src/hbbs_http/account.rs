@@ -109,8 +109,12 @@ pub struct UserPayload {
     pub third_auth_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct AuthBody {
+    #[serde(default, skip_serializing)]
+    device_ticket: Option<String>,
+    #[serde(default, skip_serializing)]
+    device_ticket_exp: Option<u64>,
     pub access_token: String,
     pub r#type: String,
     #[serde(default)]
@@ -324,7 +328,7 @@ impl OidcSession {
                 return;
             }
             match query_result {
-                Ok(HbbHttpResponse::<_>::Data(auth_body)) => {
+                Ok(HbbHttpResponse::<_>::Data(mut auth_body)) => {
                     let mut session = OIDC_SESSION.write().unwrap();
                     if !session.is_current_auth_attempt(auth_attempt) {
                         return;
@@ -338,6 +342,8 @@ impl OidcSession {
                         session.set_state(WAITING_ACCOUNT_AUTH, "Server changed".to_owned());
                         return;
                     }
+                    let device = auth_body.device_ticket.as_ref()
+                        .and_then(|_| crate::ui_interface::login_device(before));
                     if auth_body.r#type == "access_token" && remember_me {
                         LocalConfig::save_account_at(
                             scope.clone(),
@@ -359,6 +365,11 @@ impl OidcSession {
                     }
                     if !session.is_current_auth_attempt(auth_attempt) {
                         return;
+                    }
+                    if let (Some(device), Some(ticket)) = (device, auth_body.device_ticket.take()) {
+                        if auth_body.r#type == "access_token" && !auth_body.access_token.is_empty() {
+                            device.save(&ticket, auth_body.device_ticket_exp.take());
+                        }
                     }
                     session.set_state(LOGIN_ACCOUNT_AUTH, "".to_owned());
                     session.auth_body = Some(auth_body);
@@ -467,6 +478,21 @@ impl OidcSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oidc_credentials_are_consumed_only_by_native_storage() {
+        let mut body = serde_json::json!({
+            "type":"access_token","access_token":"test","user":{"name":"user","info":{}}
+        });
+        assert!(serde_json::from_value::<AuthBody>(body.clone()).unwrap().device_ticket.is_none());
+        body["device_ticket"] = serde_json::json!("credential");
+        body["device_ticket_exp"] = serde_json::json!(123);
+        let response = serde_json::from_value::<AuthBody>(body).unwrap();
+        assert!(response.device_ticket.is_some());
+        let published = serde_json::to_value(response).unwrap();
+        assert!(published.get("device_ticket").is_none());
+        assert!(published.get("device_ticket_exp").is_none());
+    }
 
     #[test]
     fn oidc_never_publishes_a_stale_server_attempt() {

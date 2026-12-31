@@ -371,6 +371,7 @@ pub async fn create_relay_connection(
     server: ServerPtr,
     relay_server: String,
     uuid: String,
+    relay_ticket: String,
     peer_addr: SocketAddr,
     secure: bool,
     ipv4: bool,
@@ -380,6 +381,7 @@ pub async fn create_relay_connection(
         server,
         relay_server,
         uuid.clone(),
+        relay_ticket,
         peer_addr,
         secure,
         ipv4,
@@ -400,6 +402,7 @@ async fn create_relay_connection_(
     server: ServerPtr,
     relay_server: String,
     uuid: String,
+    relay_ticket: String,
     peer_addr: SocketAddr,
     secure: bool,
     ipv4: bool,
@@ -418,6 +421,7 @@ async fn create_relay_connection_(
     msg_out.set_request_relay(RequestRelay {
         licence_key,
         uuid,
+        relay_ticket,
         ..Default::default()
     });
     stream.send(&msg_out).await?;

@@ -438,7 +438,7 @@ function httpRequest(url, type, params, _onSuccess, _onError, headers="") {
                 var data = JSON.parse(status || "{}");
                 _onSuccess(data);
             } catch (e) {
-                _onError(status, 0);
+                _onError(url.indexOf("/api/login") >= 0 ? "Invalid login response" : status, 0);
             }
         }
     }

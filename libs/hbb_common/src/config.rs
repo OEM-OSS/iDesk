@@ -907,7 +907,17 @@ impl Config {
         LOCAL_CONFIG.read().unwrap().profile_for(&server)
     }
 
+    // A discovered retry host is not necessarily the configured credential issuer.
+    pub fn server_scope_at(host: &str) -> Option<String> {
+        let (configured, scope) = Self::server_identity_for(&Self::get_options());
+        configured.eq_ignore_ascii_case(host).then_some(scope)
+    }
+
     fn server_scope_for(options: &HashMap<String, String>) -> String {
+        Self::server_identity_for(options).1
+    }
+
+    fn server_identity_for(options: &HashMap<String, String>) -> (String, String) {
         use sha2::{Digest, Sha256};
         let configured = |k: &str| options.get(k).filter(|v| !v.is_empty()).map(String::as_str);
         let exe = EXE_RENDEZVOUS_SERVER.read().unwrap();
@@ -938,7 +948,7 @@ impl Config {
         }
         let host = crate::socket_client::check_port(host, RENDEZVOUS_PORT).to_ascii_lowercase();
         let identity = serde_json::json!([host, api.trim_end_matches('/'), key]);
-        format!("{:x}", Sha256::digest(identity.to_string().as_bytes()))
+        (host, format!("{:x}", Sha256::digest(identity.to_string().as_bytes())))
     }
 
     fn load_<T: serde::Serialize + serde::de::DeserializeOwned + Default + std::fmt::Debug>(
