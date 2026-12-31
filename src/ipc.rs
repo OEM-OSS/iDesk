@@ -245,6 +245,8 @@ pub enum FS {
         include_hidden: bool,
         conn_id: i32,
         overwrite_detection: bool,
+        #[serde(default)]
+        pipelined: bool,
     },
     CancelRead {
         id: i32,
@@ -488,6 +490,13 @@ pub enum Data {
         #[serde(skip)]
         data: bytes::Bytes,
         compressed: bool,
+        conn_id: i32,
+        /// Echo the capability so a new service never sends an unknown ACK to an old CM.
+        #[serde(default)]
+        pipelined: bool,
+    },
+    FileBlockConsumed {
+        id: i32,
         conn_id: i32,
     },
     /// File read completed successfully

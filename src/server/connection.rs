@@ -1097,9 +1097,13 @@ impl Connection<'_> {
                                 conn.handle_read_job_init_result(id, file_num, include_hidden, result).await;
                             }
                         }
-                        ipc::Data::FileBlockFromCM { id, file_num, data, compressed, conn_id } => {
+                        ipc::Data::FileBlockFromCM { id, file_num, data, compressed, conn_id, pipelined } => {
                             if conn_id == conn.inner.id() {
                                 conn.handle_file_block_from_cm(id, file_num, data, compressed).await;
+                                // Discarding an already cancelled block also releases its slot.
+                                if pipelined {
+                                    conn.send_to_cm(ipc::Data::FileBlockConsumed { id, conn_id });
+                                }
                             }
                         }
                         ipc::Data::FileReadDone { id, file_num, conn_id } => {
@@ -3955,6 +3959,7 @@ impl Connection<'_> {
                                                 include_hidden: s.include_hidden,
                                                 conn_id: self.inner.id(),
                                                 overwrite_detection: od,
+                                                pipelined: true,
                                             });
                                         } else {
                                             // Handle file reading in Connection on non-Windows
@@ -5834,7 +5839,7 @@ impl Connection<'_> {
         let mut block = FileTransferBlock::new();
         block.id = id;
         block.file_num = file_num;
-        block.data = data.to_vec().into();
+        block.data = data;
         block.compressed = compressed;
 
         let mut msg = Message::new();
@@ -6933,7 +6938,7 @@ async fn start_ipc(
                             // Note: Empty data (for empty files) is correctly handled. BytesCodec with
                             // raw=false adds a length prefix, so next_raw() returns empty BytesMut for
                             // zero-length frames. This mirrors the WriteBlock pattern below.
-                            ipc::Data::FileBlockFromCM { id, file_num, data: _, compressed, conn_id } => {
+                            ipc::Data::FileBlockFromCM { id, file_num, data: _, compressed, conn_id, pipelined } => {
                                 let raw_data = stream.next_raw().await?;
                                 tx_from_cm.send(ipc::Data::FileBlockFromCM {
                                     id,
@@ -6941,6 +6946,7 @@ async fn start_ipc(
                                     data: raw_data.into(),
                                     compressed,
                                     conn_id,
+                                    pipelined,
                                 })?;
                             }
                             _ => {
