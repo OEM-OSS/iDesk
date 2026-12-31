@@ -105,6 +105,50 @@ fn has_active_upload(reads: &[fs::TransferJob]) -> bool {
     reads.iter().any(|job| !job.is_last_job && !job.awaiting_upload_done())
 }
 
+#[derive(Default)]
+struct SkippedFiles {
+    count: usize,
+    last: Option<i32>,
+    details: Vec<(String, String)>,
+}
+
+impl SkippedFiles {
+    fn note(&mut self, number: i32, name: &str, error: &str) {
+        if self.last.is_some_and(|last| last >= number) {
+            return;
+        }
+        self.last = Some(number);
+        self.count += 1;
+        if self.details.len() < 10 {
+            let line = |text: &str| text.chars().filter(|c| !c.is_control()).take(200).collect();
+            self.details.push((line(name), line(error)));
+        }
+    }
+
+    fn summary(self) -> String {
+        let names: Vec<_> = self.details.iter().map(|(name, _)| name.as_str()).collect();
+        let mut text = format!("Failed to read {} files: {}", self.count, names.join(", "));
+        if self.count > self.details.len() {
+            text.push_str(", ...");
+        }
+        for (name, error) in self.details {
+            text.push_str(&format!("\n{}: {}", name, error));
+        }
+        text
+    }
+}
+
+fn finish_skipped_files(
+    skipped_files: &mut HashMap<i32, SkippedFiles>,
+    id: i32,
+    done: &fs::TransferDone,
+) -> Option<String> {
+    if matches!(done, fs::TransferDone::Ignore) {
+        return None;
+    }
+    skipped_files.remove(&id).map(SkippedFiles::summary)
+}
+
 async fn confirmed_transfer_message(
     job: &mut fs::TransferJob,
     request: FileTransferSendConfirmRequest,
@@ -127,6 +171,7 @@ pub struct Remote<T: InvokeUiSession> {
     write_jobs: Vec<fs::TransferJob>,
     finishing: fs::FinishQueue<FileResponse>,
     remove_jobs: HashMap<i32, RemoveJob>,
+    skipped_files: HashMap<i32, SkippedFiles>,
     timer: crate::IDeskInterval,
     last_update_jobs_status: (Instant, HashMap<i32, u64>),
     // Set after PeerInfo for this round, not when the transport connects.
@@ -158,6 +203,7 @@ struct ParsedPeerInfo {
     idd_impl: String,
     support_view_camera: bool,
     support_terminal: bool,
+    skip_unreadable: bool,
 }
 
 impl ParsedPeerInfo {
@@ -188,6 +234,7 @@ impl<T: InvokeUiSession> Remote<T> {
                 }
             }),
             remove_jobs: Default::default(),
+            skipped_files: HashMap::new(),
             timer: crate::idesk_interval(time::interval(SEC30)),
             last_update_jobs_status: (Instant::now(), Default::default()),
             is_connected: false,
@@ -409,6 +456,7 @@ impl<T: InvokeUiSession> Remote<T> {
                                 break;
                             }
                             if has_active_upload(&self.read_jobs) {
+                                self.skip_unreadable_upload_files().await;
                                 let mut failures = Vec::new();
                                 let result = fs::handle_read_jobs_with_errors(
                                     &mut self.read_jobs, &mut peer,
@@ -649,6 +697,9 @@ impl<T: InvokeUiSession> Remote<T> {
     }
 
     fn handle_job_status(&mut self, id: i32, file_num: i32, err: Option<String>) {
+        if err.is_some() {
+            self.skipped_files.remove(&id);
+        }
         if let Some(job) = self.remove_jobs.get_mut(&id) {
             if job.no_confirm {
                 let file_num = (file_num + 1) as usize;
@@ -1081,7 +1132,9 @@ impl<T: InvokeUiSession> Remote<T> {
                                 fs::transform_windows_path(&mut files);
                             }
                             let total_size = job.total_size();
-                            self.read_jobs.push(job.track_upload());
+                            let mut job = job.track_upload();
+                            job.skip_unreadable = self.peer_info.skip_unreadable;
+                            self.read_jobs.push(job);
                             self.timer = crate::idesk_interval(time::interval(MILLI1));
                             allow_err!(
                                 peer.send(&fs::new_receive(id, to, file_num, files, total_size))
@@ -1616,6 +1669,7 @@ impl<T: InvokeUiSession> Remote<T> {
     async fn cancel_transfer_job(&mut self, id: i32, peer: &mut Stream) {
         // Signal the worker before any potentially slow network send.
         self.finishing.forget(id);
+        self.skipped_files.remove(&id);
         let mut msg_out = Message::new();
         let mut file_action = FileAction::new();
         file_action.set_cancel(FileTransferCancel {
@@ -1633,6 +1687,15 @@ impl<T: InvokeUiSession> Remote<T> {
         }
         let _ = fs::remove_job(id, &mut self.read_jobs);
         self.remove_jobs.remove(&id);
+    }
+
+    async fn skip_unreadable_upload_files(&mut self) {
+        for job in self.read_jobs.iter_mut().filter(|job| job.skip_unreadable) {
+            for (number, error) in job.skip_unreadable_files().await {
+                let name = &job.files()[number as usize].name;
+                self.skipped_files.entry(job.id()).or_default().note(number, name, &error);
+            }
+        }
     }
 
     pub async fn sync_jobs_status_to_local(&mut self) -> bool {
@@ -1891,6 +1954,8 @@ impl<T: InvokeUiSession> Remote<T> {
             Some(Union::Done(d)) if fs::get_job_immutable(d.id, &self.read_jobs).is_none() => {
                 (d.id, FinishBoundary::Done)
             }
+            // Keep earlier deferred blocks and their verification worker intact.
+            Some(Union::Error(e)) if e.skipped => (e.id, FinishBoundary::Ordered),
             Some(Union::Error(e)) => (e.id, FinishBoundary::Interrupt),
             Some(Union::Dir(d)) => (d.id, FinishBoundary::Ordered),
             _ => return Some(response),
@@ -2421,18 +2486,20 @@ impl<T: InvokeUiSession> Remote<T> {
                             }
                         }
                         Some(file_response::Union::Done(d)) => {
-                            let job = match fs::take_transfer_done(
+                            let done = fs::take_transfer_done(
                                 d.id, d.file_num, &mut self.read_jobs, &mut self.write_jobs,
-                            ) {
+                            );
+                            let skipped = finish_skipped_files(&mut self.skipped_files, d.id, &done);
+                            let job = match done {
                                 fs::TransferDone::Ignore => return true,
                                 fs::TransferDone::Notify => {
-                                    self.handle_job_status(d.id, d.file_num, None);
+                                    self.handle_job_status(d.id, d.file_num, skipped);
                                     return true;
                                 }
                                 fs::TransferDone::Receive(job) => job,
                             };
                             self.finishing.forget(d.id);
-                            let err = job.job_error();
+                            let err = job.job_error().or(skipped);
                             let job_type = job.r#type;
                             let printer_data = match job.get_buf_data().await {
                                 Ok(d) => d,
@@ -2478,7 +2545,15 @@ impl<T: InvokeUiSession> Remote<T> {
                                 }
                             }
                         }
+                        Some(file_response::Union::Error(e)) if e.skipped => {
+                            if let Some(name) = get_job(e.id, &mut self.write_jobs)
+                                .and_then(|job| job.note_unreadable_download(e.file_num))
+                            {
+                                self.skipped_files.entry(e.id).or_default().note(e.file_num, name, &e.error);
+                            }
+                        }
                         Some(file_response::Union::Error(e)) => {
+                            self.skipped_files.remove(&e.id);
                             self.finishing.forget(e.id);
                             #[cfg(target_os = "android")]
                             if let Some(job) = fs::get_job(e.id, &mut self.write_jobs) {
@@ -2845,6 +2920,7 @@ impl<T: InvokeUiSession> Remote<T> {
     fn set_peer_info(&mut self, pi: &PeerInfo) {
         self.last_auto_fps = None;
         self.peer_info.platform = pi.platform.clone();
+        self.peer_info.skip_unreadable = false;
 
         // Check features field for terminal support
         if let Some(features) = pi.features.as_ref() {
@@ -2854,6 +2930,10 @@ impl<T: InvokeUiSession> Remote<T> {
         if let Ok(platform_additions) =
             serde_json::from_str::<HashMap<String, serde_json::Value>>(&pi.platform_additions)
         {
+            self.peer_info.skip_unreadable = platform_additions
+                .get("skip_unreadable")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
             self.peer_info.is_installed = platform_additions
                 .get("is_installed")
                 .map(|v| v.as_bool())
@@ -3455,6 +3535,43 @@ mod tests {
         matches!(hbb_common::timeout(300, far.next()).await, Ok(Some(Ok(_))))
     }
 
+    #[tokio::test]
+    async fn uploads_need_an_explicit_capability_even_for_the_same_version() {
+        let (mut remote, _peer, _far) = remote_and_peer().await;
+        let mut pi = PeerInfo { version: "1.5.7".into(), ..Default::default() };
+        remote.set_peer_info(&pi);
+        assert!(!remote.peer_info.skip_unreadable);
+        pi.platform_additions = r#"{"skip_unreadable":true}"#.into();
+        remote.set_peer_info(&pi);
+        assert!(remote.peer_info.skip_unreadable);
+        for value in [r#"{"skip_unreadable":"true"}"#, "{}", ""] {
+            pi.platform_additions = value.into();
+            remote.set_peer_info(&pi);
+            assert!(!remote.peer_info.skip_unreadable);
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_skip_continues_download_but_plain_skipped_is_terminal() {
+        let (mut remote, mut peer, _far) = remote_and_peer().await;
+        let job = fs::TransferJob::new_write(
+            4, fs::JobType::Generic, "folder".into(),
+            fs::DataSource::FilePath(std::env::temp_dir().join("idesk_ft_summary")),
+            0, false, true, true,
+        ).with_files(vec![FileEntry { name: "a".into(), ..Default::default() }]).unwrap();
+        remote.write_jobs.push(job);
+        for number in [-1, 1, 0, 0] {
+            let msg = fs::new_skip_error(4, "locked".into(), number);
+            assert!(remote.handle_msg_from_peer(Some(msg), &mut peer, false).await);
+        }
+        assert_eq!(remote.write_jobs.len(), 1);
+        assert_eq!(remote.skipped_files[&4].count, 1);
+        let msg = fs::new_error(4, "skipped", 0);
+        assert!(remote.handle_msg_from_peer(Some(msg), &mut peer, false).await);
+        assert!(remote.write_jobs.is_empty());
+        assert!(remote.skipped_files.is_empty());
+    }
+
     fn clipboard() -> Data {
         let mut msg = Message::new();
         msg.set_clipboard(Clipboard {
@@ -3531,6 +3648,26 @@ mod tests {
             let msg = Message::parse_from_bytes(&bytes).unwrap();
             assert_eq!(msg.misc().option().custom_fps, expected);
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn skipped_summary_survives_stale_done_and_drains_for_notify_and_receive() {
+    for done in [fs::TransferDone::Notify, fs::TransferDone::Receive(fs::TransferJob::default())] {
+        let mut jobs = HashMap::<i32, SkippedFiles>::new();
+        for number in 0..12 {
+            jobs.entry(9).or_default().note(number, &format!("file-{number}"), "locked");
+        }
+        assert!(finish_skipped_files(&mut jobs, 9, &fs::TransferDone::Ignore).is_none());
+        assert_eq!(jobs[&9].count, 12);
+        assert_eq!(jobs[&9].details.len(), 10);
+        let summary = finish_skipped_files(&mut jobs, 9, &done).unwrap();
+        assert!(summary.starts_with("Failed to read 12 files: file-0"));
+        assert!(summary.contains("file-9: locked"));
+        assert!(!summary.contains("file-10"));
+        assert!(jobs.is_empty());
+        assert!(finish_skipped_files(&mut jobs, 9, &done).is_none());
     }
 }
 

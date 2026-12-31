@@ -1390,6 +1390,9 @@ class FfiModel with ChangeNotifier {
     }
 
     final connType = parent.target?.connType;
+    if (connType == ConnType.fileTransfer) {
+      _pi.setFileTransferCapabilities(isCache ? null : evt['platform_additions']);
+    }
     if (isPeerAndroid) {
       _touchMode = true;
     } else {
@@ -4553,6 +4556,19 @@ class PeerInfo with ChangeNotifier {
   Features features = Features();
   List<Resolution> resolutions = [];
   Map<String, dynamic> platformAdditions = {};
+  bool canSkipUnreadable = false;
+
+  void setFileTransferCapabilities(Object? raw) {
+    // Reconnecting to an older peer must discard the previous negotiation.
+    canSkipUnreadable = false;
+    if (raw is! String || raw.isEmpty) return;
+    try {
+      final data = jsonDecode(raw);
+      canSkipUnreadable = data is Map && data['skip_unreadable'] == true;
+    } on FormatException {
+      // An invalid capability list behaves like an absent one.
+    }
+  }
 
   RxInt displaysCount = 0.obs;
   RxBool isSet = false.obs;

@@ -1594,6 +1594,7 @@ async fn handle_fs(
             include_hidden,
             conn_id,
             overwrite_detection,
+            skip_unreadable,
             ..
         } => {
             start_read_job(
@@ -1603,6 +1604,7 @@ async fn handle_fs(
                 id,
                 conn_id,
                 overwrite_detection,
+                skip_unreadable,
                 read_jobs,
                 tx,
             )
@@ -1688,6 +1690,7 @@ async fn start_read_job(
     id: i32,
     conn_id: i32,
     overwrite_detection: bool,
+    skip_unreadable: bool,
     read_jobs: &mut Vec<fs::TransferJob>,
     tx: &UnboundedSender<Data>,
 ) {
@@ -1760,6 +1763,7 @@ async fn start_read_job(
 
             // Attach connection id so CM can route read blocks back correctly
             job.conn_id = conn_id;
+            job.skip_unreadable = skip_unreadable;
             read_jobs.push(job);
         }
         Ok(Err(e)) => {
@@ -1804,6 +1808,15 @@ async fn handle_read_jobs_tick(
         return ReadTick::Idle;
     };
     let job = &mut jobs[index];
+    // The hash worker owns the current file until poll_read_digest returns it.
+    // Open failures advance the cursor, so capture the next error index afterwards.
+    if job.skip_unreadable && !job.upload_check_pending() {
+        for (file_num, err) in job.skip_unreadable_files().await {
+            if let Err(e) = tx.send(Data::FileReadSkipped { id: job.id, file_num, err, conn_id }) {
+                log::error!("error sending FileReadSkipped via IPC: {}", e);
+            }
+        }
+    }
     // Capture before init/read can advance the cursor, just as direct reads do.
     let mut error_number = job.file_num();
     let error = match init_read_job_for_cm(job, tx, conn_id).await {
@@ -2306,6 +2319,7 @@ mod tests {
                     conn_id: 1,
                     overwrite_detection: false,
                     pipelined: false,
+                    skip_unreadable: false,
                 },
             ] {
                 handle_fs(request, &mut writes, &mut reads, &tx, None, 1).await;
@@ -2410,6 +2424,7 @@ mod tests {
             conn_id: 0,
             overwrite_detection: false,
             pipelined: true,
+            skip_unreadable: false,
         }))
         .await?;
         assert!(matches!(
@@ -2488,7 +2503,7 @@ mod tests {
         let block = r#"{"t":"FileBlockFromCM","c":{"id":5,"file_num":0,"conn_id":2,"compressed":false}}"#;
         assert!(matches!(
             serde_json::from_str::<ipc::FS>(request).unwrap(),
-            ipc::FS::ReadFile { pipelined: false, .. }
+            ipc::FS::ReadFile { pipelined: false, skip_unreadable: false, .. }
         ));
         assert!(matches!(
             serde_json::from_str::<Data>(block).unwrap(),
@@ -2502,6 +2517,130 @@ mod tests {
         window.last_progress = Some(tokio::time::Instant::now());
         assert!(window.on_tick(ReadTick::Sent(5), &[]).is_none());
         assert_eq!(window.on_tick(ReadTick::Finished("done".into()), &[]).as_deref(), Some("done"));
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cm_unreadable_entries_preserve_indices_hash_wait_and_terminal_status() -> ResultType<()> {
+        use std::time::Duration;
+
+        for (opt_in, all_missing, changed) in [
+            (false, false, false),
+            (true, true, false),
+            (true, false, false),
+            (true, false, true),
+        ] {
+            let dir = std::env::temp_dir().join(format!("idesk_cm_skip_{}", uuid::Uuid::new_v4()));
+            fs::create_dir(&dir)?;
+            for name in ["a.zip", "b.zip", "c.zip"] {
+                fs::write(dir.join(name), b"data")?;
+            }
+            let (tx, mut rx) = unbounded_channel();
+            let (mut reads, mut writes) = (Vec::new(), Vec::new());
+            let request = ipc::FS::ReadFile {
+                path: dir.to_string_lossy().into_owned(), id: 7, file_num: 0,
+                include_hidden: false, conn_id: 8, overwrite_detection: true,
+                pipelined: true, skip_unreadable: opt_in,
+            };
+            handle_fs(request, &mut writes, &mut reads, &tx, None, 8).await;
+            let Data::ReadJobInitResult { result: Ok(listing), .. } = rx.try_recv().unwrap()
+                else { panic!("folder was not listed") };
+            let listing = FileDirectory::parse_from_bytes(&listing)?;
+            assert_eq!(listing.entries.len(), 3);
+            // Remove files after listing, independent of OS permissions and directory order.
+            for (number, file) in listing.entries.iter().enumerate() {
+                if number != 1 || all_missing {
+                    fs::remove_file(dir.join(&file.name))?;
+                } else if changed {
+                    fs::write(dir.join(&file.name), b"changed size")?;
+                }
+            }
+            let mut tick = handle_read_jobs_tick(&mut reads, &tx, 8, true).await;
+            if opt_in {
+                assert!(matches!(rx.try_recv(), Ok(Data::FileReadSkipped {
+                    id: 7, conn_id: 8, file_num: 0, ..
+                })));
+                if all_missing {
+                    assert!(matches!(rx.try_recv(), Ok(Data::FileReadSkipped { file_num: 1, .. })));
+                } else {
+                    assert!(matches!(tick, ReadTick::HashPending));
+                    tokio::time::timeout(Duration::from_secs(10), async {
+                        while matches!(tick, ReadTick::HashPending) {
+                            assert!(reads[0].upload_check_pending() && rx.try_recv().is_err());
+                            assert_eq!(reads[0].file_num(), 1);
+                            tokio::time::sleep(Duration::from_millis(1)).await;
+                            tick = handle_read_jobs_tick(&mut reads, &tx, 8, true).await;
+                        }
+                    }).await.unwrap();
+                    if !changed {
+                        assert!(matches!(tick, ReadTick::Waiting));
+                        assert!(matches!(rx.try_recv(), Ok(Data::FileDigestFromCM { file_num: 1, .. })));
+                        let confirm = ipc::FS::SendConfirmForRead {
+                            id: 7, file_num: 1, skip: false, offset_blk: 0, conn_id: 8,
+                        };
+                        handle_fs(confirm, &mut writes, &mut reads, &tx, None, 8).await;
+                        for expected in [b"data".as_slice(), &[]] {
+                            assert!(matches!(
+                                handle_read_jobs_tick(&mut reads, &tx, 8, true).await,
+                                ReadTick::Sent(7)
+                            ));
+                            let Data::FileBlockFromCM { file_num: 1, data, .. } = rx.try_recv().unwrap()
+                                else { panic!("missing readable middle file") };
+                            assert_eq!(data.as_ref(), expected);
+                        }
+                        tick = handle_read_jobs_tick(&mut reads, &tx, 8, true).await;
+                    }
+                }
+            }
+            let ReadTick::Finished(log) = tick else { panic!("missing terminal log") };
+            let row: serde_json::Value = serde_json::from_str(&log)?;
+            if opt_in && !changed {
+                assert!(matches!(rx.try_recv(), Ok(Data::FileReadSkipped { file_num: 2, .. })));
+                assert!(matches!(rx.try_recv(), Ok(Data::FileReadDone { id: 7, file_num: 3, conn_id: 8 })));
+                assert_eq!(row["fileNum"], 3);
+                assert_eq!(row["done"], true);
+            } else {
+                let expected = if changed { 1 } else { 0 };
+                assert!(matches!(rx.try_recv(), Ok(Data::FileReadError {
+                    id: 7, file_num, conn_id: 8, ..
+                }) if file_num == expected));
+                assert_eq!(row["fileNum"], expected);
+                assert_eq!(row["done"], false);
+            }
+            assert!(reads.is_empty() && writes.is_empty() && rx.try_recv().is_err());
+            fs::remove_dir_all(dir)?;
+        }
+        Ok(())
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[tokio::test]
+    async fn cm_echoes_manifest_end_for_an_upload_with_no_readable_files() {
+        let dir = std::env::temp_dir().join(format!("idesk_cm_empty_{}", uuid::Uuid::new_v4()));
+        fs::create_dir(&dir).unwrap();
+        let (tx, mut rx) = unbounded_channel();
+        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        let mut queue = cm_finish_queue();
+        for request in [
+            ipc::FS::NewWrite {
+                id: 9, conn_id: 8, path: dir.to_string_lossy().into_owned(), file_num: 0,
+                files: vec![("a".into(), 0), ("b".into(), 0)], total_size: 8,
+                overwrite_detection: true,
+            },
+            ipc::FS::WriteDone { id: 9, file_num: 2 },
+        ] {
+            dispatch_fs(
+                &mut queue, CmFsEvent::Incoming(request), &mut writes, &mut reads, &tx, None, 8,
+            ).await;
+        }
+        let Data::WriteJobFinished { id: 9, conn_id: 8, reply: Some(bytes) } = rx.try_recv().unwrap()
+            else { panic!("missing upload acknowledgement") };
+        let message = Message::parse_from_bytes(&bytes).unwrap();
+        assert!(message.file_response().has_done());
+        assert_eq!(message.file_response().done().file_num, 2);
+        assert!(reads.is_empty() && writes.is_empty() && rx.try_recv().is_err());
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(dir).unwrap();
     }
 
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -2651,6 +2790,7 @@ mod tests {
             path: dir.to_string_lossy().into_owned(), id: 43, file_num: 0,
             include_hidden: false, conn_id: 7, overwrite_detection: true,
             pipelined: true,
+            skip_unreadable: false,
         };
         dispatch_fs(
             &mut queue, CmFsEvent::Incoming(start), &mut writes, &mut reads, &tx, None, 7,

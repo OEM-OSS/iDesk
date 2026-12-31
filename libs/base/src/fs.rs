@@ -496,6 +496,11 @@ pub struct TransferJob {
     // Keep the first affected index even after later file confirmations.
     #[serde(skip)]
     unverified_skip: Option<i32>,
+    // Negotiated per request. Never infer this capability from a saved job or version.
+    #[serde(skip)]
+    pub skip_unreadable: bool,
+    #[serde(skip)]
+    first_unreadable: Option<i32>,
     file_is_waiting: bool,
     default_overwrite_strategy: Option<bool>,
     #[serde(skip)]
@@ -994,6 +999,60 @@ impl TransferJob {
             }
         }
         Ok(false)
+    }
+
+    // Only skip folder entries that fail to open. An active stream, an accepted
+    // offset or a hash worker still owns the current manifest entry.
+    pub async fn skip_unreadable_files(&mut self) -> Vec<(i32, String)> {
+        let mut skipped = Vec::new();
+        if !self.skip_unreadable || self.r#type != JobType::Generic
+            || self.upload_check_pending() || self.upload_scan.is_some()
+            || self.pending_upload_offset.is_some() || self.data_stream.is_some()
+            || self.file_is_waiting || self.file_confirmed || self.is_last_job
+            || self.resume_failed || self.awaiting_upload_done()
+            || (self.upload_cursor.is_some() && self.is_resume)
+            || !matches!(&self.data_source, DataSource::FilePath(_))
+        {
+            return skipped;
+        }
+        #[cfg(any(target_os = "android", all(test, unix)))]
+        if self.is_document() {
+            return skipped;
+        }
+        while let Some(entry) = self.files.get(self.file_num as usize) {
+            if entry.name.is_empty() {
+                break;
+            }
+            let number = self.file_num;
+            match self.open_data_stream().await {
+                Ok(_) => break,
+                Err(err) => {
+                    // open_data_stream advances exactly once on an open error.
+                    if self.file_num == number {
+                        break;
+                    }
+                    self.first_unreadable.get_or_insert(number);
+                    skipped.push((number, err.to_string()));
+                }
+            }
+        }
+        skipped
+    }
+
+    pub fn note_unreadable_download(&mut self, number: i32) -> Option<&str> {
+        if !self.is_remote || self.r#type != JobType::Generic || number < 0
+            || self.download_error_number(number, false) != number
+            || self.pending_download_number() == Some(number)
+            || (self.enable_overwrite_detection && self.download_error_number(number, true) == number)
+        {
+            return None;
+        }
+        let entry = self.files.get(number as usize)?;
+        if entry.name.is_empty() {
+            return None;
+        }
+        self.first_unreadable.get_or_insert(number);
+        Some(&entry.name)
     }
 
     /// Get current file's digest (last_modified, file_size) for overwrite detection.
@@ -1517,10 +1576,10 @@ impl TransferJob {
             id: self.id,
             remote: self.remote.to_string(),
             to: self.data_source.to_meta(),
-            file_num: match (self.upload_cursor, self.unverified_skip) {
-                (Some(cursor), Some(skipped)) => cursor.min(skipped),
-                (cursor, _) => cursor.unwrap_or(self.file_num),
-            },
+            // A disconnect before the partial result is shown must not silently
+            // resume past an unreadable entry, even if later files succeeded.
+            file_num: [self.upload_cursor, self.unverified_skip, self.first_unreadable]
+                .iter().flatten().copied().fold(self.file_num, i32::min),
             show_hidden: self.show_hidden,
             is_remote: self.is_remote,
         }
@@ -1529,11 +1588,20 @@ impl TransferJob {
 
 #[inline]
 pub fn new_error<T: std::string::ToString>(id: i32, err: T, file_num: i32) -> Message {
+    transfer_error(id, err.to_string(), file_num, false)
+}
+
+pub fn new_skip_error(id: i32, err: String, file_num: i32) -> Message {
+    transfer_error(id, err, file_num, true)
+}
+
+fn transfer_error(id: i32, error: String, file_num: i32, skipped: bool) -> Message {
     let mut resp = FileResponse::new();
     resp.set_error(FileTransferError {
         id,
-        error: err.to_string(),
+        error,
         file_num,
+        skipped,
         ..Default::default()
     });
     let mut msg_out = Message::new();
@@ -1612,6 +1680,7 @@ pub fn new_send(
         include_hidden,
         file_num,
         file_type: t.into(),
+        skip_unreadable: r#type == JobType::Generic,
         ..Default::default()
     });
     let mut msg_out = Message::new();
@@ -1708,6 +1777,13 @@ async fn init_jobs(
     for job in jobs.iter_mut() {
         if job.is_last_job || job.awaiting_upload_done() {
             continue;
+        }
+        // Uploads report their own skipped entries locally. Only a requested
+        // download sends non-terminal errors back to its receiver.
+        if job.skip_unreadable && job.upload_cursor.is_none() {
+            for (number, error) in job.skip_unreadable_files().await {
+                stream.send(&new_skip_error(job.id(), error, number)).await?;
+            }
         }
         // Both direct reads and uploads may advance on error. A failed
         // document reader can even move straight to the end of the list.
@@ -2303,6 +2379,129 @@ mod tests {
         let host = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(server, other));
         let peer = hbb_common::Stream::Tcp(hbb_common::tcp::FramedStream::from(client, addr));
         (host, peer)
+    }
+
+    #[test]
+    fn unreadable_flags_keep_wire_numbers_and_legacy_defaults() -> ResultType<()> {
+        use hbb_common::protobuf::Message as _;
+
+        let error = FileTransferError::parse_from_bytes(&[0x20, 1])?;
+        assert!(error.skipped);
+        assert_eq!(error.write_to_bytes()?, [0x20, 1]);
+        let request = FileTransferSendRequest::parse_from_bytes(&[0x30, 1])?;
+        assert!(request.skip_unreadable);
+        assert_eq!(request.write_to_bytes()?, [0x30, 1]);
+        assert!(FileTransferError::new().write_to_bytes()?.is_empty());
+        assert!(FileTransferSendRequest::new().write_to_bytes()?.is_empty());
+        let digest = FileTransferDigest {
+            content_sha256: vec![7; 32].into(),
+            ..Default::default()
+        };
+        let encoded = digest.write_to_bytes()?;
+        assert_eq!(&encoded[..2], &[0x4a, 32]);
+        assert_eq!(FileTransferDigest::parse_from_bytes(&encoded)?, digest);
+        let Some(message::Union::FileResponse(response)) = new_error(1, "skipped", 2).union
+            else { panic!() };
+        let Some(file_response::Union::Error(ordinary)) = response.union else { panic!() };
+        assert!(!ordinary.skipped);
+        for kind in [JobType::Generic, JobType::Printer] {
+            let Some(message::Union::FileAction(action)) =
+                new_send(1, kind, "folder".into(), 0, true).union else { panic!() };
+            let Some(file_action::Union::Send(send)) = action.union else { panic!() };
+            assert_eq!(send.skip_unreadable, kind == JobType::Generic);
+        }
+        Ok(())
+    }
+
+    fn folder_with_unreadable_entries() -> ResultType<(TestTempDir, TransferJob)> {
+        let root = TestTempDir::new("idesk_ft_skip");
+        std::fs::create_dir_all(&root.path)?;
+        for name in ["a", "b"] {
+            std::fs::write(root.join(name), b"bytes")?;
+        }
+        let mut job = TransferJob::new_read(
+            8, JobType::Generic, String::new(), DataSource::FilePath(root.path.clone()),
+            0, true, false, true,
+        )?;
+        job.skip_unreadable = true;
+        std::fs::remove_file(root.join("a"))?;
+        Ok((root, job))
+    }
+
+    #[tokio::test]
+    async fn skipping_keeps_manifest_cursor_and_pending_upload_hash() -> ResultType<()> {
+        let (_root, job) = folder_with_unreadable_entries()?;
+        let mut job = job.track_upload();
+        let manifest = job.gen_meta().manifest;
+        let skipped = job.skip_unreadable_files().await;
+        assert_eq!(skipped.len(), 1);
+        assert_eq!(skipped[0].0, 0);
+        assert_eq!(job.file_num(), 1);
+        assert!(job.poll_read_digest().await?.is_none());
+        assert!(job.upload_check_pending());
+        let stream = job.data_stream.take();
+        assert!(job.skip_unreadable_files().await.is_empty());
+        assert!(job.data_stream.is_none());
+        assert!(job.upload_check_pending());
+        job.data_stream = stream;
+        job.finish_upload_check().await?;
+        let digest = job.poll_read_digest().await?.unwrap();
+        assert_eq!(digest.file_num, 1);
+        assert_eq!(digest.content_sha256.len(), 32);
+        assert_eq!(job.gen_meta().manifest, manifest);
+        assert_eq!(job.gen_meta().file_num, 0);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn skipped_upload_reaches_done_and_requires_the_exact_ack() -> ResultType<()> {
+        use hbb_common::protobuf::Message as _;
+        let (root, job) = folder_with_unreadable_entries()?;
+        std::fs::remove_file(root.join("b"))?;
+        let mut uploads = vec![job.track_upload()];
+        assert_eq!(uploads[0].skip_unreadable_files().await.len(), 2);
+        assert_eq!(uploads[0].file_num(), 2);
+        assert!(!uploads[0].accepts_upload_done(2));
+        let (mut host, mut peer) = transfer_pair().await;
+        handle_read_jobs_with_errors(&mut uploads, &mut host, |_, _, _| panic!()).await?;
+        let bytes = peer.next_timeout(1000).await.unwrap()?;
+        let Some(message::Union::FileResponse(response)) = Message::parse_from_bytes(&bytes)?.union
+            else { panic!() };
+        let Some(file_response::Union::Done(done)) = response.union else { panic!() };
+        assert_eq!((done.id, done.file_num), (8, 2));
+        assert!(uploads[0].accepts_upload_done(2));
+        let mut writes = Vec::new();
+        assert!(matches!(take_transfer_done(8, 1, &mut uploads, &mut writes), TransferDone::Ignore));
+        assert!(matches!(take_transfer_done(8, 2, &mut uploads, &mut writes), TransferDone::Notify));
+        assert!(uploads.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn direct_read_sends_explicit_skips_in_order_then_done() -> ResultType<()> {
+        use hbb_common::protobuf::Message as _;
+        let (root, job) = folder_with_unreadable_entries()?;
+        std::fs::remove_file(root.join("b"))?;
+        let mut jobs = vec![job];
+        let (mut host, mut peer) = transfer_pair().await;
+        handle_read_jobs(&mut jobs, &mut host, |_| {}).await?;
+        assert!(jobs.is_empty());
+        for number in 0..=2 {
+            let bytes = peer.next_timeout(1000).await.unwrap()?;
+            let Some(message::Union::FileResponse(response)) = Message::parse_from_bytes(&bytes)?.union
+                else { panic!() };
+            match response.union {
+                Some(file_response::Union::Error(e)) if number < 2 => {
+                    assert!(e.skipped);
+                    assert_eq!((e.id, e.file_num), (8, number));
+                }
+                Some(file_response::Union::Done(d)) if number == 2 => {
+                    assert_eq!((d.id, d.file_num), (8, number));
+                }
+                _ => panic!(),
+            }
+        }
+        Ok(())
     }
 
     #[tokio::test]

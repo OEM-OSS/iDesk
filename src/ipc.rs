@@ -247,6 +247,8 @@ pub enum FS {
         overwrite_detection: bool,
         #[serde(default)]
         pipelined: bool,
+        #[serde(default)]
+        skip_unreadable: bool,
     },
     CancelRead {
         id: i32,
@@ -507,6 +509,13 @@ pub enum Data {
     },
     /// File read failed with error
     FileReadError {
+        id: i32,
+        file_num: i32,
+        err: String,
+        conn_id: i32,
+    },
+    /// Non-terminal, only for peers that requested unreadable-entry reporting.
+    FileReadSkipped {
         id: i32,
         file_num: i32,
         err: String,

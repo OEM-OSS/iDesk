@@ -12,6 +12,8 @@ final _sessionId = UuidValue('00000000-0000-4000-8000-000000000001');
 class _Binding extends Fake implements IDeskImpl {
   final sent = <String>[];
   final created = <String>[];
+  final cancelled = <int>[];
+  final includeHiddenRequests = <bool>[];
   int nextId = 0;
 
   @override
@@ -35,6 +37,7 @@ class _Binding extends Fake implements IDeskImpl {
     dynamic hint,
   }) async {
     expect(isRemote, isTrue);
+    includeHiddenRequests.add(includeHidden);
     sent.add(to);
   }
 
@@ -55,7 +58,9 @@ class _Binding extends Fake implements IDeskImpl {
     required UuidValue sessionId,
     required int actId,
     dynamic hint,
-  }) async {}
+  }) async {
+    cancelled.add(actId);
+  }
 }
 
 class _Session extends Fake implements FFI {
@@ -70,11 +75,14 @@ class _Session extends Fake implements FFI {
 class _Fetcher extends FileFetcher {
   _Fetcher() : super(() => _sessionId);
   List<String> emptyDirectories = [];
+  final includeHiddenScans = <bool>[];
 
   @override
   Future<List<FileDirectory>> readEmptyDirs(
-          String path, bool isLocal, bool showHidden) async =>
-      emptyDirectories.map((path) => FileDirectory()..path = path).toList();
+      String path, bool isLocal, bool showHidden) async {
+    includeHiddenScans.add(showHidden);
+    return emptyDirectories.map((path) => FileDirectory()..path = path).toList();
+  }
 }
 
 void main() {
@@ -114,6 +122,43 @@ void main() {
     final items = SelectedItems(isLocal: false)..add(entry);
     await controller.sendFiles(items, destination);
   }
+
+  test('advertised skip support includes hidden files and empty directories',
+      () async {
+    session.ffiModel.pi.version = '1.5.7';
+    session.ffiModel.pi.setFileTransferCapabilities('{"skip_unreadable":true}');
+    fetcher.emptyDirectories = ['/remote/docs/.empty'];
+    await download('docs', directory: true);
+    expect(binding.includeHiddenRequests, [true]);
+    expect(fetcher.includeHiddenScans, [true]);
+    expect(binding.created, ['/downloads/docs/.empty']);
+    expect(binding.cancelled, isEmpty);
+  });
+
+  test('same-version legacy peers keep the existing hidden file setting',
+      () async {
+    session.ffiModel.pi.version = '1.5.7';
+    await download('first', directory: true);
+    session.ffiModel.pi.setFileTransferCapabilities('{"skip_unreadable":"true"}');
+    await download('second', directory: true);
+    destination.options.showHidden = true;
+    await download('third', directory: true);
+    expect(binding.includeHiddenRequests, [false, false, true]);
+    expect(fetcher.includeHiddenScans, [false, false, true]);
+  });
+
+  test('a reconnect clears stale skip support without importing display flags',
+      () {
+    final peer = session.ffiModel.pi;
+    for (final next in [null, '', '{', '[]', '{}', '{"skip_unreadable":false}']) {
+      peer.setFileTransferCapabilities(
+          '{"skip_unreadable":true,"is_wayland":true}');
+      expect(peer.canSkipUnreadable, isTrue);
+      expect(peer.platformAdditions, isEmpty);
+      peer.setFileTransferCapabilities(next);
+      expect(peer.canSkipUnreadable, isFalse);
+    }
+  });
 
   test('downloads refuse peer listing names that escape the local folder',
       () async {
@@ -166,9 +211,11 @@ void main() {
     await Link('${downloads.path}/docs').create(outside.path);
     destination.directory.path = downloads.path;
     destination.options.isWindows = Platform.isWindows;
+    session.ffiModel.pi.setFileTransferCapabilities('{"skip_unreadable":true}');
     fetcher.emptyDirectories = ['/remote/docs/empty'];
     await download('docs', directory: true);
     expect(binding.created, isEmpty);
+    expect(binding.cancelled, [controller.jobController.jobTable.last.id]);
     expect(controller.jobController.jobTable.last.state, JobState.error);
   });
 }

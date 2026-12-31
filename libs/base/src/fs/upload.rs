@@ -1,4 +1,4 @@
-use super::{get_recursive_files, join_validated_path, DataSource, DataStream, FileEntry, FileTransferDigest, TransferJob, RESCAN};
+use super::{join_validated_path, recursive_files, DataSource, DataStream, FileEntry, FileTransferDigest, Listing, TransferJob, RESCAN};
 use hbb_common::{
     anyhow::anyhow,
     bail,
@@ -112,7 +112,7 @@ impl TransferJob {
     pub(super) async fn rescan_upload(&self) -> ResultType<Vec<FileEntry>> {
         let source = self.data_source.to_meta();
         let hidden = self.show_hidden;
-        let files = tokio::task::spawn_blocking(move || get_recursive_files(&source, hidden))
+        let files = tokio::task::spawn_blocking(move || recursive_files(&source, hidden, Listing::Transfer))
             .await.map_err(|err| anyhow!("{RESCAN} {err}"))??;
         self.verify_manifest(&files)?;
         self.verify_upload_sources(&files).await.map_err(|_| anyhow!(RESCAN))?;

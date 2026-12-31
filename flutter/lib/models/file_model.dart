@@ -648,7 +648,10 @@ class FileController {
 
     final toPath = otherSideData.directory.path;
     final isWindows = otherSideData.options.isWindows;
-    final showHidden = otherSideData.options.showHidden;
+    // Older builds can share the same version. Only a peer advertising
+    // unreadable-file handling can safely include hidden entries by default.
+    final showHidden = otherSideData.options.showHidden ||
+        (!isWeb && rootState.target?.ffiModel.pi.canSkipUnreadable == true);
     final transferJobs = <(Entry, int)>[];
     final transferJobIds = <int>[];
     for (var from in items.items) {
@@ -692,7 +695,7 @@ class FileController {
       if (!entry.isDirectory) continue;
       try {
         if (isRemoteToLocal) {
-          await _downloadEmptyDirectories(entry, otherSideData);
+          await _downloadEmptyDirectories(entry, otherSideData, showHidden);
         } else {
           final emptyDirs =
               await fileFetcher.readEmptyDirs(entry.path, true, showHidden);
@@ -718,9 +721,9 @@ class FileController {
   }
 
   Future<void> _downloadEmptyDirectories(
-      Entry entry, DirectoryData destination) async {
-    final emptyDirs = await fileFetcher.readEmptyDirs(
-        entry.path, false, destination.options.showHidden);
+      Entry entry, DirectoryData destination, bool showHidden) async {
+    final emptyDirs =
+        await fileFetcher.readEmptyDirs(entry.path, false, showHidden);
     final localRoot = PathUtil.join(destination.directory.path, entry.name,
         destination.options.isWindows);
     final paths = emptyDirs

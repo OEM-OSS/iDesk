@@ -1116,6 +1116,11 @@ impl Connection<'_> {
                                 conn.handle_file_read_error(id, file_num, err).await;
                             }
                         }
+                        ipc::Data::FileReadSkipped { id, file_num, err, conn_id } => {
+                            if conn_id == conn.inner.id() && conn.cm_read_job_ids.contains(&id) {
+                                conn.send(fs::new_skip_error(id, err, file_num)).await;
+                            }
+                        }
                         ipc::Data::FileDigestFromCM { id, file_num, last_modified, file_size, is_resume, content_sha256, conn_id } => {
                             if conn_id == conn.inner.id() {
                                 conn.handle_file_digest_from_cm(FileTransferDigest {
@@ -2108,14 +2113,9 @@ impl Connection<'_> {
             pi.hostname = DEVICE_NAME.lock().unwrap().clone();
             pi.platform = "Android".into();
         }
-        #[cfg(all(target_os = "macos", not(feature = "unix-file-copy-paste")))]
         let mut platform_additions = serde_json::Map::new();
-        #[cfg(any(
-            target_os = "windows",
-            target_os = "linux",
-            all(target_os = "macos", feature = "unix-file-copy-paste")
-        ))]
-        let mut platform_additions = serde_json::Map::new();
+        // Upload senders must not infer support from the application version.
+        platform_additions.insert("skip_unreadable".into(), json!(true));
         #[cfg(target_os = "linux")]
         {
             if crate::platform::current_is_wayland() {
@@ -2171,10 +2171,7 @@ impl Connection<'_> {
             platform_additions.insert("support_view_camera".into(), json!(true));
         }
 
-        #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        if !platform_additions.is_empty() {
-            pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or("".into());
-        }
+        pi.platform_additions = serde_json::to_string(&platform_additions).unwrap_or_default();
 
         if self.is_port_forward() {
             pi.features = Some(Features {
@@ -3960,6 +3957,7 @@ impl Connection<'_> {
                                                 conn_id: self.inner.id(),
                                                 overwrite_detection: od,
                                                 pipelined: true,
+                                                skip_unreadable: s.skip_unreadable,
                                             });
                                         } else {
                                             // Handle file reading in Connection on non-Windows
@@ -3974,6 +3972,7 @@ impl Connection<'_> {
                                                 od,
                                                 path,
                                                 true, // check file count limit
+                                                s.skip_unreadable,
                                             )
                                             .await;
                                         }
@@ -3998,6 +3997,7 @@ impl Connection<'_> {
                                                 true, // always enable overwrite detection for printer
                                                 path,
                                                 false, // no file count limit for printer
+                                                false, // a print job is never a folder transfer
                                             )
                                             .await;
                                         } else {
@@ -5999,6 +5999,7 @@ impl Connection<'_> {
         overwrite_detection: bool,
         path: String,
         check_file_limit: bool,
+        skip_unreadable: bool,
     ) {
         #[cfg(target_os = "android")]
         let result = {
@@ -6039,7 +6040,7 @@ impl Connection<'_> {
             Err(err) => {
                 self.send(fs::new_error(id, err, 0)).await;
             }
-            Ok(job) => {
+            Ok(mut job) => {
                 if check_file_limit {
                     if let Err(msg) =
                         crate::ui_cm_interface::check_file_count_limit(job.files().len())
@@ -6048,6 +6049,7 @@ impl Connection<'_> {
                         return;
                     }
                 }
+                job.skip_unreadable = skip_unreadable;
                 self.process_new_read_job(job, path).await;
             }
         }
