@@ -737,6 +737,43 @@ mod sig_test {
     }
 
     #[test]
+    fn copy_folder_ignores_links_including_loops_but_allows_a_selected_link() {
+        let tmp = TmpDir::new("links");
+        let folder = tmp.join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(tmp.join("target"), b"data").unwrap();
+        let link = folder.join("link");
+        std::os::unix::fs::symlink("../target", &link).unwrap();
+        std::os::unix::fs::symlink(".", folder.join("loop")).unwrap();
+        std::os::unix::fs::symlink("missing", folder.join(".broken")).unwrap();
+
+        let mut files = construct_file_list(&[folder, link.clone()]).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files[0].is_dir);
+        assert_eq!(files[1].path, link);
+        let mut bytes = [0; 4];
+        files[1].read_exact_at(&mut bytes, 0).unwrap();
+        assert_eq!(&bytes, b"data");
+    }
+
+    #[test]
+    fn copy_omits_sockets_and_fifos_even_if_selected() {
+        let tmp = TmpDir::new("sp");
+        let file = tmp.join("regular");
+        fs::write(&file, b"data").unwrap();
+        let socket = tmp.join(".s");
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        let fifo = tmp.join(".f");
+        let path = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+        let files = construct_file_list(&[tmp.0.clone(), socket, fifo]).unwrap();
+        assert_eq!(files.len(), 2);
+        assert!(files[0].is_dir);
+        assert_eq!(files[1].path, file);
+    }
+
+    #[test]
     fn the_next_file_is_preloaded_past_a_directory() {
         let tmp = TmpDir::new("next_preloaded");
         let first = tmp.join("first.bin");

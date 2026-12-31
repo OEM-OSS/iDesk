@@ -276,14 +276,21 @@ pub(super) fn construct_file_list(paths: &[PathBuf]) -> Result<Vec<LocalFile>, C
         }
         visited.insert(path.to_path_buf());
 
-        let local_file = LocalFile::try_open(relative_root, path)?;
-        file_list.push(local_file);
-
-        let mt = std::fs::metadata(path).map_err(|e| CliprdrError::FileError {
+        // Only follow a link if the user explicitly selected it.
+        let mt = if path.parent() == Some(relative_root) {
+            std::fs::metadata(path)
+        } else {
+            std::fs::symlink_metadata(path)
+        }
+        .map_err(|e| CliprdrError::FileError {
             path: path.to_string_lossy().to_string(),
             err: e,
         })?;
+        if !mt.is_dir() && !mt.is_file() {
+            return Ok(());
+        }
 
+        file_list.push(LocalFile::try_open(relative_root, path)?);
         if mt.is_dir() {
             let dir = std::fs::read_dir(path).map_err(|e| CliprdrError::FileError {
                 path: path.to_string_lossy().to_string(),

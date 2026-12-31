@@ -67,11 +67,18 @@ pub fn update_next_job_id(id: i32) {
 }
 
 pub fn read_dir(path: &Path, include_hidden: bool) -> ResultType<FileDirectory> {
-    list_dir(path, include_hidden, false)
+    list_dir(path, include_hidden, Listing::Browse)
 }
 
-// Browsing can skip an unreadable entry. A transfer needs the complete list.
-fn list_dir(path: &Path, include_hidden: bool, strict: bool) -> ResultType<FileDirectory> {
+#[derive(Clone, Copy, PartialEq)]
+enum Listing {
+    Browse,
+    Recursive,
+    Transfer,
+}
+
+fn list_dir(path: &Path, include_hidden: bool, listing: Listing) -> ResultType<FileDirectory> {
+    let strict = listing != Listing::Browse;
     #[cfg(any(target_os = "android", test))]
     if android::is_path(path) {
         return android::read_dir(&get_string(path), include_hidden);
@@ -121,6 +128,13 @@ fn list_dir(path: &Path, include_hidden: bool, strict: bool) -> ResultType<FileD
             Err(err) if strict => return Err(err.into()),
             Err(_) => continue,
         };
+        // Use the same entries for empty directories and file manifests. Recursive
+        // deletion still needs to see special files such as sockets and FIFOs.
+        if listing == Listing::Transfer
+            && (meta.file_type().is_symlink() || (cfg!(unix) && !meta.is_dir() && !meta.is_file()))
+        {
+            continue;
+        }
         // docs.microsoft.com/en-us/windows/win32/fileio/file-attribute-constants
         #[cfg(windows)]
         if meta.file_attributes() & 0x2 != 0 {
@@ -199,12 +213,13 @@ fn read_dir_recursive(
     path: &Path,
     prefix: &Path,
     include_hidden: bool,
+    listing: Listing,
 ) -> ResultType<Vec<FileEntry>> {
     let mut files = Vec::new();
     if path.is_dir() {
         // to-do: symbol link handling, cp the link rather than the content
         // to-do: file mode, for unix
-        let fd = list_dir(path, include_hidden, true)?;
+        let fd = list_dir(path, include_hidden, listing)?;
         for entry in fd.entries.iter() {
             match entry.entry_type.enum_value() {
                 Ok(FileType::File) => {
@@ -217,6 +232,7 @@ fn read_dir_recursive(
                         &path.join(&entry.name),
                         &prefix.join(&entry.name),
                         include_hidden,
+                        listing,
                     )?);
                 }
                 _ => {}
@@ -242,12 +258,20 @@ fn read_dir_recursive(
 const RESCAN: &str = "Cannot verify file list. Please rescan the directory and restart the transfer.";
 
 pub fn get_recursive_files(path: &str, include_hidden: bool) -> ResultType<Vec<FileEntry>> {
+    recursive_files(path, include_hidden, Listing::Recursive)
+}
+
+fn recursive_files(
+    path: &str,
+    include_hidden: bool,
+    listing: Listing,
+) -> ResultType<Vec<FileEntry>> {
     let scan = || {
         #[cfg(any(target_os = "android", test))]
         if android::is_path(Path::new(path)) {
             return android::recursive_files(path, include_hidden);
         }
-        read_dir_recursive(&get_path(path), &get_path(""), include_hidden)
+        read_dir_recursive(&get_path(path), &get_path(""), include_hidden, listing)
     };
     let mut files = scan().map_err(|err| anyhow!("{RESCAN} {err}"))?;
     files.sort_by(|a, b| a.name.cmp(&b.name));
@@ -263,7 +287,7 @@ fn read_empty_dirs_recursive(
     if path.is_dir() {
         // to-do: symbol link handling, cp the link rather than the content
         // to-do: file mode, for unix
-        let fd = list_dir(path, include_hidden, true)?;
+        let fd = list_dir(path, include_hidden, Listing::Transfer)?;
         if fd.entries.is_empty() {
             dirs.push(fd);
         } else {
@@ -721,7 +745,7 @@ impl TransferJob {
         let (files, total_size) = match &data_source {
             DataSource::FilePath(p) => {
                 let p = p.to_str().ok_or(anyhow!("Invalid path"))?;
-                let files = get_recursive_files(p, show_hidden)?;
+                let files = recursive_files(p, show_hidden, Listing::Transfer)?;
                 let total_size = files.iter().try_fold(0_u64, |sum, x| sum.checked_add(x.size))
                     .ok_or_else(|| anyhow!("Transfer size overflow"))?;
                 (files, total_size)
@@ -2006,6 +2030,45 @@ mod tests {
         let mut entry = FileEntry::new();
         entry.name = name.to_string();
         entry
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn transfer_preserves_link_only_directories_and_filters_special_files() -> ResultType<()> {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink, net::UnixListener};
+
+        let root = TestTempDir::new("idesk_ft");
+        std::fs::create_dir_all(root.join("links"))?;
+        std::fs::create_dir(root.join("special"))?;
+        std::fs::write(root.join("data"), b"ok")?;
+        symlink(root.join("data"), root.join("links/file"))?;
+        symlink(&root.path, root.join("links/dir"))?;
+        let _listener = UnixListener::bind(root.join("special/sock"))?;
+        let fifo = std::ffi::CString::new(root.join("special/fifo").as_os_str().as_bytes())?;
+        // SAFETY: fifo points to a live, NUL-terminated pathname in this temporary directory.
+        assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+
+        let path = root.path.to_str().unwrap();
+        let empty = get_empty_dirs_recursive(path, true)?;
+        assert_eq!(empty.len(), 2);
+        for name in ["links", "special"] {
+            assert!(empty.iter().any(|d| d.path == get_string(&root.join(name)) && d.entries.is_empty()));
+        }
+        let job = TransferJob::new_read(
+            1,
+            JobType::Generic,
+            String::new(),
+            DataSource::FilePath(root.path.clone()),
+            0,
+            true,
+            false,
+            false,
+        )?;
+        assert_eq!(job.files.len(), 1);
+        assert_eq!(job.files[0].name, "data");
+        assert_eq!(job.total_size, 2);
+        assert_eq!(get_recursive_files(path, true)?.len(), 3);
+        Ok(())
     }
 
     fn new_validation_job(id: i32) -> TransferJob {

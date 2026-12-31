@@ -2936,17 +2936,18 @@ static BOOL wf_cliprdr_traverse_directory(wfClipboard *clipboard, WCHAR *Dir, si
 		return FALSE;
 	}
 
-	while (FindNextFileW(hFind, &FindFileData))
+	do
 	{
-		// if ((FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-		//         wcscmp(FindFileData.cFileName, _T(".")) == 0 ||
-		//     wcscmp(FindFileData.cFileName, _T("..")) == 0)
-		if ((FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
-				wcscmp(FindFileData.cFileName, L".") == 0 ||
+		if (wcscmp(FindFileData.cFileName, L".") == 0 ||
 			wcscmp(FindFileData.cFileName, L"..") == 0)
 		{
 			continue;
 		}
+
+		// Skip links and junctions but retain cloud placeholders.
+		if ((FindFileData.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0 &&
+			IsReparseTagNameSurrogate(FindFileData.dwReserved0))
+			continue;
 
 		if ((FindFileData.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0)
 		{
@@ -2975,7 +2976,7 @@ static BOOL wf_cliprdr_traverse_directory(wfClipboard *clipboard, WCHAR *Dir, si
 			if (!wf_cliprdr_add_to_file_arrays(clipboard, fileName, pathLen))
 				goto fail;
 		}
-	}
+	} while (FindNextFileW(hFind, &FindFileData));
 
 	FindClose(hFind);
 	return TRUE;

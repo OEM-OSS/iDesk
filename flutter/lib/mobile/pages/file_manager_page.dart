@@ -37,6 +37,12 @@ class FileManagerPage extends StatefulWidget {
 
 enum SelectMode { local, remote, none }
 
+JobProgress transferSheetJob(List<JobProgress> jobs) {
+  return jobs.firstWhereOrNull((job) => job.state == JobState.inProgress) ??
+      jobs.firstWhereOrNull((job) => job.state == JobState.error) ??
+      jobs.last;
+}
+
 extension SelectModeEq on SelectMode {
   bool eq(bool? currentIsLocal) {
     if (currentIsLocal == null) {
@@ -653,11 +659,8 @@ class _FileManagerPageState extends State<FileManagerPage> {
         return Offstage();
       }
 
-      // Find the first job that is in progress (the one actually transferring data)
-      // Rust backend processes jobs sequentially, so the first inProgress job is the active one
-      final activeJob = jobTable
-              .firstWhereOrNull((job) => job.state == JobState.inProgress) ??
-          jobTable.last;
+      // A later successful job must not hide an earlier partial transfer.
+      final activeJob = transferSheetJob(jobTable);
 
       switch (activeJob.state) {
         case JobState.inProgress:
@@ -678,11 +681,17 @@ class _FileManagerPageState extends State<FileManagerPage> {
             onCanceled: () => jobTable.clear(),
           );
         case JobState.error:
-          return BottomSheetBody(
-            leading: Icon(Icons.error),
+          return BottomSheetBody.transferError(
+            context,
+            activeJob,
             title: "${translate("Error")}!",
-            text: "",
-            onCanceled: () => jobTable.clear(),
+            onCanceled: () {
+              if (jobTable.any((job) => job != activeJob && job.state == JobState.error)) {
+                jobTable.remove(activeJob);
+              } else {
+                jobTable.clear();
+              }
+            },
           );
         case JobState.none:
           break;
@@ -1002,6 +1011,37 @@ class _FileManagerViewState extends State<FileManagerView> {
 }
 
 class BottomSheetBody extends StatelessWidget {
+  factory BottomSheetBody.transferError(BuildContext context, JobProgress activeJob,
+      {required String title, required VoidCallback onCanceled}) {
+    final detail = activeJob.err;
+    return BottomSheetBody(
+      leading: const Icon(Icons.error),
+      title: title,
+      text: detail,
+      actions: [
+        if (detail.isNotEmpty)
+          IconButton(
+            icon: const Icon(Icons.info_outline),
+            tooltip: title,
+            onPressed: () => showDialog<void>(
+              context: context,
+              builder: (ctx) => AlertDialog(
+                title: Text(title),
+                content: SingleChildScrollView(child: SelectableText(detail)),
+                actions: [
+                  TextButton(
+                    onPressed: () => Navigator.of(ctx).pop(),
+                    child: Text(MaterialLocalizations.of(ctx).closeButtonLabel),
+                  ),
+                ],
+              ),
+            ),
+          ),
+      ],
+      onCanceled: onCanceled,
+    );
+  }
+
   BottomSheetBody(
       {required this.leading,
       required this.title,

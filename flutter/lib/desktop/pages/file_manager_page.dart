@@ -51,6 +51,18 @@ enum MouseFocusScope {
   none
 }
 
+Tooltip transferStatusTooltip(JobProgress item, String status) {
+  return Tooltip(
+    waitDuration: const Duration(milliseconds: 500),
+    message: item.state == JobState.error && item.err.isNotEmpty
+        ? '$status\n${item.err}'
+        : status,
+    child: Text(status,
+            style: TextStyle(fontSize: 12, color: MyTheme.darkGray))
+        .marginOnly(top: 6),
+  );
+}
+
 class FileManagerPage extends StatefulWidget {
   FileManagerPage(
       {Key? key,
@@ -273,15 +285,7 @@ class _FileManagerPageState extends State<FileManagerPage>
                                       position: TextOverflowPosition.start),
                                 ),
                               ),
-                              Tooltip(
-                                waitDuration: Duration(milliseconds: 500),
-                                message: status,
-                                child: Text(status,
-                                    style: TextStyle(
-                                      fontSize: 12,
-                                      color: MyTheme.darkGray,
-                                    )).marginOnly(top: 6),
-                              ),
+                              transferStatusTooltip(item, status),
                               Offstage(
                                 offstage: item.type != JobType.transfer ||
                                     item.state != JobState.inProgress,
