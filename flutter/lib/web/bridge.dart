@@ -1318,6 +1318,10 @@ class IDeskImpl {
     throw UnimplementedError("cmCheckClientsLength");
   }
 
+  Future<bool> cmStopIfIdle({dynamic hint}) {
+    throw UnimplementedError("cmStopIfIdle");
+  }
+
   Future<void> mainInit({required String appDir, dynamic hint}) {
     // JS -> Dart shortcut bridge. The matcher in flutter/web/js/src/
     // shortcut_matcher.ts calls `window.onShortcutTriggered(actionId)` when a
