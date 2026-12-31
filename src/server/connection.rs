@@ -483,11 +483,7 @@ pub struct Connection<'a> {
     tx_post_seq: mpsc::UnboundedSender<(String, Value)>,
     conn_audit_primary_auth: ConnAuditPrimaryAuth,
     conn_audit_two_factor: ConnAuditTwoFactor,
-    // Tracks read job IDs delegated to CM process.
-    // When a read job is delegated to CM (via FS::ReadFile), the job id is added here.
-    // Used to filter stale responses (FileBlockFromCM, FileReadDone, etc.) for
-    // cancelled or unknown jobs.
-    cm_read_job_ids: HashSet<i32>,
+    cm_reads: CmReads,
     cm_write_job_ids: HashSet<i32>,
     terminal_service_id: String,
     terminal_persistent: bool,
@@ -713,7 +709,7 @@ impl Connection<'_> {
             tx_from_authed,
             printer_data: Vec::new(),
             tx_post_seq,
-            cm_read_job_ids: HashSet::new(),
+            cm_reads: CmReads::default(),
             cm_write_job_ids: HashSet::new(),
             terminal_service_id: "".to_owned(),
             terminal_persistent: false,
@@ -1117,7 +1113,7 @@ impl Connection<'_> {
                             }
                         }
                         ipc::Data::FileReadSkipped { id, file_num, err, conn_id } => {
-                            if conn_id == conn.inner.id() && conn.cm_read_job_ids.contains(&id) {
+                            if conn_id == conn.inner.id() && conn.cm_reads.ready(id) {
                                 conn.send(fs::new_skip_error(id, err, file_num)).await;
                             }
                         }
@@ -2556,7 +2552,7 @@ impl Connection<'_> {
     fn cancel_file_transfers(&mut self) {
         self.delayed_read_dir = None;
         for cancel in file_cancellations(
-            &mut self.cm_read_job_ids,
+            &mut self.cm_reads.active,
             &self.cm_write_job_ids,
             self.inner.id(),
         ) {
@@ -2575,7 +2571,7 @@ impl Connection<'_> {
     }
 
     fn transfer_id_in_use(&self, id: i32) -> bool {
-        self.cm_read_job_ids.contains(&id)
+        self.cm_reads.active.contains(&id)
             || self.cm_write_job_ids.contains(&id)
             || fs::get_job_immutable(id, &self.read_jobs).is_some()
     }
@@ -3948,8 +3944,7 @@ impl Connection<'_> {
                                         );
                                         if crate::common::need_fs_cm_send_files() {
                                             // Delegate file reading to CM on Windows
-                                            self.cm_read_job_ids.insert(id);
-                                            self.send_fs(ipc::FS::ReadFile {
+                                            let request = ipc::FS::ReadFile {
                                                 path,
                                                 id,
                                                 file_num: s.file_num,
@@ -3958,7 +3953,12 @@ impl Connection<'_> {
                                                 overwrite_detection: od,
                                                 pipelined: true,
                                                 skip_unreadable: s.skip_unreadable,
-                                            });
+                                            };
+                                            if self.tx_to_cm.send(ipc::Data::FS(request)).is_err() {
+                                                self.send(fs::new_error(id, "Connection manager unavailable", s.file_num)).await;
+                                                return true;
+                                            }
+                                            self.cm_reads.requested(id);
                                         } else {
                                             // Handle file reading in Connection on non-Windows
                                             let data_source =
@@ -4078,7 +4078,7 @@ impl Connection<'_> {
                                 if self.cm_write_job_ids.contains(&c.id) {
                                     self.send_fs(ipc::FS::CancelWrite { id: c.id });
                                 }
-                                if self.cm_read_job_ids.remove(&c.id) {
+                                if self.cm_reads.active.remove(&c.id) {
                                     self.send_fs(ipc::FS::CancelRead {
                                         id: c.id,
                                         conn_id: self.inner.id(),
@@ -4096,7 +4096,7 @@ impl Connection<'_> {
                                 if r.union.is_none() {
                                     return true;
                                 }
-                                if self.cm_read_job_ids.contains(&r.id) {
+                                if self.cm_reads.ready(r.id) {
                                     // Forward to CM for CM-read jobs
                                     self.send_fs(ipc::FS::SendConfirmForRead {
                                         id: r.id,
@@ -5770,9 +5770,8 @@ impl Connection<'_> {
         _include_hidden: bool,
         result: Result<Vec<u8>, String>,
     ) {
-        // Check if this response is still expected (not stale/cancelled)
-        if !self.cm_read_job_ids.contains(&id) {
-            log::warn!(
+        if !self.cm_reads.accept_init(id) {
+            log::debug!(
                 "Received ReadJobInitResult for unknown or stale job id={}, ignoring",
                 id
             );
@@ -5781,7 +5780,7 @@ impl Connection<'_> {
 
         match result {
             Err(error) => {
-                self.cm_read_job_ids.remove(&id);
+                self.cm_reads.active.remove(&id);
                 self.send(fs::new_error(id, error, 0)).await;
             }
             Ok(dir_bytes) => {
@@ -5790,7 +5789,8 @@ impl Connection<'_> {
                     Ok(d) => d,
                     Err(e) => {
                         log::error!("Failed to parse FileDirectory: {}", e);
-                        self.cm_read_job_ids.remove(&id);
+                        self.cm_reads.active.remove(&id);
+                        self.send_fs(ipc::FS::CancelRead { id, conn_id: self.inner.id() });
                         self.send(fs::new_error(id, "internal error".to_string(), 0))
                             .await;
                         return;
@@ -5826,7 +5826,7 @@ impl Connection<'_> {
         compressed: bool,
     ) {
         // Check if the job is still valid (not cancelled)
-        if !self.cm_read_job_ids.contains(&id) {
+        if !self.cm_reads.ready(id) {
             log::debug!(
                 "Dropping file block for cancelled/unknown job id={}, file_num={}",
                 id,
@@ -5851,7 +5851,7 @@ impl Connection<'_> {
 
     async fn handle_file_read_done(&mut self, id: i32, file_num: i32) {
         // Drop stale completions for cancelled/unknown jobs
-        if !self.cm_read_job_ids.remove(&id) {
+        if !self.cm_reads.finish(id) {
             log::debug!(
                 "Dropping FileReadDone for cancelled/unknown job id={}, file_num={}",
                 id,
@@ -5874,7 +5874,7 @@ impl Connection<'_> {
 
     async fn handle_file_read_error(&mut self, id: i32, file_num: i32, err: String) {
         // Drop stale errors for cancelled/unknown jobs
-        if !self.cm_read_job_ids.remove(&id) {
+        if !self.cm_reads.finish(id) {
             log::debug!(
                 "Dropping FileReadError for cancelled/unknown job id={}, file_num={}",
                 id,
@@ -5889,7 +5889,7 @@ impl Connection<'_> {
 
     async fn handle_file_digest_from_cm(&mut self, digest: FileTransferDigest) {
         // Check if the job is still valid (not cancelled)
-        if !self.cm_read_job_ids.contains(&digest.id) {
+        if !self.cm_reads.ready(digest.id) {
             log::debug!(
                 "Dropping digest for cancelled/unknown job id={}, file_num={}",
                 digest.id,
@@ -6754,6 +6754,40 @@ fn allow_file_channel(authorized: bool, file: bool, peer_enabled: bool, file_ses
 fn is_printer_send(action: &FileAction) -> bool {
     matches!(action.union.as_ref(), Some(file_action::Union::Send(s))
         if JobType::from_proto(s.file_type) == JobType::Printer)
+}
+
+// Each ReadFile queues exactly one ReadJobInitResult before its first block.
+// The FIFO boundary also works with old CMs. Cancellation (including permission
+// revocation) releases the ID, but its outstanding init must still be consumed.
+#[derive(Default)]
+struct CmReads {
+    active: HashSet<i32>,
+    pending: HashMap<i32, usize>,
+}
+
+impl CmReads {
+    fn requested(&mut self, id: i32) {
+        self.active.insert(id);
+        *self.pending.entry(id).or_default() += 1;
+    }
+
+    fn accept_init(&mut self, id: i32) -> bool {
+        let Some(count) = self.pending.get_mut(&id) else { return false };
+        *count -= 1;
+        if *count != 0 {
+            return false;
+        }
+        self.pending.remove(&id);
+        self.active.contains(&id)
+    }
+
+    fn ready(&self, id: i32) -> bool {
+        self.active.contains(&id) && !self.pending.contains_key(&id)
+    }
+
+    fn finish(&mut self, id: i32) -> bool {
+        self.ready(id) && self.active.remove(&id)
+    }
 }
 
 fn file_cancellations(
@@ -7965,6 +7999,51 @@ mod test {
         assert!(is_printer_send(printer.file_action()));
         assert!(!is_printer_send(generic.file_action()));
         assert!(!is_printer_send(&FileAction::new()));
+    }
+
+    #[test]
+    fn reused_cm_read_id_waits_for_its_own_init_before_data_or_terminal_messages() {
+        let mut reads = CmReads::default();
+        reads.requested(7);
+        assert!(reads.accept_init(7));
+        assert!(reads.ready(7));
+        assert!(reads.active.remove(&7));
+        reads.requested(7);
+        // The old block must still be acknowledged, but it and a stale Done
+        // or Error cannot reach the peer or release the replacement request.
+        assert!(!reads.ready(7));
+        assert!(!reads.finish(7));
+        assert!(reads.active.contains(&7));
+        assert!(reads.accept_init(7));
+        assert!(!reads.accept_init(7));
+        assert!(reads.ready(7));
+        assert!(reads.finish(7));
+        assert!(!reads.finish(7));
+        assert!(reads.active.is_empty() && reads.pending.is_empty());
+    }
+
+    #[test]
+    fn cm_init_results_drain_in_order_across_early_cancel_and_permission_revocation() {
+        let mut reads = CmReads::default();
+        reads.requested(7);
+        assert!(reads.active.remove(&7));
+        reads.requested(7);
+        reads.requested(8);
+        let cancelled = file_cancellations(&mut reads.active, &HashSet::new(), 11);
+        assert_eq!(cancelled.len(), 2);
+        reads.requested(7);
+        reads.requested(9);
+        assert!(!reads.accept_init(7));
+        assert!(!reads.accept_init(7));
+        assert!(!reads.accept_init(8));
+        assert!(!reads.pending.contains_key(&8));
+        assert!(!reads.ready(7));
+        assert!(!reads.finish(7));
+        assert!(reads.accept_init(7));
+        assert!(reads.ready(7) && !reads.ready(9));
+        assert!(reads.accept_init(9));
+        assert!(reads.finish(7) && reads.finish(9));
+        assert!(reads.active.is_empty() && reads.pending.is_empty());
     }
 
     #[test]
