@@ -85,6 +85,129 @@ pub fn check_clipboard(
     Some(msg)
 }
 
+/// OLE offers formats before flushing their data. Opening the clipboard during
+/// that interval can block the writer and send several copies of one change.
+#[cfg(target_os = "windows")]
+pub fn settled_clipboard_seq(last_read: u32) -> Option<u32> {
+    use std::time::Instant;
+    use winapi::um::winuser::{
+        GetClipboardSequenceNumber, GetOpenClipboardWindow, IsClipboardFormatAvailable, CF_HDROP,
+    };
+
+    let seq = unsafe { GetClipboardSequenceNumber() };
+    // Zero means sequence numbers are unavailable. Never deduplicate it.
+    if seq != 0 && seq == last_read {
+        return None;
+    }
+    // File descriptors are sent immediately. Delaying the text accompanying
+    // a file copy can replace the peer's file clipboard with that text.
+    let has_files = || unsafe { IsClipboardFormatAvailable(CF_HDROP) } != 0;
+    if has_files() || !is_ole_clipboard_owner() {
+        return Some(seq);
+    }
+    let start = Instant::now();
+    wait_for_ole_flush(seq, || {
+        std::thread::sleep(Duration::from_millis(20));
+        let current = unsafe { GetClipboardSequenceNumber() };
+        if !is_ole_clipboard_owner() || has_files() {
+            return ClipboardPoll::Replaced(unsafe { GetClipboardSequenceNumber() });
+        }
+        ClipboardPoll::Ole {
+            elapsed: start.elapsed(),
+            seq: current,
+            open: !unsafe { GetOpenClipboardWindow() }.is_null(),
+        }
+    })
+}
+
+#[cfg(target_os = "windows")]
+fn is_ole_clipboard_owner() -> bool {
+    use winapi::um::winuser::{GetClassNameW, GetClipboardOwner};
+    let owner = unsafe { GetClipboardOwner() };
+    if owner.is_null() {
+        return false;
+    }
+    let mut class = [0u16; 32];
+    let len = unsafe { GetClassNameW(owner, class.as_mut_ptr(), class.len() as _) };
+    len > 0
+        && class[..len as usize]
+            .iter()
+            .copied()
+            .eq("CLIPBRDWNDCLASS".encode_utf16())
+}
+
+#[cfg(any(target_os = "windows", test))]
+enum ClipboardPoll {
+    Replaced(u32),
+    Ole {
+        elapsed: Duration,
+        seq: u32,
+        open: bool,
+    },
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn wait_for_ole_flush(mut seq: u32, mut poll: impl FnMut() -> ClipboardPoll) -> Option<u32> {
+    let mut stable_since = Duration::ZERO;
+    loop {
+        match poll() {
+            // A new writer's notification will handle the new sequence.
+            ClipboardPoll::Replaced(current) => return (current == seq).then_some(seq),
+            ClipboardPoll::Ole {
+                elapsed,
+                seq: current,
+                open,
+            } => {
+                // Rendering can keep the clipboard open without advancing its number.
+                if current != seq || open {
+                    stable_since = elapsed;
+                    seq = current;
+                }
+                if elapsed >= Duration::from_secs(2)
+                    || elapsed - stable_since >= Duration::from_millis(200)
+                {
+                    return Some(seq);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod ole_tests {
+    use super::{wait_for_ole_flush, ClipboardPoll, Duration};
+
+    fn ole(ms: u64, seq: u32, open: bool) -> ClipboardPoll {
+        ClipboardPoll::Ole {
+            elapsed: Duration::from_millis(ms),
+            seq,
+            open,
+        }
+    }
+
+    #[test]
+    fn ole_requires_a_quiet_closed_interval_after_each_change() {
+        let mut samples = [
+            ole(180, 1, true),
+            ole(200, 1, false),
+            ole(360, 2, false),
+            ole(540, 2, false),
+            ole(560, 2, false),
+        ]
+        .into_iter();
+        assert_eq!(wait_for_ole_flush(1, || samples.next().unwrap()), Some(2));
+        assert_eq!(samples.len(), 0);
+    }
+
+    #[test]
+    fn ole_wait_is_bounded_and_defers_a_new_writer() {
+        let mut samples = [ole(1980, 3, true), ole(2000, 4, true)].into_iter();
+        assert_eq!(wait_for_ole_flush(1, || samples.next().unwrap()), Some(4));
+        assert_eq!(wait_for_ole_flush(1, || ClipboardPoll::Replaced(2)), None);
+        assert_eq!(wait_for_ole_flush(1, || ClipboardPoll::Replaced(1)), Some(1));
+    }
+}
+
 #[cfg(target_os = "linux")]
 pub fn peek_clipboard(
     ctx: &mut Option<ClipboardContext>,
