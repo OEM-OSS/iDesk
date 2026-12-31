@@ -22,6 +22,7 @@ import 'input_modifier_utils.dart';
 import 'local_flutter_shortcuts.dart';
 import 'relative_mouse_model.dart';
 import 'wheel_notch_accumulator.dart';
+import 'wheel_page_scroll.dart';
 import '../common.dart';
 import '../consts.dart';
 
@@ -1985,7 +1986,7 @@ class InputModel {
     if (isViewOnly) return;
     if (isViewCamera) return;
     if (e is PointerScrollEvent) {
-      final delta = e.scrollDelta;
+      final delta = windowsWheelDelta(e.scrollDelta);
       if (_sendWheelNotchParts(delta)) return;
       final rawDx = delta.dx;
       final rawDy = delta.dy;
