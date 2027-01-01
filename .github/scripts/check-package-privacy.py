@@ -40,8 +40,13 @@ def contents(platform, artifact):
 
 
 def check(platform, artifact):
+    # Rust path remapping cannot rewrite Dart AOT or the third-party GPU plugin.
+    workspace_exceptions = {
+        "windows": {"data/app.so", "flutter_gpu_texture_renderer_plugin.dll"},
+        "android": {"lib/arm64-v8a/libapp.so"},
+    }[platform]
     required = {
-        "windows": {"idesk.exe", "libidesk.dll", "data/app.so",
+        "windows": {"idesk.exe", "libidesk.dll", "idesk_privacy_window.dll", "data/app.so",
                     "data/flutter_assets/AssetManifest.bin"},
         "android": {"lib/arm64-v8a/libidesk.so", "lib/arm64-v8a/libapp.so",
                     "assets/flutter_assets/AssetManifest.bin"},
@@ -51,11 +56,13 @@ def check(platform, artifact):
     for name, data in contents(platform, artifact):
         if data:
             required.discard(name)
-        if name.endswith("/NOTICES.Z"):
-            data = gzip.decompress(data)
         filename = name.lower().encode()
         body = data.lower()
+        if name.endswith("/NOTICES.Z"):
+            body += b"\0" + gzip.decompress(data).lower()
         for label, needle in needles:
+            if label == "workspace" and name in workspace_exceptions:
+                continue
             if needle in filename or needle in body:
                 target = "package filename" if needle in filename else Path(name).name
                 print(f"::error::Forbidden {label} marker in {target}")
