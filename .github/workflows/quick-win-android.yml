@@ -724,7 +724,20 @@ jobs:
           chmod +x ~/.cargo/bin/cargo-ndk
           sysroot="$(rustc --print sysroot)"
           test -n "$sysroot"
-          export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$GITHUB_WORKSPACE=/s --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/c --remap-path-prefix=$sysroot=/r"
+          # Vendored OpenSSL embeds its install prefix independently of rustc.
+          target_dir="/tmp/t"
+          rm -rf "$target_dir"
+          mkdir -p ./target
+          mv ./target "$target_dir"
+          ln -s "$target_dir" ./target
+          trap 'if [ -L ./target ] && [ -d "$target_dir" ]; then rm -f ./target && mv "$target_dir" ./target; fi' EXIT
+          for out_file in "$target_dir"/release/build/*/output "$target_dir"/aarch64-linux-android/release/build/*/output; do
+            if [ -f "$out_file" ] && grep -qF "$GITHUB_WORKSPACE" "$out_file"; then
+              rm -rf "$(dirname "$out_file")"
+            fi
+          done
+          export CARGO_TARGET_DIR="$target_dir"
+          export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$GITHUB_WORKSPACE=/s --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/c --remap-path-prefix=$sysroot=/r --remap-path-prefix=$target_dir=/t"
           cargo ndk --platform 21 --target aarch64-linux-android build --locked --release --lib --features flutter,hwcodec
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           cp ./target/aarch64-linux-android/release/libidesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/libidesk.so

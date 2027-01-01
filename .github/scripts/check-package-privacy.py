@@ -3,6 +3,7 @@
 import gzip
 import os
 from pathlib import Path
+import re
 import sys
 from zipfile import ZipFile
 
@@ -39,6 +40,25 @@ def contents(platform, artifact):
                     yield entry.filename, apk.read(entry)
 
 
+def report_workspace_matches(data, body, needles):
+    pattern = b"|".join(re.escape(value) for label, value in needles if label == "workspace")
+    count = 0
+    first = []
+    for hit in re.finditer(pattern, body):
+        count += 1
+        # The sixth match bounds the fifth sample if two paths are adjacent.
+        if count <= 6:
+            first.append(hit)
+    print(f"Workspace matches: {count}")
+    for i, hit in enumerate(first[:5]):
+        wide = b"\0" in hit[0]
+        end = hit.end() + (192 if wide else 96)
+        if i + 1 < len(first):
+            end = min(end, first[i + 1].start())
+        tail = data[hit.end():end].decode("utf-16le" if wide else "ascii", errors="replace")
+        print("<workspace>" + re.match(r"[ -~]*", tail)[0])
+
+
 def check(platform, artifact):
     # Rust path remapping cannot rewrite Dart AOT or the third-party GPU plugin.
     workspace_exceptions = {
@@ -57,15 +77,17 @@ def check(platform, artifact):
         if data:
             required.discard(name)
         filename = name.lower().encode()
-        body = data.lower()
         if name.endswith("/NOTICES.Z"):
-            body += b"\0" + gzip.decompress(data).lower()
+            data += b"\0" + gzip.decompress(data)
+        body = data.lower()
         for label, needle in needles:
             if label == "workspace" and name in workspace_exceptions:
                 continue
             if needle in filename or needle in body:
                 target = "package filename" if needle in filename else Path(name).name
                 print(f"::error::Forbidden {label} marker in {target}")
+                if label == "workspace" and needle in body:
+                    report_workspace_matches(data, body, needles)
                 failed = True
                 break
     if required:
