@@ -1,7 +1,6 @@
 # iDesk
 
-Open a successful [Quick Build](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml)
-run for the Windows x64 and Android arm64 downloads.
+Open a successful **Quick Build** run for the Windows x64 and Android arm64 downloads.
 Read the [privacy information](../PRIVACY.md) before sharing a screen or connecting
 to a server. Only accept remote access requests from people you trust.
 

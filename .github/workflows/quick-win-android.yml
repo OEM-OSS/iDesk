@@ -401,6 +401,19 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
+          $cargoHome = if ($env:CARGO_HOME) { $env:CARGO_HOME } else { Join-Path $env:USERPROFILE '.cargo' }
+          $sysroot = rustc --print sysroot
+          if ($LASTEXITCODE -ne 0 -or !$sysroot) { throw "Missing Rust sysroot" }
+          # RUSTFLAGS takes precedence over the MSVC flags in .cargo/config.toml.
+          if (!$env:RUSTFLAGS) { $env:RUSTFLAGS = '-Ctarget-feature=+crt-static' }
+          $roots = @{ '/s' = $env:GITHUB_WORKSPACE; '/c' = $cargoHome; '/r' = $sysroot }
+          foreach ($dest in $roots.Keys) {
+            $path = $roots[$dest].Replace('/', '\')
+            if (!$path -or $path -match '\s') { throw "Invalid runner path for Rust flags" }
+            $env:RUSTFLAGS += " --remap-path-prefix=$path=$dest --remap-path-prefix=$($path.Replace('\', '/'))=$dest"
+          }
+          # The portable EXE packer invokes Cargo again later in this job.
+          "RUSTFLAGS=$env:RUSTFLAGS" >> $env:GITHUB_ENV
           python3 .\build.py --portable --flutter --skip-portable-pack --hwcodec --vram
           if ($LASTEXITCODE -ne 0) { throw "build.py failed with exit code $LASTEXITCODE" }
           Move-Item -Path ./flutter/build/windows/x64/runner/Release -Destination ./rustdesk
@@ -497,6 +510,10 @@ jobs:
             echo "file_size=${FILE_SIZE}"
             echo "sha256=${FILE_SHA256}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Check Windows payload and EXE for private markers
+        shell: pwsh
+        run: python3 .github/scripts/check-package-privacy.py windows "${{ steps.prepare_win.outputs.exe_path }}"
 
       - name: Upload Windows x86-x64 EXE
         id: upload_win
@@ -705,6 +722,9 @@ jobs:
             cargo install cargo-ndk --version ${{ env.CARGO_NDK_VERSION }} --locked
           fi
           chmod +x ~/.cargo/bin/cargo-ndk
+          sysroot="$(rustc --print sysroot)"
+          test -n "$sysroot"
+          export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$GITHUB_WORKSPACE=/s --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/c --remap-path-prefix=$sysroot=/r"
           cargo ndk --platform 21 --target aarch64-linux-android build --locked --release --lib --features flutter,hwcodec
           mkdir -p ./flutter/android/app/src/main/jniLibs/arm64-v8a
           cp ./target/aarch64-linux-android/release/libidesk.so ./flutter/android/app/src/main/jniLibs/arm64-v8a/libidesk.so
@@ -808,6 +828,9 @@ jobs:
             echo "sha256=${FILE_SHA256}"
             echo "sign_mode=${SIGN_MODE}"
           } >> "$GITHUB_OUTPUT"
+
+      - name: Check Android APK contents for private markers
+        run: python3 .github/scripts/check-package-privacy.py android "${{ steps.prepare_apk.outputs.apk_path }}"
 
       - name: Upload Android arm64-v8a APK
         id: upload_apk

@@ -16,7 +16,7 @@ struct Fixture {
 }
 
 fn artifact() -> Value {
-    json!({"platform":"windows","arch":"x86_64","format":"exe","url":"https://github.com/OEM-OSS/iDesk/releases/download/v1.4.6/idesk-1.4.6-x86_64.exe","file_name":"idesk-1.4.6-x86_64.exe","size":123456,"sha256":SHA256})
+    json!({"platform":"windows","arch":"x86_64","format":"exe","url":"https://github.com/acme/app/releases/download/v1.4.6/idesk-1.4.6-x86_64.exe","file_name":"idesk-1.4.6-x86_64.exe","size":123456,"sha256":SHA256})
 }
 
 fn metadata() -> Value {
@@ -86,7 +86,7 @@ fn verify_with_query(
             requirements: requirements(*query),
             expected_package_id: PUBLIC_UPDATE_PACKAGE_ID,
             artifact_url_policy: ArtifactUrlPolicy::ExactPrefix(
-                "https://github.com/OEM-OSS/iDesk/releases/download/v1.4.6/",
+                "https://github.com/acme/app/releases/download/v1.4.6/",
             ),
             trusted_keys: &trusted_keys,
         },
@@ -135,8 +135,8 @@ fn rejects_schema_policy_artifact_and_url_mismatches() {
         ("package_id", json!("custom"), false), ("signature_key_id", json!("different-key"), false),
         ("arch", json!("x86"), true),
         ("sha256", json!("not-a-sha256"), true),
-        ("url", json!("https://github.com/OEM-OSS/iDesk/releases/download/v1.4.7/idesk-1.4.6-x86_64.exe"), true),
-        ("url", json!("https://github.com/OEM-OSS/iDesk/releases/download/v1.4.6/other.exe"), true),
+        ("url", json!("https://github.com/acme/app/releases/download/v1.4.7/idesk-1.4.6-x86_64.exe"), true),
+        ("url", json!("https://github.com/acme/app/releases/download/v1.4.6/other.exe"), true),
     ];
     for (key, value, artifact_field) in cases {
         let mut metadata = metadata();
@@ -160,7 +160,7 @@ fn rejects_artifact_file_name_path_components() {
         let mut invalid_metadata = metadata();
         invalid_metadata["artifacts"][0]["file_name"] = json!(file_name);
         invalid_metadata["artifacts"][0]["url"] = json!(format!(
-            "https://github.com/OEM-OSS/iDesk/releases/download/v1.4.6/{file_name}"
+            "https://github.com/acme/app/releases/download/v1.4.6/{file_name}"
         ));
         let fixture = sign_fixture(invalid_metadata, KEY_ID);
 
@@ -175,14 +175,14 @@ fn rejects_artifact_file_name_path_components() {
 #[test]
 fn verifies_metadata_generated_by_python_release_script_fixture() {
     const PYTHON_KEY_ID: &str = "python-test-ed25519-main";
-    let metadata = br#"{"schema_version":1,"app":"idesk","package_id":"idesk","version":"1.4.6","release_id":"v1.4.6","published_at":"2026-05-14T00:00:00Z","signature_key_id":"python-test-ed25519-main","artifacts":[{"platform":"windows","arch":"x86_64","format":"exe","url":"https://github.com/OEM-OSS/iDesk/releases/download/v1.4.6/idesk-1.4.6-x86_64.exe","file_name":"idesk-1.4.6-x86_64.exe","size":5,"sha256":"3fe4d23c1863b59871aa1f52aacd9505e19a428e22accdf6d5c47ec20f2925c3"}]}"#;
-    let signature = br#"{"schema_version":1,"algorithm":"ed25519","key_id":"python-test-ed25519-main","signature":"xd15tSI98x3KBOt2xSLnJ5O8IdorcRYpO0nJAuLQFGGOJl8n8Dq2S5imL+s0z90cN/NJWrWph2rJJLvQc9qzCg=="}"#;
+    let metadata = br#"{"schema_version":1,"app":"idesk","package_id":"idesk","version":"1.4.6","release_id":"v1.4.6","published_at":"2026-05-14T00:00:00Z","signature_key_id":"python-test-ed25519-main","artifacts":[{"platform":"windows","arch":"x86_64","format":"exe","url":"https://github.com/acme/app/releases/download/v1.4.6/idesk-1.4.6-x86_64.exe","file_name":"idesk-1.4.6-x86_64.exe","size":5,"sha256":"3fe4d23c1863b59871aa1f52aacd9505e19a428e22accdf6d5c47ec20f2925c3"}]}"#;
+    let signature = br#"{"schema_version":1,"algorithm":"ed25519","key_id":"python-test-ed25519-main","signature":"P3d+hRJ2MXJyHNMz52kDzMEhYFYK/Rp0aVw764/QDUa9vNzv/XsPj181F108gEFVLZucQLCKJM3qCOtp48B6Bw=="}"#;
     let trusted_key = TrustedUpdateKey {
         key_id: PYTHON_KEY_ID,
         algorithm: "ed25519",
         public_key: [
-            3, 161, 7, 191, 243, 206, 16, 190, 29, 112, 221, 24, 231, 75, 192, 153, 103, 228, 214,
-            48, 155, 165, 13, 95, 29, 220, 134, 100, 18, 85, 49, 184,
+            84, 104, 203, 48, 139, 77, 31, 105, 102, 34, 66, 96, 56, 234, 26, 133, 94, 248, 22,
+            165, 29, 69, 255, 150, 128, 250, 10, 90, 103, 83, 7, 221,
         ],
     };
 
@@ -194,7 +194,7 @@ fn verifies_metadata_generated_by_python_release_script_fixture() {
             requirements: requirements(query()),
             expected_package_id: PUBLIC_UPDATE_PACKAGE_ID,
             artifact_url_policy: ArtifactUrlPolicy::ExactPrefix(
-                "https://github.com/OEM-OSS/iDesk/releases/download/v1.4.6/",
+                "https://github.com/acme/app/releases/download/v1.4.6/",
             ),
             trusted_keys: &trusted_keys,
         },

@@ -2,7 +2,6 @@
 name = "idesk"
 version = "1.5.7"
 authors = ["iDesk contributors"]
-repository = "https://github.com/OEM-OSS/iDesk"
 edition = "2021"
 build= "build.rs"
 description = "iDesk Remote Desktop"

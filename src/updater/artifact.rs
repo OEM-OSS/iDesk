@@ -1,5 +1,8 @@
 use crate::{
-    common::{display_version_from_release_id, release_id_from_update_url},
+    common::{
+        display_version_from_release_id, release_id_from_update_url, update_release_path,
+        UPDATE_REPOSITORY,
+    },
     hbbs_http::create_http_client_with_url_strict,
     update_metadata::{UpdateArtifactQuery, UpdateMetadataRequirements, VerifiedUpdateArtifact},
 };
@@ -100,10 +103,13 @@ pub(super) fn verified_update_artifact_from_release_page_url(
     if !crate::update_metadata::online_updates_enabled() {
         bail!("Online updates are disabled for this build");
     }
+    let Some(repository) = UPDATE_REPOSITORY else {
+        bail!("No update repository configured");
+    };
     let release_id = release_id_from_update_url(update_url)?;
     let display_version = display_version_from_release_id(&release_id)?;
     let expected_artifact_url_prefix =
-        format!("https://github.com/OEM-OSS/iDesk/releases/download/{release_id}/");
+        format!("https://github.com/{repository}/releases/download/{release_id}/");
     let metadata_url = format!("{expected_artifact_url_prefix}idesk-update.json");
     let signature_url = format!("{metadata_url}.sig");
     let metadata_bytes = fetch_update_sidecar_bytes(&metadata_url)?;
@@ -151,36 +157,13 @@ fn read_limited_response_bytes<R: Read>(
 }
 
 pub fn get_update_download_file_from_url(url: &str) -> Option<PathBuf> {
-    let parsed = url::Url::parse(url).ok()?;
-    // Check the raw prefix before Url normalizes default ports.
-    if !url.starts_with("https://github.com/")
-        || parsed.scheme() != "https"
-        || parsed.host_str() != Some("github.com")
-        || !parsed.username().is_empty()
-        || parsed.password().is_some()
-        || parsed.port().is_some()
-        || parsed.query().is_some()
-        || parsed.fragment().is_some()
-    {
-        return None;
-    }
+    download_file_for_repo(url, UPDATE_REPOSITORY)
+}
 
-    let mut segments = parsed.path_segments()?;
-    let owner = segments.next()?;
-    let repo = segments.next()?;
-    let releases = segments.next()?;
-    let download = segments.next()?;
-    let tag = segments.next()?;
-    let filename = segments.next()?;
-
-    if owner != "OEM-OSS"
-        || repo != "iDesk"
-        || releases != "releases"
-        || download != "download"
-        || tag.is_empty()
-        || segments.next().is_some()
-        || !is_plain_update_filename(filename)
-    {
+fn download_file_for_repo(url: &str, repository: Option<&str>) -> Option<PathBuf> {
+    let path = update_release_path(url, repository)?.strip_prefix("download/")?;
+    let (tag, filename) = path.split_once('/')?;
+    if tag.is_empty() || !is_plain_update_filename(filename) {
         return None;
     }
 
@@ -216,10 +199,13 @@ mod tests {
 
     #[test]
     fn update_download_file_accepts_expected_github_asset_urls() {
-        let file = get_update_download_file_from_url(
-            "https://github.com/OEM-OSS/iDesk/releases/download/1.4.0/idesk-1.4.0-x86_64.dmg",
-        )
-        .expect("valid GitHub release asset URL");
+        let url = "https://github.com/acme/app/releases/download/1.4.0/idesk-1.4.0-x86_64.dmg";
+        assert!(download_file_for_repo(url, None).is_none());
+        if UPDATE_REPOSITORY.is_none() {
+            assert!(get_update_download_file_from_url(url).is_none());
+        }
+        let file = download_file_for_repo(url, Some("acme/app"))
+            .expect("valid GitHub release asset URL");
 
         assert_eq!(
             file.file_name().and_then(|name| name.to_str()),
@@ -230,20 +216,22 @@ mod tests {
     #[test]
     fn update_download_file_rejects_untrusted_or_malformed_urls() {
         for url in [
-            "http://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe",
+            "http://github.com/acme/app/releases/download/1/idesk.exe",
             "https://example.com/idesk.exe",
-            "https://github.com/idesk/idesk/releases/download/1/idesk.exe",
+            "https://github.com/acme/other/releases/download/1/idesk.exe",
             "https://github.com/other/project/releases/download/1/idesk.exe",
-            "https://github.com/OEM-OSS/iDesk/releases/download/1/",
-            "https://github.com/OEM-OSS/iDesk/releases/download/1/nested/idesk.exe",
-            "https://github.com/OEM-OSS/iDesk/releases/download/1/C:idesk.exe",
-            "https://user@github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe",
-            "https://github.com:443/OEM-OSS/iDesk/releases/download/1/idesk.exe",
-            "https://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe?download=1",
-            "https://github.com/OEM-OSS/iDesk/releases/download/1/idesk.exe#download",
+            "https://github.com/acme/app/releases/download/1/",
+            "https://github.com/acme/app/releases/download/1/nested/idesk.exe",
+            "https://github.com/acme/app/releases/download/1/C:idesk.exe",
+            "https://github.com/acme/app/releases/download/1/nested%2Fidesk.exe",
+            "https://github.com/acme/app/releases/download/1/nested/../idesk.exe",
+            "https://user@github.com/acme/app/releases/download/1/idesk.exe",
+            "https://github.com:443/acme/app/releases/download/1/idesk.exe",
+            "https://github.com/acme/app/releases/download/1/idesk.exe?download=1",
+            "https://github.com/acme/app/releases/download/1/idesk.exe#download",
             "not a url",
         ] {
-            assert!(get_update_download_file_from_url(url).is_none(), "{url}");
+            assert!(download_file_for_repo(url, Some("acme/app")).is_none(), "{url}");
         }
     }
 }

@@ -1,7 +1,7 @@
 // Mainly from [MobileShell](https://github.com/ADeltaX/MobileShell)
 
 // Derived from the MIT-licensed window component at ecd8d6a139eee76845ea66423fb739af450fda90.
-// See LICENSE. The privacy notice is drawn from iDesk's own resources.
+// The privacy notice is drawn from iDesk's own resources.
 
 #include "privacy_notice.h"
 #include <algorithm>

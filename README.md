@@ -1,9 +1,8 @@
 <p align="center">
   <img src="res/logo-header.svg" width="260" alt="iDesk"><br>
-  <a href="https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml">Quick Build</a> ·
+  <a href=".github/workflows/quick-win-android.yml">Quick Build</a> ·
   <a href="flutter/README.md#server-settings">Server settings</a> ·
-  <a href="PRIVACY.md">Privacy</a> ·
-  <a href="LICENCE">License</a>
+  <a href="PRIVACY.md">Privacy</a>
 </p>
 
 [<a href="docs/README-UA.md">Українська</a>] | [<a href="docs/README-CS.md">česky</a>] | [<a href="docs/README-ZH.md">中文</a>] | [<a href="docs/README-HU.md">Magyar</a>] | [<a href="docs/README-ES.md">Español</a>] | [<a href="docs/README-FA.md">فارسی</a>] | [<a href="docs/README-FR.md">Français</a>] | [<a href="docs/README-DE.md">Deutsch</a>] | [<a href="docs/README-PL.md">Polski</a>] | [<a href="docs/README-ID.md">Indonesian</a>] | [<a href="docs/README-FI.md">Suomi</a>] | [<a href="docs/README-ML.md">മലയാളം</a>] | [<a href="docs/README-JP.md">日本語</a>] | [<a href="docs/README-NL.md">Nederlands</a>] | [<a href="docs/README-IT.md">Italiano</a>] | [<a href="docs/README-RU.md">Русский</a>] | [<a href="docs/README-PTPT.md">Português (Portugal)</a>] | [<a href="docs/README-PTBR.md">Português (Brasil)</a>] | [<a href="docs/README-EO.md">Esperanto</a>] | [<a href="docs/README-KR.md">한국어</a>] | [<a href="docs/README-AR.md">العربي</a>] | [<a href="docs/README-VN.md">Tiếng Việt</a>] | [<a href="docs/README-DA.md">Dansk</a>] | [<a href="docs/README-GR.md">Ελληνικά</a>] | [<a href="docs/README-TR.md">Türkçe</a>] | [<a href="docs/README-NO.md">Norsk</a>] | [<a href="docs/README-RO.md">Română</a>] | [<a href="docs/README-KA.md">ქართული</a>]
@@ -31,8 +30,7 @@ The application ID is `com.idesk.tunnel`. Direct IP connections default to TCP
 Local discovery uses UDP `21219`. These local defaults do not change the ports
 used by your ID or relay server.
 
-Open a successful [Quick Build](https://github.com/OEM-OSS/iDesk/actions/workflows/quick-win-android.yml)
-run to download the Windows x64 EXE or Android arm64 APK from its summary.
+Open a successful **Quick Build** run to download the Windows x64 EXE or Android arm64 APK from its summary.
 Sign in to GitHub to download the artifacts before they expire.
 
 ## Source tree
@@ -46,15 +44,17 @@ Sign in to GitHub to download the artifacts before they expire.
 
 ## Origin and license
 
-iDesk is derived from [RustDesk 1.5.5](https://github.com/rustdesk/rustdesk/tree/1.5.5)
+iDesk is derived from RustDesk 1.5.5
 and includes modifications by the iDesk contributors. The client is distributed under the
-[GNU Affero General Public License v3](LICENCE). Third-party components retain their
+GNU Affero General Public License v3. Third-party components retain their
 own credits and license terms.
 
 <details>
 <summary>Historical Linux, Sciter and Docker development examples</summary>
 
 These examples reflect older toolchains. Refer to Quick Build for current dependency versions.
+Set `IDESK_REPOSITORY` and `VCPKG_REPOSITORY` to the clone URLs you use.
+For Sciter, set `SCITER_SDK` to your local SDK directory.
 
 ## How to Build on Linux
 
@@ -87,7 +87,7 @@ sudo pacman -Syu --needed unzip git cmake gcc curl wget yasm nasm zip make pkg-c
 ### Install vcpkg
 
 ```sh
-git clone https://github.com/microsoft/vcpkg
+git clone "$VCPKG_REPOSITORY" vcpkg
 cd vcpkg
 git checkout 2023.04.15
 cd ..
@@ -114,11 +114,10 @@ cd
 ```sh
 curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 source $HOME/.cargo/env
-git clone --recurse-submodules https://github.com/OEM-OSS/iDesk
+git clone --recurse-submodules "$IDESK_REPOSITORY" iDesk
 cd iDesk
 mkdir -p target/debug
-wget https://raw.githubusercontent.com/c-smile/sciter-sdk/master/bin.lnx/x64/libsciter-gtk.so
-mv libsciter-gtk.so target/debug
+cp "$SCITER_SDK/bin.lnx/x64/libsciter-gtk.so" target/debug/
 VCPKG_ROOT=$HOME/vcpkg cargo run
 ```
 
@@ -127,7 +126,7 @@ VCPKG_ROOT=$HOME/vcpkg cargo run
 Begin by cloning the repository and building the Docker container:
 
 ```sh
-git clone https://github.com/OEM-OSS/iDesk
+git clone "$IDESK_REPOSITORY" iDesk
 cd iDesk
 git submodule update --init --recursive
 docker build -t "idesk-builder" .

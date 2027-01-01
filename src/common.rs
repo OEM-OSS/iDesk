@@ -1073,50 +1073,50 @@ pub fn check_software_update() {
     }
 }
 
-pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
-    let url = url::Url::parse(update_url)?;
-    if url.scheme() != "https" || url.host_str() != Some("github.com") {
-        bail!(
-            "Update URL is not a GitHub HTTPS release URL: {}",
-            update_url
-        );
-    }
-    if url_has_explicit_port(update_url)
-        || url.port().is_some()
-        || !url.username().is_empty()
-        || url.password().is_some()
+pub(crate) const UPDATE_REPOSITORY: Option<&str> = option_env!("IDESK_UPDATE_REPO");
+
+pub(crate) fn update_release_path<'a>(raw: &'a str, repository: Option<&str>) -> Option<&'a str> {
+    let repository = repository?;
+    let (owner, repo) = repository.split_once('/')?;
+    if owner.is_empty()
+        || owner.starts_with('-')
+        || owner.ends_with('-')
+        || !owner.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+        || matches!(repo, "" | "." | "..")
+        || !repo
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_' | b'.'))
     {
-        bail!(
-            "Update URL must not contain credentials or an explicit port: {}",
-            update_url
-        );
-    }
-    if url.query().is_some() || url.fragment().is_some() {
-        bail!(
-            "Update URL must not contain query or fragment: {}",
-            update_url
-        );
+        return None;
     }
 
-    let Some(segments) = url.path_segments() else {
-        bail!("Update URL has no path: {}", update_url);
-    };
-    let segments = segments.collect::<Vec<_>>();
-    let release_id = match segments.as_slice() {
-        ["OEM-OSS", "iDesk", "releases", "tag", release_id] => *release_id,
-        ["OEM-OSS", "iDesk", "releases", "tag", release_id, ""] => *release_id,
-        _ => bail!(
-            "Update URL is not an iDesk release tag URL: {}",
-            update_url
-        ),
-    };
-    if release_id.is_empty()
-        || release_id == "."
-        || release_id == ".."
-        || release_id.contains([' ', '/', '\\', '?', '#'])
-        || release_id.contains('%')
+    // Reject credentials, explicit ports and paths normalized by the URL parser.
+    let url = url::Url::parse(raw).ok()?;
+    if url.as_str() != raw
+        || url_has_explicit_port(raw)
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || raw.contains('%')
     {
-        bail!("Update URL has no release id: {}", update_url);
+        return None;
+    }
+    raw.strip_prefix("https://github.com/")?
+        .strip_prefix(repository)?
+        .strip_prefix("/releases/")
+}
+
+pub(crate) fn release_id_from_update_url(update_url: &str) -> ResultType<String> {
+    release_id_for_repo(update_url, UPDATE_REPOSITORY)
+}
+
+fn release_id_for_repo(update_url: &str, repository: Option<&str>) -> ResultType<String> {
+    let Some(tag) = update_release_path(update_url, repository).and_then(|p| p.strip_prefix("tag/"))
+    else {
+        bail!("Invalid or unconfigured update URL");
+    };
+    let release_id = tag.strip_suffix('/').unwrap_or(tag);
+    if matches!(release_id, "" | "." | "..") || release_id.contains([' ', '/', '\\', '?', '#']) {
+        bail!("Invalid update release ID");
     }
     Ok(release_id.to_owned())
 }
@@ -3279,13 +3279,42 @@ mod tests {
     }
 
     #[test]
-    fn parses_stable_idesk_release_url() {
-        let update_url = "https://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6";
+    fn update_urls_require_an_explicit_owner_and_repo() {
+        let url = "https://github.com/acme/app/releases/tag/v1.4.6";
+        assert!(release_id_for_repo(url, None).is_err());
+        if UPDATE_REPOSITORY.is_none() {
+            assert!(release_id_from_update_url(url).is_err());
+        }
+        for repo in [
+            "",
+            "acme",
+            "/app",
+            "acme/",
+            "acme/.",
+            "acme/..",
+            "acme/app/other",
+            "acme/app?x",
+            "acme/app#x",
+            "user@acme/app",
+            "acme/a%2Fb",
+            "acme/app ",
+        ] {
+            let raw = format!("https://github.com/{repo}/releases/tag/v1.4.6");
+            assert!(release_id_for_repo(&raw, Some(repo)).is_err(), "{repo}");
+        }
+    }
 
-        assert_eq!(release_id_from_update_url(update_url).unwrap(), "v1.4.6");
+    #[test]
+    fn parses_stable_idesk_release_url() {
+        let update_url = "https://github.com/acme/app/releases/tag/v1.4.6";
+
+        assert_eq!(
+            release_id_for_repo(update_url, Some("acme/app")).unwrap(),
+            "v1.4.6"
+        );
         assert_eq!(display_version_from_release_id("v1.4.6").unwrap(), "1.4.6");
         assert_eq!(
-            release_id_from_update_url(&format!("{update_url}/")).unwrap(),
+            release_id_for_repo(&format!("{update_url}/"), Some("acme/app")).unwrap(),
             "v1.4.6"
         );
     }
@@ -3293,21 +3322,23 @@ mod tests {
     #[test]
     fn rejects_untrusted_release_urls_and_unstable_versions() {
         for update_url in [
-            "http://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6",
-            "https://github.com:8443/OEM-OSS/iDesk/releases/tag/v1.4.6",
-            "https://github.com:443/OEM-OSS/iDesk/releases/tag/v1.4.6",
-            "https://user@github.com/OEM-OSS/iDesk/releases/tag/v1.4.6",
-            "https://example.com/OEM-OSS/iDesk/releases/tag/v1.4.6",
-            "https://github.com/other/iDesk/releases/tag/v1.4.6",
-            "https://github.com/OEM-OSS/other/releases/tag/v1.4.6",
-            "https://github.com/OEM-OSS/iDesk/releases/download/v1.4.6/idesk.exe",
-            "https://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6?x=1",
-            "https://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6#asset",
-            "https://github.com/OEM-OSS/iDesk/releases/tag/v1.4.6/extra",
-            "https://github.com/OEM-OSS/iDesk/releases/tag/v1%2F4%2F6",
-            "https://github.com/OEM-OSS/iDesk/releases/tag/%2e%2e",
+            "http://github.com/acme/app/releases/tag/v1.4.6",
+            "https://github.com:8443/acme/app/releases/tag/v1.4.6",
+            "https://github.com:443/acme/app/releases/tag/v1.4.6",
+            "https://user@github.com/acme/app/releases/tag/v1.4.6",
+            "https://example.com/acme/app/releases/tag/v1.4.6",
+            "https://github.com/other/app/releases/tag/v1.4.6",
+            "https://github.com/acme/other/releases/tag/v1.4.6",
+            "https://github.com/acme/app/releases/download/v1.4.6/idesk.exe",
+            "https://github.com/acme/app/releases/tag/v1.4.6?x=1",
+            "https://github.com/acme/app/releases/tag/v1.4.6#asset",
+            "https://github.com/acme/app/releases/tag/v1.4.6/extra",
+            "https://github.com/acme/app/releases/tag/v1%2F4%2F6",
+            "https://github.com/acme/app/releases/tag/%2e%2e",
+            "https://github.com/acme/app/releases/tag/extra/../v1.4.6",
+            "https://github.com/acme/application/releases/tag/v1.4.6",
         ] {
-            assert!(release_id_from_update_url(update_url).is_err());
+            assert!(release_id_for_repo(update_url, Some("acme/app")).is_err());
         }
         for release_id in ["v1.4.6-rc1", "nightly", "v9223372036854775807.1.1"] {
             assert!(display_version_from_release_id(release_id).is_err());

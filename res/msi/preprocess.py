@@ -451,13 +451,6 @@ def gen_content_between_tags(filename, tag_start, tag_end, func):
 
 
 def prepare_resources():
-    # Show the repository license without attributing another operator's privacy policy to iDesk.
-    root = Path(__file__).resolve().parents[2]
-    license_text = (root / "LICENCE").read_text(encoding="ascii")
-    license_text = re.sub(r"([\\{}])", r"\\\1", license_text).replace("\n", "\\par\n")
-    license_file = root / "res/msi/Package/License.rtf"
-    notice = license_file.read_text(encoding="ascii")
-    license_file.write_bytes(notice.replace("@LICENCE@", license_text).encode("ascii"))
     icon_src = Path(sys.argv[0]).parent.joinpath("../icon.ico")
     icon_dst = Path(sys.argv[0]).parent.joinpath("Package/Resources/icon.ico")
     if icon_src.exists():

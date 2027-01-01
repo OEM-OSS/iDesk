@@ -52,7 +52,6 @@
     <ClInclude Include="resources\resource.h" />
     <ResourceCompile Include="resources\version.rc" />
     <Image Include="..\..\res\icon.ico" />
-    <None Include="LICENSE" />
   </ItemGroup>
   <Target Name="IDeskVersionHeader" BeforeTargets="PrepareForBuild">
     <Error Condition="!$([System.Text.RegularExpressions.Regex]::IsMatch('$(IDeskVersion)', '^\d+\.\d+\.\d+$'))"
