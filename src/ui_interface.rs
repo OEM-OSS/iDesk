@@ -257,15 +257,53 @@ pub fn get_builtin_option(key: &str) -> String {
 
 // Legacy logins and profile updates have three fields. Flutter also binds the
 // peer context. Optional device credentials are consumed here, never in user_info.
-#[derive(serde::Deserialize)]
 struct AccountUpdate(
     String,
     String,
     String,
-    #[serde(default)] Option<String>,
-    #[serde(default)] Option<String>,
-    #[serde(default)] Option<u64>,
+    Option<String>,
+    Option<String>,
+    Option<u64>,
 );
+
+impl<'de> serde::Deserialize<'de> for AccountUpdate {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        use serde::de::{Error as _, IgnoredAny, SeqAccess, Visitor};
+
+        struct UpdateVisitor;
+
+        impl<'de> Visitor<'de> for UpdateVisitor {
+            type Value = AccountUpdate;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an account update with 3, 4 or 6 fields")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<AccountUpdate, A::Error> {
+                let missing = || A::Error::custom("missing account field");
+                let scope = seq.next_element::<String>()?.ok_or_else(missing)?;
+                let token = seq.next_element::<String>()?.ok_or_else(missing)?;
+                let user = seq.next_element::<String>()?.ok_or_else(missing)?;
+                let Some(context) = seq.next_element::<Option<String>>()? else {
+                    return Ok(AccountUpdate(scope, token, user, None, None, None));
+                };
+                // The two credential slots must arrive together, even when null.
+                let Some(ticket) = seq.next_element::<Option<String>>()? else {
+                    return Ok(AccountUpdate(scope, token, user, context, None, None));
+                };
+                let expiry = seq.next_element::<Option<u64>>()?.ok_or_else(missing)?;
+                if seq.next_element::<IgnoredAny>()?.is_some() {
+                    return Err(A::Error::custom("extra account field"));
+                }
+                Ok(AccountUpdate(scope, token, user, context, ticket, expiry))
+            }
+        }
+
+        deserializer
+            .deserialize_seq(UpdateVisitor)
+            .map_err(|_| D::Error::custom("invalid account update"))
+    }
+}
 
 #[inline]
 pub fn set_local_option(key: String, value: String) {
@@ -288,13 +326,13 @@ pub fn set_local_option(key: String, value: String) {
                 if key == "account-profile" {
                     LocalConfig::update_account_user(&scope, &token, user);
                 } else {
-                    let device = ticket.as_ref().and_then(|_| login_device(before));
+                    let target = ticket.as_ref().and_then(|_| login_target(before));
                     #[cfg(feature = "flutter")]
                     crate::hbbs_http::account::OidcSession::auth_cancel();
                     LocalConfig::save_account_at(scope.clone(), token.clone(), user, before);
-                    if let (Some(device), Some(ticket)) = (device, ticket) {
+                    if let (Some(target), Some(ticket)) = (target, ticket) {
                         if !token.is_empty() && LocalConfig::account_option(&scope, "access_token") == token {
-                            device.save(&ticket, expiry);
+                            target.save(ticket, expiry);
                         }
                     }
                 }
@@ -1277,10 +1315,10 @@ fn legacy_login_issuer(scope: &str, server: u64, peer: u64) -> Option<String> {
     (started == server && original == peer && !issuer.is_empty()).then_some(issuer)
 }
 
-pub(crate) fn login_device(before: u64) -> Option<crate::tickets::Device> {
+pub(crate) fn login_target(before: u64) -> Option<crate::tickets::LoginTarget> {
     peer_snapshot()?;
-    let device = crate::tickets::Device::current();
-    (before == Config::peer_epoch()).then_some(device)
+    let target = crate::tickets::LoginTarget::capture(account_destination().1)?;
+    (before == Config::peer_epoch()).then_some(target)
 }
 
 pub(crate) fn account_scope() -> String {
@@ -2057,18 +2095,47 @@ mod tests {
 
     #[test]
     fn login_bridge_keeps_old_payloads_and_separates_tickets_from_profiles() {
-        for payload in [r#"["s","t","u"]"#, r#"["s","t","u","ctx"]"#] {
+        for (payload, context) in [
+            (r#"["s","t","u"]"#, None),
+            (r#"["s","t","u",null]"#, None),
+            (r#"["s","t","u","ctx"]"#, Some("ctx")),
+        ] {
             let update: super::AccountUpdate = serde_json::from_str(payload).unwrap();
+            assert_eq!((update.0.as_str(), update.1.as_str(), update.2.as_str()), ("s", "t", "u"));
+            assert_eq!(update.3.as_deref(), context);
             assert!(update.4.is_none() && update.5.is_none());
         }
-        for payload in [
-            r#"["s","t","u",null,"credential",123]"#,
-            r#"["s","t","u","ctx","credential",123]"#,
+        for (payload, context, expiry) in [
+            (r#"["s","t","u",null,"credential",123]"#, None, Some(123)),
+            (r#"["s","t","u","ctx","credential",123]"#, Some("ctx"), Some(123)),
+            (r#"["s","t","u","ctx","credential",null]"#, Some("ctx"), None),
         ] {
             let update: super::AccountUpdate = serde_json::from_str(payload).unwrap();
             assert_eq!(update.2, "u");
-            assert!(update.4.is_some());
-            assert_eq!(update.5, Some(123));
+            assert_eq!(update.3.as_deref(), context);
+            assert_eq!(update.4.as_deref(), Some("credential"));
+            assert_eq!(update.5, expiry);
+        }
+    }
+
+    #[test]
+    fn login_bridge_rejects_incomplete_extra_or_mistyped_fields() {
+        for payload in [
+            r#"{}"#,
+            r#"["s","t"]"#,
+            r#"["s","t","u",null,"credential"]"#,
+            r#"["s","t","u",null,null]"#,
+            r#"["s","t","u",null,"credential",123,null]"#,
+            r#"[1,"t","u"]"#,
+            r#"["s",null,"u"]"#,
+            r#"["s","t",{}]"#,
+            r#"["s","t","u",false]"#,
+            r#"["s","t","u","ctx",123,123]"#,
+            r#"["s","t","u",null,"credential",-1]"#,
+            r#"["s","t","u",null,"credential","sensitive"]"#,
+        ] {
+            let err = serde_json::from_str::<super::AccountUpdate>(payload).err().unwrap();
+            assert!(!err.to_string().contains("sensitive"));
         }
     }
 

@@ -342,8 +342,8 @@ impl OidcSession {
                         session.set_state(WAITING_ACCOUNT_AUTH, "Server changed".to_owned());
                         return;
                     }
-                    let device = auth_body.device_ticket.as_ref()
-                        .and_then(|_| crate::ui_interface::login_device(before));
+                    let target = auth_body.device_ticket.as_ref()
+                        .and_then(|_| crate::ui_interface::login_target(before));
                     if auth_body.r#type == "access_token" && remember_me {
                         LocalConfig::save_account_at(
                             scope.clone(),
@@ -366,14 +366,16 @@ impl OidcSession {
                     if !session.is_current_auth_attempt(auth_attempt) {
                         return;
                     }
-                    if let (Some(device), Some(ticket)) = (device, auth_body.device_ticket.take()) {
-                        if auth_body.r#type == "access_token" && !auth_body.access_token.is_empty() {
-                            device.save(&ticket, auth_body.device_ticket_exp.take());
-                        }
-                    }
+                    let ticket = auth_body.device_ticket.take().filter(|_| {
+                        auth_body.r#type == "access_token" && !auth_body.access_token.is_empty()
+                    });
+                    let expiry = auth_body.device_ticket_exp.take();
                     session.set_state(LOGIN_ACCOUNT_AUTH, "".to_owned());
                     session.auth_body = Some(auth_body);
                     drop(session);
+                    if let (Some(target), Some(ticket)) = (target, ticket) {
+                        target.save(ticket, expiry);
+                    }
                     crate::ui_interface::notify_login_change(before);
                     return;
                 }

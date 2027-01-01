@@ -5869,7 +5869,7 @@ pub mod peer_online {
     use crate::ui_interface::{account_destination, checked_peer_scope};
     use hbb_common::{
         anyhow::bail,
-        config::{Config, CONNECT_TIMEOUT, READ_TIMEOUT},
+        config::{CONNECT_TIMEOUT, READ_TIMEOUT},
         log,
         rendezvous_proto::*,
         socket_client::connect_tcp,
@@ -5912,13 +5912,10 @@ pub mod peer_online {
             }
         };
         let mut msg_out = RendezvousMessage::new();
-        let id = Config::get_id();
-        let device = crate::tickets::Device::new(
-            Config::server_scope(), Config::server_epoch(), &id, &hbb_common::get_uuid(),
-        );
+        let (id, device_ticket) = crate::tickets::online_credentials(&server).await;
         msg_out.set_online_request(OnlineRequest {
             id,
-            device_ticket: device.for_host(&server).unwrap_or_default(),
+            device_ticket,
             peers: ids.to_vec(),
             ..Default::default()
         });

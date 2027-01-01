@@ -355,6 +355,28 @@ pub enum SwitchSidesUuidAction {
     Consume,
 }
 
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+#[derive(Clone, Serialize, Deserialize)]
+pub enum DeviceTicket {
+    Read { host: String, scope: String },
+    Write {
+        host: String,
+        scope: String,
+        id: String,
+        ticket: String,
+        expiry: Option<u64>,
+    },
+    Current { id: String, ticket: String },
+    Stored(bool),
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+impl std::fmt::Debug for DeviceTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DeviceTicket(<redacted>)")
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize, Clone)]
 #[serde(tag = "t", content = "c")]
 pub enum Data {
@@ -397,6 +419,8 @@ pub enum Data {
     UserSid(Option<u32>),
     OnlineStatus(Option<(i64, bool)>),
     Config((String, Option<String>)),
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    DeviceTicket(DeviceTicket),
     Options(Option<HashMap<String, String>>),
     // Older hosts must reject a write they cannot distinguish from a server
     // switch. The existing Options exchange remains available for polling.
@@ -1032,6 +1056,20 @@ async fn handle(data: Data, stream: &mut Connection, postfix: &str) {
                 .filter(|x| x.conn_type == crate::server::AuthConnType::Remote)
                 .count();
             allow_err!(stream.send(&Data::VideoConnCount(Some(n))).await);
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        Data::DeviceTicket(request) => {
+            if !postfix.is_empty() || !crate::common::is_server_running() {
+                return;
+            }
+            // Portable Unix hosts normally accept same-UID clients. A bearer
+            // also requires the same executable, even outside installed mode.
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            if ipc_auth::ensure_peer_executable_matches_current_by_pid_opt(stream.peer_pid(), "").is_err() {
+                return;
+            }
+            let reply = crate::tickets::serve(request);
+            let _ = stream.send(&Data::DeviceTicket(reply)).await;
         }
         Data::Config((name, value)) => match value {
             None => {
@@ -1893,6 +1931,49 @@ where
                 bail!("reset by the peer");
             }
         }
+    }
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) async fn exchange_ticket(request: DeviceTicket, epoch: u64) -> Option<DeviceTicket> {
+    const LIMIT_MS: u64 = 1_000;
+    timeout(LIMIT_MS, async {
+        // Windows connect() authenticates the pipe. On Unix verify the
+        // listener before sending any credentials to a local socket.
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut connection = {
+            let uid = unsafe { hbb_common::libc::geteuid() };
+            let target = if uid == 0 && USE_USER_MAIN_IPC.with(Cell::get) {
+                user_main_ipc_server_uid().ok()?
+            } else {
+                uid
+            };
+            unix_credentials::verified_main(LIMIT_MS, target).await.ok()?
+        };
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let mut connection = connect(LIMIT_MS, "").await.ok()?;
+        if epoch != Config::server_epoch() {
+            return None;
+        }
+        connection.send(&Data::DeviceTicket(request)).await.ok()?;
+        match connection.next().await.ok()? {
+            Some(Data::DeviceTicket(reply)) => Some(reply),
+            _ => None,
+        }
+    }).await.ok().flatten()
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn submit_ticket(request: DeviceTicket, epoch: u64) {
+    // A synchronous login callback may already be inside Tokio. Keep the
+    // bounded round trip off its runtime and wait for the host's write.
+    if let Ok(worker) = std::thread::Builder::new().spawn(move || {
+        let Ok(runtime) = tokio::runtime::Builder::new_current_thread().enable_all().build() else {
+            return;
+        };
+        let _ = runtime.block_on(exchange_ticket(request, epoch));
+    }) {
+        let _ = worker.join();
     }
 }
 

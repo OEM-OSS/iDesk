@@ -57,6 +57,12 @@ struct Claims {
     exp: u64,
 }
 
+impl Claims {
+    fn decode(ticket: &str) -> Option<Self> {
+        serde_json::from_slice(&payload(ticket, "idt1.", 32, 2048)?).ok()
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct Saved {
     scope: String,
@@ -72,8 +78,8 @@ pub(crate) struct Device {
     uuid_hash: String,
 }
 
-// The service and UI may be separate processes. Use atomic replacement and
-// read the encrypted record on demand, outside exported settings and profiles.
+// On desktop only the process hosting registration owns this directory.
+// The UI never reads an independent copy, even if the service is offline.
 static STORE: Mutex<()> = Mutex::new(());
 
 impl Device {
@@ -90,12 +96,16 @@ impl Device {
         }
     }
 
-    pub(crate) fn current() -> Self {
+    fn current() -> Self {
         let epoch = Config::server_epoch();
         Self::new(Config::server_scope(), epoch, &Config::get_id(), &hbb_common::get_uuid())
     }
 
     fn active(&self) -> bool {
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if !crate::common::is_server_running() {
+            return false;
+        }
         self.epoch == Config::server_epoch()
             && self.scope == Config::server_scope()
             && self.id == Config::get_id()
@@ -103,7 +113,7 @@ impl Device {
     }
 
     fn claims(&self, ticket: &str, at: u64) -> Option<Claims> {
-        let claims: Claims = serde_json::from_slice(&payload(ticket, "idt1.", 32, 2048)?).ok()?;
+        let claims = Claims::decode(ticket)?;
         (claims.v == 1 && !self.id.is_empty() && claims.id == self.id
             && !self.uuid_hash.is_empty() && claims.u == self.uuid_hash
             && claims.rev > 0 && claims.exp > at)
@@ -124,6 +134,10 @@ impl Device {
     }
 
     fn store(&self, root: &Path, ticket: &str, expiry: Option<u64>, at: u64) -> Option<()> {
+        #[cfg(not(target_os = "ios"))]
+        if registration::rejected(self, ticket) {
+            return None;
+        }
         let claims = self.claims(ticket, at)?;
         if !root.is_absolute() || expiry.is_some_and(|exp| exp != claims.exp) {
             return None;
@@ -160,10 +174,6 @@ impl Device {
 
     pub(crate) fn save(&self, ticket: &str, expiry: Option<u64>) {
         let _guard = STORE.lock().unwrap();
-        #[cfg(not(target_os = "ios"))]
-        if registration::rejected(self, ticket) {
-            return;
-        }
         if self.active() {
             let _ = self.store(&Config::path("device-tickets"), ticket, expiry, now());
         }
@@ -174,12 +184,43 @@ impl Device {
         if !self.active() {
             return None;
         }
-        let (record, _) = self.load(&Config::path("device-tickets"), now())?;
+        self.usable(&Config::path("device-tickets"), now())
+    }
+
+    fn usable(&self, root: &Path, at: u64) -> Option<Saved> {
+        let (record, _) = self.load(root, at)?;
         #[cfg(not(target_os = "ios"))]
         if registration::rejected(self, &record.device_ticket) {
             return None;
         }
         Some(record)
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    fn reply(
+        &self,
+        request: crate::ipc::DeviceTicket,
+        resolve: impl Fn(&str) -> Option<String>,
+        root: &Path,
+        at: u64,
+    ) -> crate::ipc::DeviceTicket {
+        use crate::ipc::DeviceTicket;
+        let matches = |host: &str, scope: &str| {
+            !host.is_empty() && !self.id.is_empty() && self.scope == scope
+                && resolve(host).as_deref() == Some(scope)
+        };
+        match request {
+            DeviceTicket::Read { host, scope } if matches(&host, &scope) => {
+                let ticket = self.usable(root, at).map(|s| s.device_ticket).unwrap_or_default();
+                DeviceTicket::Current { id: self.id.clone(), ticket }
+            }
+            DeviceTicket::Write { host, scope, id, ticket, expiry }
+                if matches(&host, &scope) && id == self.id =>
+            {
+                DeviceTicket::Stored(self.store(root, &ticket, expiry, at).is_some())
+            }
+            _ => DeviceTicket::Stored(false),
+        }
     }
 
     // None means this socket is not the configured issuer. A missing ticket on
@@ -195,6 +236,86 @@ impl Device {
     pub(crate) fn expiry(&self) -> u64 {
         self.saved().map_or(0, |record| record.device_ticket_exp)
     }
+}
+
+// Epochs are process-local. Retain the UI's starting generation across
+// account persistence and let the host check its own generation separately.
+pub(crate) struct LoginTarget {
+    host: String,
+    scope: String,
+    epoch: u64,
+}
+
+impl LoginTarget {
+    pub(crate) fn capture(host: String) -> Option<Self> {
+        let epoch = Config::server_epoch();
+        let scope = Config::server_scope_at(&host)?;
+        (epoch == Config::server_epoch()).then_some(Self { host, scope, epoch })
+    }
+
+    pub(crate) fn save(self, ticket: String, expiry: Option<u64>) {
+        if Config::server_scope_at(&self.host).as_ref() != Some(&self.scope)
+            || self.epoch != Config::server_epoch()
+        {
+            return;
+        }
+        #[cfg(not(any(target_os = "android", target_os = "ios")))]
+        if !crate::common::is_server_running() {
+            // The UI's local ID and UUID can differ from the host's. The ID
+            // in the payload is only a hint until the host checks both.
+            let Some(claims) = Claims::decode(&ticket) else { return };
+            let request = crate::ipc::DeviceTicket::Write {
+                host: self.host,
+                scope: self.scope,
+                id: claims.id,
+                ticket,
+                expiry,
+            };
+            crate::ipc::submit_ticket(request, self.epoch);
+            return;
+        }
+        let device = Device::current();
+        if device.scope == self.scope && device.epoch == self.epoch {
+            device.save(&ticket, expiry);
+        }
+    }
+}
+
+pub(crate) async fn online_credentials(host: &str) -> (String, String) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    if !crate::common::is_server_running() {
+        use crate::ipc::DeviceTicket;
+        let epoch = Config::server_epoch();
+        if let Some(scope) = Config::server_scope_at(host) {
+            let request = DeviceTicket::Read { host: host.to_owned(), scope: scope.clone() };
+            if let Some(DeviceTicket::Current { id, ticket }) =
+                crate::ipc::exchange_ticket(request, epoch).await
+            {
+                if !id.is_empty() && Config::server_scope_at(host) == Some(scope)
+                    && epoch == Config::server_epoch()
+                {
+                    return (id, ticket);
+                }
+            }
+        }
+        // A disconnected or pre-ticket host cannot vouch for any local copy.
+        return (Config::get_id_or(String::new()), String::new());
+    }
+    let device = Device::current();
+    let ticket = device.for_host(host).unwrap_or_default();
+    (device.id, ticket)
+}
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+pub(crate) fn serve(request: crate::ipc::DeviceTicket) -> crate::ipc::DeviceTicket {
+    use crate::ipc::DeviceTicket;
+    let _guard = STORE.lock().unwrap();
+    let device = Device::current();
+    if !device.active() {
+        return DeviceTicket::Stored(false);
+    }
+    let reply = device.reply(request, Config::server_scope_at, &Config::path("device-tickets"), now());
+    if device.active() { reply } else { DeviceTicket::Stored(false) }
 }
 
 #[cfg(any(not(target_os = "ios"), test))]
@@ -381,6 +502,68 @@ mod tests {
         assert!(long.claims(&"x".repeat(2049), 100).is_none());
     }
 
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn host_requires_its_own_destination_scope_and_device_for_ipc() {
+        use crate::ipc::DeviceTicket::{Current, Read, Stored, Write};
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let service = Device::new("scope-a".into(), 1, "123", b"host-uuid");
+        let host = "EDGE.example:21116";
+        let resolve = |h: &str| h.eq_ignore_ascii_case(host).then(|| "scope-a".to_owned());
+        let read = |h: &str, scope: &str, at| {
+            service.reply(Read { host: h.into(), scope: scope.into() }, resolve, &root, at)
+        };
+        let write = |h: &str, scope: &str, id: &str, ticket: &str, exp| {
+            service.reply(Write {
+                host: h.into(), scope: scope.into(), id: id.into(),
+                ticket: ticket.into(), expiry: Some(exp),
+            }, resolve, &root, 100)
+        };
+        let make = |rev, exp, uuid: &[u8]| envelope("idt1", json!({
+            "v":1,"id":"123","u":format!("{:x}", Sha256::digest(uuid)),"rev":rev,"exp":exp
+        }), 32);
+        let current = make(2, 300, b"host-uuid");
+        for (h, scope) in [("unknown", "scope-a"), ("edge.example:21117", "scope-a"), (host, "scope-b")] {
+            assert!(matches!(read(h, scope, 100), Stored(false)));
+            assert!(matches!(write(h, scope, "123", &current, 300), Stored(false)));
+        }
+        assert!(matches!(write(host, "scope-a", "456", &current, 300), Stored(false)));
+        assert!(matches!(write(host, "scope-a", "123", &current, 299), Stored(false)));
+        let mismatch = make(3, 300, b"ui-uuid");
+        assert!(matches!(write(host, "scope-a", "123", &mismatch, 300), Stored(false)));
+        assert!(!root.exists());
+        assert!(matches!(write(host, "scope-a", "123", &current, 300), Stored(true)));
+        let stale = make(1, 400, b"host-uuid");
+        assert!(matches!(write(host, "scope-a", "123", &stale, 400), Stored(false)));
+        assert!(matches!(read("edge.example:21116", "scope-a", 110),
+            Current { id, ticket } if id == "123" && ticket == current));
+        assert!(matches!(read(host, "scope-a", 300),
+            Current { id, ticket } if id == "123" && ticket.is_empty()));
+        fs::remove_file(root.join("scope-a")).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    #[test]
+    fn ipc_keeps_credentials_out_of_debug_output_in_both_directions() {
+        use crate::ipc::{Data, DeviceTicket};
+        for message in [
+            DeviceTicket::Write {
+                host: "edge.example:21116".into(), scope: "scope-a".into(),
+                id: "123".into(), ticket: "sensitive".into(), expiry: Some(200),
+            },
+            DeviceTicket::Current { id: "123".into(), ticket: "sensitive".into() },
+        ] {
+            let data = Data::DeviceTicket(message);
+            let wire = serde_json::to_vec(&data).unwrap();
+            let decoded: Data = serde_json::from_slice(&wire).unwrap();
+            assert!(!format!("{decoded:?}").contains("sensitive"));
+            assert!(matches!(decoded, Data::DeviceTicket(
+                DeviceTicket::Write { ticket, .. } | DeviceTicket::Current { ticket, .. }
+            ) if ticket == "sensitive"));
+        }
+    }
+
     #[test]
     fn device_store_is_encrypted_scoped_and_rejection_only_clears_the_sent_ticket() {
         let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
@@ -400,6 +583,11 @@ mod tests {
         b.store(&root, &first, None, 100).unwrap();
         a.store(&root, &renewed, None, 101).unwrap();
         assert!(a.store(&root, &first, None, 102).is_none());
+        // A delayed UI login must not replace the service's newer revision,
+        // even when the old credential carries a later expiration.
+        assert!(a.store(&root, &make(1, 400), Some(400), 102).is_none());
+        assert!(a.store(&root, &make(2, 250), Some(250), 102).is_none());
+        assert!(a.load(&root, 102).unwrap().0.device_ticket == renewed);
         registration::Attempt::new(a.clone(), &first).clear_matching(&root, 102);
         assert!(a.load(&root, 102).unwrap().0.device_ticket == renewed);
         registration::Attempt::new(a.clone(), &renewed).clear_matching(&root, 103);

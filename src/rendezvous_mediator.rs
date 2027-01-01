@@ -39,6 +39,22 @@ type Message = RendezvousMessage;
 
 const FAST_RETRY_TIMEOUT: u64 = 3_000;
 
+fn relay_pair_for(provided: &str, selected: &str, ticket: String) -> (String, String) {
+    // A local relay override must not inherit another node's ticket or pairing UUID.
+    let same_node = if provided.trim().is_empty() || selected.trim().is_empty() {
+        false
+    } else if provided == selected {
+        true
+    } else {
+        // Explicit WebSocket URLs can contain case-sensitive routing paths.
+        !provided.contains('/')
+            && !selected.contains('/')
+            && check_port(provided, config::RELAY_PORT)
+                .eq_ignore_ascii_case(&check_port(selected, config::RELAY_PORT))
+    };
+    crate::tickets::relay_pair(if same_node { ticket } else { String::new() })
+}
+
 fn connection_meta(
     control_permissions: Option<ControlPermissions>,
     controlled_context: Option<ControlledContext>,
@@ -987,7 +1003,8 @@ impl RendezvousMediator {
                 return Ok(());
             }
         }
-        let (uuid, relay_ticket) = crate::tickets::relay_pair(fla.relay_ticket);
+        let (uuid, relay_ticket) =
+            relay_pair_for(&fla.relay_server, &relay_server, fla.relay_ticket);
         self.create_relay(
             fla.socket_addr.into(),
             relay_server,
@@ -1303,7 +1320,7 @@ impl RendezvousMediator {
             )
             .await;
         }
-        let relay_server = self.get_relay_server(ph.relay_server);
+        let relay_server = self.get_relay_server(ph.relay_server.clone());
         if !self.reported_relays.is_current() {
             return Ok(());
         }
@@ -1315,7 +1332,8 @@ impl RendezvousMediator {
         // connection this branch has already called relay-only. Do not gate the answerer on
         // nat_type to make the two agree.
         if relay_v4 {
-            let (uuid, relay_ticket) = crate::tickets::relay_pair(ph.relay_ticket);
+            let (uuid, relay_ticket) =
+                relay_pair_for(&ph.relay_server, &relay_server, ph.relay_ticket);
             return self
                 .create_relay(
                     ph.socket_addr.into(),
@@ -2107,6 +2125,34 @@ mod tests {
         assert!(AnswererSlot::take().is_none());
         drop(held);
         assert!(AnswererSlot::take().is_some());
+    }
+
+    #[test]
+    fn relay_ticket_follows_only_the_offered_node() {
+        use hbb_common::base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
+        let uuid = uuid::Uuid::new_v4().to_string();
+        let payload = serde_json::json!({"v":1,"u":uuid,"r":"node","exp":1234});
+        let ticket = format!(
+            "irt1.{}.{}",
+            URL_SAFE_NO_PAD.encode(payload.to_string()),
+            URL_SAFE_NO_PAD.encode([0; 64]),
+        );
+        let offered = "Edge.Example:21117";
+        let (pair, forwarded) = super::relay_pair_for(offered, "edge.example", ticket.clone());
+        assert_eq!(pair, uuid);
+        assert!(forwarded == ticket);
+        for (provided, selected) in [
+            (offered, "manual.example"),
+            (offered, "edge.example:21118"),
+            ("wss://edge.example/A", "wss://edge.example/a"),
+            ("", "edge.example"),
+            ("", ""),
+        ] {
+            let (pair, forwarded) = super::relay_pair_for(provided, selected, ticket.clone());
+            assert_ne!(pair, uuid);
+            assert_eq!(uuid::Uuid::parse_str(&pair).unwrap().get_version_num(), 4);
+            assert!(forwarded.is_empty());
+        }
     }
 
     #[test]
